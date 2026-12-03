@@ -28,6 +28,7 @@ from app.services.errors import Conflict, InvalidRequest, NotFound
 from app.services.external_operations import ExternalOperations, ReconciliationRequired, stored_request
 from app.integrations.practice.ports import ChairBooking
 from app.services.reconciliation_checks import NOT_DONE, UNCLEAR, Finding, ProviderChecks, look_elsewhere_for_patient
+from clinic_rows import connections
 
 _guard = None
 
@@ -44,9 +45,7 @@ def tearDownModule():
 
 def clinic_row(**values):
     return RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name="Test", clinic_number=1, clinic_timezone="UTC",
-                             od_developer_key=encrypt_secret("key"), od_customer_key=encrypt_secret("key"),
-                             crm_api_key=encrypt_secret("key"), location_id="location",
-                             calendar_id=encrypt_secret("calendar"), owner_id=uuid4(), **values)
+                             integrations=connections(), owner_id=uuid4(), **values)
 
 
 class ReconciliationTestCase(unittest.IsolatedAsyncioTestCase):

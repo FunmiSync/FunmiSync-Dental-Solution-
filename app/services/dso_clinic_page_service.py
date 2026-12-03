@@ -12,6 +12,7 @@ from app.infrastructure.cache.dso_clinic_page_cache import DSO_CLINIC_LIST_TTL_S
 from app.infrastructure.cache.versioned import cached
 from app.security.rbac import get_dso_role
 from app.services.clinic_health import unreachable_too_long
+from app.services.clinic_connections import CRM, PRACTICE, is_complete
 from app.services.clinic_time import format_local, on_local_days
 from app.services.sync_alerts import open_clinic_alerts
 import logging
@@ -38,24 +39,14 @@ def is_missing_or_bad_secret(value: str | None)-> bool:
     return not bool(decoded)
 
 def has_invalid_clinic_config(clinic: RegisteredClinics) -> bool:
-    if not clinic.crm_type:
+    """Something sync needs is missing or cannot be read: the dental system's keys, the CRM's
+    key and location, the webhook secret, or the chair map."""
+    if not clinic.crm_type or not clinic.operatory_calendar_map:
         return True
-
-    if not clinic.location_id:
+    crm = clinic.connection(CRM)
+    if not is_complete(clinic.connection(PRACTICE)) or not is_complete(crm) or not crm.account_ref:
         return True
-
-    if not clinic.operatory_calendar_map:
-        return True
-
-    required_encrypted = [
-        clinic.webhook_secret,
-        clinic.od_developer_key,
-        clinic.od_customer_key,
-        clinic.crm_api_key,
-        clinic.calendar_id,
-    ]
-
-    return any(is_missing_or_bad_secret(value) for value in required_encrypted)
+    return is_missing_or_bad_secret(crm.webhook_secret)
 
 def has_recent_webhook_auth_problem(clinic: RegisteredClinics, now: datetime) -> bool:
     if clinic.last_webhook_auth_failed_at is None:

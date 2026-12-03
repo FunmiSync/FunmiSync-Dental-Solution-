@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 42  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes (2026-12-03)
+    assert len(app.openapi()["paths"]) == 48  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 6 settings paths (2026-12-03)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -175,9 +175,12 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
     def test_original_offline_contract_inspection_follows_aliases(self):
         captured = capture_contract()
-        self.assertEqual(len(captured["routes"]), 42)  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes (2026-12-03)
-        # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes (all reviewed)
-        self.assertEqual(len(captured["schemas"]), 58)
+        # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes
+        # + 7 settings routes (2026-12-03)
+        self.assertEqual(len(captured["routes"]), 49)
+        # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
+        # + 12 settings shapes (all reviewed)
+        self.assertEqual(len(captured["schemas"]), 70)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -299,7 +302,7 @@ class ModelMetadataTests(unittest.TestCase):
         self.assertIs(Base, LegacyBase)
         self.assertIs(Base, DatabaseBase)
         self.assertIs(Users.__table__, Base.metadata.tables["users"])
-        self.assertEqual(len(Base.registry.mappers), 22)  # + SyncAlert, UserNotification, AlertEmail
+        self.assertEqual(len(Base.registry.mappers), 23)  # + SyncAlert, UserNotification, AlertEmail, ClinicIntegrations
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -318,7 +321,8 @@ class ModelMetadataTests(unittest.TestCase):
                                         "appointments", "inbound_events", "registered_clinics",
                                         "sync_alerts", "user_notifications",
                                         "member_invites",  # one pending invite per person (f4a100000004)
-                                        "alert_emails"})  # each person's alert email, tried on its own (f4a100000005)
+                                        "alert_emails",  # each person's alert email, tried on its own (f4a100000005)
+                                        "clinic_integrations"})  # each clinic's keys, one row per connection (f4a100000007)
         expected.update(changes)
         self.assertEqual(expected, actual)
 

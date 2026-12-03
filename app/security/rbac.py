@@ -90,14 +90,18 @@ async def require_clinic_access(db: AsyncSession, user_id: UUID, clinic_id: UUID
     raise HTTPException(status.HTTP_403_FORBIDDEN, detail="No access to this clinic")
 
 
-async def require_clinic_manage(db: AsyncSession, user_id: UUID, clinic_id: UUID):
-    clinic = await _get_clinic(db, clinic_id)
-
+async def can_manage_clinic(db: AsyncSession, user_id: UUID, clinic_id: UUID) -> bool:
     # Only the clinic's own admins and managers, also inside a DSO: owning the DSO or a DSO
     # role gives no pass (see on_clinic_team). A stand-alone owner manages as the admin
     # registration made them.
     clinic_role = await get_clinic_role(db, user_id, clinic_id)
-    if clinic_role and clinic_role.role in {RoleType.ADMIN, RoleType.MANAGER}:
+    return bool(clinic_role and clinic_role.role in {RoleType.ADMIN, RoleType.MANAGER})
+
+
+async def require_clinic_manage(db: AsyncSession, user_id: UUID, clinic_id: UUID):
+    clinic = await _get_clinic(db, clinic_id)
+
+    if await can_manage_clinic(db, user_id, clinic_id):
         return clinic
 
     logger.warning("No manage permission for clinic", extra={

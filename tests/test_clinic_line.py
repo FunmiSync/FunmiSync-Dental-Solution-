@@ -42,6 +42,7 @@ from app.security.encryption import encrypt_json_secret, encrypt_secret
 from app.services import alert_emails, clinic_health, notification_service, sync_alerts
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService, SyncLogInput
 from app.services.errors import Conflict, NotFound
+from clinic_rows import connections
 
 _guard = None
 
@@ -272,9 +273,7 @@ class ClinicLineTestCase(unittest.IsolatedAsyncioTestCase):
         self.owner = await self.user("owner")
         self.clinic = RegisteredClinics(
             id=uuid4(), crm_type="ghl", clinic_name="Sunrise", clinic_number=1, clinic_timezone="UTC",
-            od_developer_key=encrypt_secret("key"), od_customer_key=encrypt_secret("key"),
-            crm_api_key=encrypt_secret("key"), location_id="location", calendar_id=encrypt_secret("calendar"),
-            owner_id=self.owner.id,
+            integrations=connections(), owner_id=self.owner.id,
             operatory_calendar_map={"Scheduled": [{"calendar_id": "calendar", "operatories": [1, 2]}]})
         self.db.add(self.clinic)
         await self.db.commit()

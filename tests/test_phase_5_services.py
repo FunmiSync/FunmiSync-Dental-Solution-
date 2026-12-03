@@ -16,7 +16,7 @@ from fastapi.testclient import TestClient
 
 from sqlalchemy import func, select
 from local_database import close_local_session, fake_async_session, local_session
-from app.models.entities import Dso, MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
+from app.models.entities import ClinicIntegrations, Dso, MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
 from app.schemas.api import cliniccreate
 from app.security.encryption import decode_secret, encrypt_secret
 from app.security.oauth2 import hashpassword
@@ -28,6 +28,7 @@ from app.integrations.crm.ghl.client import GhlAuthError, GhlUnavailableError
 from app.services.errors import AuthenticationFailed, Conflict, Gone, InvalidRequest, NotFound, PermissionDenied, TooManyRequests
 from app.services.registration import RegistrationConflict, register_dso_clinic, register_standalone_clinic
 from app.services.workspace_service import build_my_workspaces
+from clinic_rows import connections
 
 _guard = None
 
@@ -104,9 +105,7 @@ class ServiceTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def clinic(self, owner, *, name="Main Street", dso=None, number=1):
         row = RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name=name, clinic_number=number, clinic_timezone="UTC",
-                                od_developer_key=encrypt_secret("key"), od_customer_key=encrypt_secret("key"),
-                                crm_api_key=encrypt_secret("key"), location_id="location",
-                                calendar_id=encrypt_secret("calendar"), owner_id=owner.id,
+                                integrations=connections(), owner_id=owner.id,
                                 dso_id=dso.id if dso else None)
         self.db.add(row)
         await self.db.commit()
@@ -136,12 +135,18 @@ class ClinicRegistrationTests(ServiceTestCase):
     async def test_clinic_credentials_and_webhook_secret_are_stored_encrypted(self):
         owner = await self.user("owner@example.com")
         clinic = await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
-        for column, plaintext in (("crm_api_key", "crm-key"), ("od_developer_key", "developer-key"),
-                                  ("od_customer_key", "customer-key"), ("calendar_id", "calendar")):
-            with self.subTest(column=column):
-                self.assertNotEqual(getattr(clinic, column), plaintext)
-                self.assertEqual(decode_secret(getattr(clinic, column)), plaintext)
-        self.assertTrue(decode_secret(clinic.webhook_secret))
+        rows = {row.kind: row for row in await self.all_rows(ClinicIntegrations, clinic_id=clinic.id)}
+        practice, crm = rows["practice"], rows["crm"]
+        self.assertEqual((practice.provider, crm.provider, crm.account_ref), ("opendental", "ghl", "location"))
+        for row, name, plaintext in ((crm, "api_key", "crm-key"), (practice, "developer_key", "developer-key"),
+                                     (practice, "customer_key", "customer-key"), (crm, "calendar_id", "calendar")):
+            with self.subTest(name=name):
+                self.assertNotEqual(row.credentials[name], plaintext)
+                self.assertEqual(decode_secret(row.credentials[name]), plaintext)
+        self.assertTrue(decode_secret(crm.webhook_secret))
+        self.assertIsNone(practice.webhook_secret)
+        # Whoever registered the clinic set its keys.
+        self.assertEqual((practice.keys_changed_by, crm.keys_changed_by), (owner.id, owner.id))
         self.assertEqual(clinic.operatory_calendar_map, {"Scheduled": [{"calendar_id": "calendar", "operatories": [1]}]})
 
     async def test_duplicates_are_rejected_without_writing_a_second_clinic(self):

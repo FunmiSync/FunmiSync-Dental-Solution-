@@ -23,6 +23,7 @@ from app.security.encryption import encrypt_secret
 from app.services import clinic_time, dso_clinic_page_service as clinic_list
 from app.services.clinic_health import KEYS_REJECTED, OPENDENTAL_UNREACHABLE
 from app.services.sync_log_service import build_clinic_level_summary, build_dso_summary
+from clinic_rows import connections
 
 _guard = None
 
@@ -249,10 +250,8 @@ class PageTestCase(unittest.IsolatedAsyncioTestCase):
 
     def clinic(self, name, number, **fields):
         clinic = RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name=name, clinic_number=number,
-                                   clinic_timezone="UTC", od_developer_key=encrypt_secret("key"),
-                                   od_customer_key=encrypt_secret("key"), crm_api_key=encrypt_secret("key"),
-                                   webhook_secret=encrypt_secret("secret"), location_id="location",
-                                   calendar_id=encrypt_secret("calendar"), owner_id=self.user.id, dso_id=self.dso.id,
+                                   clinic_timezone="UTC", integrations=connections(webhook_secret="secret"),
+                                   owner_id=self.user.id, dso_id=self.dso.id,
                                    operatory_calendar_map={"Scheduled": [{"calendar_id": "c", "operatories": [1]}]})
         for field, value in fields.items():
             setattr(clinic, field, value)
@@ -325,7 +324,9 @@ class ClinicListTests(PageTestCase):
         self.bay = self.clinic("Bay", 2, od_health_status=KEYS_REJECTED, od_health_reason="Update the keys")
         self.cove = self.clinic("Cove", 3, is_disabled=True, disabled_at=long_ago)
         self.dune = self.clinic("Dune", 4, od_health_status=OPENDENTAL_UNREACHABLE, od_health_changed_at=long_ago)
-        self.elm = self.clinic("Elm", 5, od_customer_key="typed in by hand")  # will not decrypt: incomplete
+        self.elm = self.clinic("Elm", 5)
+        self.elm.connection("practice").credentials = {  # will not decrypt: incomplete
+            **self.elm.connection("practice").credentials, "customer_key": "typed in by hand"}
         self.fern = self.clinic("Fern", 6)
         self.db.add(SyncAlert(id=uuid4(), clinic_id=self.fern.id, audience="clinic", code="chair_mapping",
                               subject_key="", message="Map the chair", created_at=long_ago, last_seen_at=long_ago))

@@ -11,11 +11,11 @@ from starlette.concurrency import run_in_threadpool
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
 from app.integrations.crm.registry import crm_adapter_for
 from app.models.entities import Dso, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
-from app.schemas.api import cliniccreate
-from app.security.encryption import encrypt_secret
+from app.schemas.api import chair_map_value, cliniccreate
 from app.security.oauth2 import hashpassword
 from app.services.audit_logs import person_by_id, record_audit, record_event
 from app.services import crm_clock
+from app.services.clinic_connections import new_connections
 from app.services.clinic_time import same_clock
 from app.services.errors import InvalidRequest, NotFound, OperationFailed
 
@@ -143,7 +143,7 @@ async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate,
 
     clinic = await _save_clinic_with_admin(
         db,
-        _new_clinic(payload, owner_id=owner_id),
+        _new_clinic(payload, owner_id=owner_id, registered_by=owner_id),
         admin_user_id=owner_id,
         same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": owner_id, "request_id": request_id, "clinic_name": payload.clinic_name},
@@ -166,7 +166,7 @@ async def register_dso_clinic(db: AsyncSession, *, dso: Dso, payload: cliniccrea
     # The DSO owner owns the clinic; the person who created it becomes its admin.
     clinic = await _save_clinic_with_admin(
         db,
-        _new_clinic(payload, owner_id=dso.user_id, dso_id=dso.id),
+        _new_clinic(payload, owner_id=dso.user_id, registered_by=actor_user_id, dso_id=dso.id),
         admin_user_id=actor_user_id,
         same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": actor_user_id, "request_id": request_id, "clinic_name": payload.clinic_name, "dso_id": dso.id},
@@ -207,25 +207,22 @@ async def check_timezone_matches_crm(payload: cliniccreate, *, request_id: str |
             f"Choose {crm_timezone}, or correct the location's timezone in {crm} first.")
 
 
-def _new_clinic(payload: cliniccreate, *, owner_id: UUID, dso_id: UUID | None = None) -> RegisteredClinics:
-    # Provider credentials and the webhook secret are stored encrypted only.
+def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
+                dso_id: UUID | None = None) -> RegisteredClinics:
+    # Provider credentials and the webhook secret are stored encrypted only, on the clinic's
+    # two connections (clinic_connections). Whoever registers it is who last set its keys.
     return RegisteredClinics(
         crm_type=payload.crm_type,
         clinic_name=payload.clinic_name,
         clinic_number=payload.clinic_number,
         clinic_timezone=payload.clinic_timezone,
-        od_developer_key=encrypt_secret(payload.od_developer_key),
-        od_customer_key=encrypt_secret(payload.od_customer_key),
-        crm_api_key=encrypt_secret(payload.crm_api_key),
-        webhook_secret=encrypt_secret(secrets.token_urlsafe(32)),
-        location_id=payload.location_id,
-        calendar_id=encrypt_secret(payload.calendar_id),
-        operatory_calendar_map={
-            status: [item.model_dump() for item in items]
-            for status, items in payload.operatory_calendar_map.items()
-        },
+        operatory_calendar_map=chair_map_value(payload.operatory_calendar_map),
         owner_id=owner_id,
         dso_id=dso_id,
+        integrations=new_connections(
+            crm_type=payload.crm_type, developer_key=payload.od_developer_key,
+            customer_key=payload.od_customer_key, crm_api_key=payload.crm_api_key,
+            location_id=payload.location_id, calendar_id=payload.calendar_id, by=registered_by),
     )
 
 

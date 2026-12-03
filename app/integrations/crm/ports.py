@@ -8,7 +8,7 @@ and turns each event into an AppointmentChange. Events are stored as the CRM sen
 turn comes, so events queued before a change of code are still understood.
 """
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -42,8 +42,10 @@ class CrmAdapter(Protocol):
     name: str           # as it appears in the webhook URL, e.g. "ghl"
     display_name: str   # how the CRM is named to people, e.g. "GoHighLevel"
 
-    def check_sender(self, *, headers: Mapping[str, str], body: bytes, clinic: Any) -> None:
-        """Raise unless the request really comes from this clinic's CRM account."""
+    def check_sender(self, *, headers: Mapping[str, str], body: bytes, secrets: Sequence[str | None]) -> int:
+        """Which of the clinic's webhook secrets proves the request comes from its CRM account:
+        0 the current one, 1 the previous one (still working after a rotation). Raise unless
+        one does. secrets: readable, current first; the core decides which still work."""
 
     def read_events(self, body: Any) -> list[dict]:
         """The webhook's events, validated, each in the CRM's own shape. Raises
@@ -51,6 +53,11 @@ class CrmAdapter(Protocol):
 
     def to_change(self, event: dict) -> AppointmentChange:
         """One stored event in the core's words."""
+
+    async def calendar_account(self, *, api_key: str, account_ref: str, calendar_ref: str) -> str | None:
+        """The account (GoHighLevel: location) the calendar belongs to, or None when the reply
+        does not say. Raises NotFound when the CRM has no such calendar, other
+        app.domain.errors (or CircuitBreakerOpenError) when it cannot be asked."""
 
     async def account_timezone(self, *, api_key: str, account_ref: str) -> str | None:
         """The timezone the clinic's CRM account keeps appointment times in, or None when its

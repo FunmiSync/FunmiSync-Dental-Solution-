@@ -15,7 +15,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.infrastructure.database import get_db
 from app.integrations.crm.registry import crm_adapter_for
 from app.schemas.api import webhook_response
-from app.services.crm_webhook_service import accept_webhook_event, get_webhook_clinic, record_webhook_auth_failure
+from app.services.crm_webhook_service import (accept_webhook_event, get_webhook_clinic, note_secret_used,
+                                              record_webhook_auth_failure, webhook_secrets)
 
 router = APIRouter(
     prefix="/webhook",
@@ -41,10 +42,11 @@ async def webhooks(
 
     body = await request.body()
     try:
-        adapter.check_sender(headers=request.headers, body=body, clinic=clinic)
+        used = adapter.check_sender(headers=request.headers, body=body, secrets=webhook_secrets(clinic))
     except HTTPException:
         await record_webhook_auth_failure(db, clinic, crm_type=crm_type)
         raise
+    await note_secret_used(db, clinic, used)  # the CRM sends the new secret: the previous one stops
 
     try:
         events = adapter.read_events(json.loads(body or b"null"))

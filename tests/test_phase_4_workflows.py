@@ -23,6 +23,7 @@ from app.security.encryption import encrypt_secret, decode_secret, decode_json_s
 from app.infrastructure.providers.opendental import OpenDentalRequestError
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from app.services.patient_creation import PatientMatchError
+from clinic_rows import connections
 
 _guard = None
 def setUpModule():
@@ -34,8 +35,7 @@ def tearDownModule():
 
 def clinic_row():
     return RegisteredClinics(id=uuid4(),crm_type="ghl",clinic_name="Test",clinic_number=1,clinic_timezone="UTC",
-        od_developer_key=encrypt_secret("key"),od_customer_key=encrypt_secret("key"),crm_api_key=encrypt_secret("key"),
-        location_id="location",calendar_id=encrypt_secret("calendar"),owner_id=uuid4())
+        integrations=connections(), owner_id=uuid4())
 
 
 class PatientMatchingTests(unittest.IsolatedAsyncioTestCase):
@@ -151,6 +151,20 @@ class DataPrivacyTests(unittest.TestCase):
         service=AppointmentSyncLogService(MagicMock());first=service.build_change_key(data)
         data.event_id="two";self.assertNotEqual(first,service.build_change_key(data))
         data.event_id="one";data.payload={"note":"updated"};self.assertNotEqual(first,service.build_change_key(data))
+
+    def test_backfill_encrypts_a_clinic_key_left_in_plain_text(self):
+        from tools.backfill_private_data import plan
+        db,engine=local_sync_session()
+        try:
+            c=clinic_row();db.add(c);db.commit()
+            practice=c.connection("practice")
+            practice.credentials={**practice.credentials,"developer_key":"typed in plain"};db.commit()
+            changes,counts=plan(db)
+            self.assertEqual(counts.get("clinic_integrations"),1)
+            [(row,updates)]=[change for change in changes if change[0] is practice]
+            self.assertEqual(decode_secret(updates["credentials"]["developer_key"]),"typed in plain")
+            self.assertEqual(updates["credentials"]["customer_key"],practice.credentials["customer_key"])  # already encrypted: kept
+        finally:db.close();engine.dispose()
 
     def test_backfill_dry_run_is_non_mutating_then_idempotent(self):
         from tools.backfill_private_data import plan
@@ -373,7 +387,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000006"])
+        self.assertEqual(script.get_heads(),["f4a100000007"])
+        self.assertEqual(script.get_revision("f4a100000007").down_revision,"f4a100000006")
         self.assertEqual(script.get_revision("f4a100000006").down_revision,"f4a100000005")
         self.assertEqual(script.get_revision("f4a100000005").down_revision,"f4a100000004")
         self.assertEqual(script.get_revision("f4a100000004").down_revision,"f4a100000003")

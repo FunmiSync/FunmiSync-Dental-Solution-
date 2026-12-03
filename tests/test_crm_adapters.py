@@ -5,6 +5,7 @@ the adapter, which checks the sender before it reads the body.
 """
 from types import SimpleNamespace
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from app.integrations.crm.ports import CrmAdapter
 from app.integrations.crm.registry import crm_adapter_for
 from app.security.encryption import encrypt_secret
 from local_database import fake_async_session
+from clinic_rows import connections, lookup
 
 
 def ghl_payload(**overrides):
@@ -76,7 +78,7 @@ class WebhookRouteTests(unittest.TestCase):
         self.app = app
         self.db = fake_async_session()
         self.clinic = SimpleNamespace(id=uuid4(), crm_type="ghl", is_disabled=False, dso_id=None,
-                                      webhook_secret=encrypt_secret("webhook-secret"),
+                                      connection=lookup(connections(webhook_secret="webhook-secret")),
                                       webhook_auth_failure_count=0, last_webhook_auth_failed_at=None)
         self.db.scalar.return_value = self.clinic
         app.dependency_overrides[get_db] = lambda: self.db
@@ -109,6 +111,21 @@ class WebhookRouteTests(unittest.TestCase):
             response = self.post(ghl_payload())
         self.assertEqual(response.status_code, 202, response.text)
         self.assertEqual(accept.await_args.kwargs["payload"]["event_id"], "apt-1")  # stored as GoHighLevel sent it
+
+    def test_after_a_rotation_the_route_says_which_secret_came(self):
+        # The CRM sending the new secret stops the old one (services.crm_webhook_service.note_secret_used).
+        rows = connections(webhook_secret="new-secret")
+        rows[1].previous_webhook_secret = encrypt_secret("webhook-secret")
+        rows[1].previous_secret_until = datetime.now(timezone.utc) + timedelta(hours=1)
+        self.clinic.connection = lookup(rows)
+        for secret, used in (("webhook-secret", 1), ("new-secret", 0)):
+            with self.subTest(secret=secret), \
+                 patch("app.controllers.webhooks.webhook_crm.note_secret_used", AsyncMock()) as noted, \
+                 patch("app.controllers.webhooks.webhook_crm.accept_webhook_event",
+                       AsyncMock(return_value={"status": 202, "job_id": "job", "message": "queued",
+                                               "clinic": str(self.clinic.id), "crm_type": "ghl"})):
+                self.assertEqual(self.post(ghl_payload(), secret=secret).status_code, 202)
+            self.assertEqual(noted.await_args.args[1:], (self.clinic, used))
 
     def test_a_crm_the_clinic_does_not_use_is_an_incorrect_url(self):
         response = self.post(ghl_payload(), crm="hubspot")

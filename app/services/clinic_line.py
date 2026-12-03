@@ -50,7 +50,8 @@ from app.integrations.crm.registry import crm_adapter_for
 from app.integrations.practice.registry import practice_system_for, practice_system_name
 from app.models.entities import AppointmentSyncLog, Appointments, InboundEvent, RegisteredClinics, SyncFailureSource
 from app.schemas.api import AppointmentRequest, patient_model
-from app.security.encryption import decode_json_secret, decode_secret, fingerprint_value
+from app.security.encryption import decode_json_secret, fingerprint_value
+from app.services.clinic_connections import CRM, credential
 from app.services import crm_clock, sync_alerts
 from app.services.appointment_service import (
     PATIENT_MATCH, PRACTICE_CREDENTIALS, PRACTICE_REFUSED, PRACTICE_UNREACHABLE,
@@ -411,10 +412,14 @@ async def crm_keeps_clinic_clock(db, clinic: RegisteredClinics, event: InboundEv
     crm = crm_adapter_for(clinic.crm_type)
     if crm is None:
         return True  # no CRM to ask; the event itself fails on this
+    connection = clinic.connection(CRM)
+    api_key, location = credential(connection, "api_key"), connection.account_ref if connection else None
     await db.commit()  # end the read transaction: nothing waits on the CRM inside one
-    crm_timezone = await crm_clock.crm_timezone(
-        crm, api_key=decode_secret(clinic.crm_api_key), account_ref=clinic.location_id,
-        log_extra={"clinic_id": str(clinic.id), "crm": crm.name, "clinic_timezone": clinic.clinic_timezone})
+    crm_timezone = None
+    if api_key and location:  # without them the CRM cannot be asked: its last answer stands
+        crm_timezone = await crm_clock.crm_timezone(
+            crm, api_key=api_key, account_ref=location,
+            log_extra={"clinic_id": str(clinic.id), "crm": crm.name, "clinic_timezone": clinic.clinic_timezone})
     if crm_timezone is not None and same_clock(crm_timezone, clinic.clinic_timezone):
         await sync_alerts.resolve_codes(db, clinic, (CRM_TIMEZONE,))
         return True
@@ -432,7 +437,7 @@ async def crm_keeps_clinic_clock(db, clinic: RegisteredClinics, event: InboundEv
                    f"timezone is {clinic.clinic_timezone}, so its changes would be booked at the wrong time in "
                    f"{system}. They are held, not lost: set the location's timezone back to "
                    f"{clinic.clinic_timezone} in {crm_name} and they go through within 10 minutes. If the "
-                   "clinic's own timezone has changed, ask FumiSync support to change it.")
+                   "clinic's own timezone has changed, change it on the clinic's settings page.")
     clinic.sync_paused_until = _now() + CLOCK_CHECK_EVERY
     await db.commit()
     await _clinic_list_changed(clinic)

@@ -224,12 +224,9 @@ class RegisteredClinics(Base, Autoid):
     clinic_name: Mapped[str] = mapped_column(String, nullable=False)
     clinic_number: Mapped[int] = mapped_column(Integer, nullable=False)
     clinic_timezone: Mapped[str] = mapped_column(String, nullable=False)
-    od_developer_key: Mapped[str] = mapped_column(String, nullable=False)
-    od_customer_key: Mapped[str] = mapped_column(String, nullable=False)
-    crm_api_key: Mapped[str] = mapped_column(String, nullable=False)
-    webhook_secret: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-    location_id: Mapped[str] = mapped_column(String, nullable=False)
-    calendar_id: Mapped[str] = mapped_column(String, nullable=False)
+    # The keys, the CRM location and the webhook secret live in clinic_integrations
+    # (f4a100000007). Their old columns here are no longer read or written; a later migration
+    # drops them.
     operatory_calendar_map: Mapped[Optional[dict[str, list[dict[str, Any]]]]] = mapped_column(JSON, nullable=True)
     owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
     dso_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), ForeignKey("Dsos.id", ondelete="CASCADE"), nullable=True, index=True)
@@ -256,6 +253,10 @@ class RegisteredClinics(Base, Autoid):
     owner = relationship("Users", back_populates="clinics", foreign_keys=[owner_id])
     patients = relationship("Patients", back_populates="clinic", cascade="all, delete")
     appointments = relationship("Appointments", back_populates="clinic", cascade="all, delete")
+    # Loaded with the clinic, in one more query for all the clinics a query returns, so the
+    # keys are there wherever the clinic is (an async session cannot load them later).
+    integrations = relationship("ClinicIntegrations", back_populates="clinic", lazy="selectin",
+                                cascade="all, delete-orphan", passive_deletes=True)
 
     # Registration checks these before inserting; the database makes them hold when two
     # registrations race (f4a100000004). Each covers one kind of clinic only.
@@ -264,6 +265,46 @@ class RegisteredClinics(Base, Autoid):
               postgresql_where=text("dso_id IS NOT NULL")),
         Index("uq_standalone_clinic_name", "owner_id", "clinic_name", unique=True,
               postgresql_where=text("dso_id IS NULL")),
+    )
+
+    def connection(self, kind: str) -> "ClinicIntegrations | None":
+        """The clinic's connection of this kind ("practice" or "crm"), or None if it has none."""
+        return next((item for item in self.integrations if item.kind == kind), None)
+
+
+class ClinicIntegrations(Base, Autoid):
+    """One of a clinic's connections: its dental system (kind "practice") or its CRM ("crm").
+
+    One row per kind, so another CRM or dental system is a new provider name and new
+    credential names, not new columns. credentials holds the provider's private values by
+    name, each encrypted on its own (services.clinic_connections lists the names). Saved keys
+    are never sent back: the settings page shows only who changed them and when.
+
+    The webhook secret is the CRM's: its workflow sends it with every webhook. After a
+    rotation the previous one keeps working until previous_secret_until, or until the CRM
+    first sends the new one (services.clinic_settings).
+    """
+    __tablename__ = "clinic_integrations"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)
+    provider: Mapped[str] = mapped_column(String, nullable=False)
+    credentials: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False)
+    account_ref: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # GoHighLevel's location id
+    webhook_secret: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    previous_webhook_secret: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    previous_secret_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    keys_changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    keys_changed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    secret_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    secret_changed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    clinic = relationship("RegisteredClinics", back_populates="integrations")
+
+    __table_args__ = (
+        UniqueConstraint("clinic_id", "kind", name="uq_clinic_integration_kind"),
     )
 
 

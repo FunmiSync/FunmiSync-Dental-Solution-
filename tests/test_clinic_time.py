@@ -21,6 +21,7 @@ from app.services.dso_clinic_page_service import build_dso_clinic_list
 from app.services.errors import InvalidRequest
 from app.services.sync_log_service import (build_clinic_items, build_clinic_level_summary, build_dso_summary,
                                            build_items, build_sync_log_detail)
+from clinic_rows import connections
 
 _guard = None
 
@@ -139,10 +140,7 @@ class PerClinicDayTests(unittest.IsolatedAsyncioTestCase):
 
     def clinic(self, name, tz_name, number):
         return RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name=name, clinic_number=number,
-                                 clinic_timezone=tz_name, od_developer_key=encrypt_secret("key"),
-                                 od_customer_key=encrypt_secret("key"), crm_api_key=encrypt_secret("key"),
-                                 location_id="location", calendar_id=encrypt_secret("calendar"),
-                                 owner_id=self.dso.user_id, dso_id=self.dso.id)
+                                 clinic_timezone=tz_name, integrations=connections(), owner_id=self.dso.user_id, dso_id=self.dso.id)
 
     async def test_the_clinic_list_counts_each_clinics_own_today(self):
         with patch.object(clinic_time, "datetime", FrozenClock), \

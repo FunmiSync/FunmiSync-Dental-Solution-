@@ -344,7 +344,7 @@ class TeamEventsTests(AuditLogTestCase):
 
 class SettingsAndSupportEventsTests(AuditLogTestCase):
     async def test_seeing_the_webhook_secret_is_in_the_clinic_log(self):
-        self.harbour.webhook_secret = encrypt_secret("secret")
+        self.harbour.connection("crm").webhook_secret = encrypt_secret("secret")
         await self.db.commit()
         await webhook_routes.get_clinic_webhook_config(self.harbour.id, current_user=self.kemi, db=self.db)
         self.assertEqual(self.lines(await self.clinic_log()), [("kemi", "Viewed the webhook secret")])

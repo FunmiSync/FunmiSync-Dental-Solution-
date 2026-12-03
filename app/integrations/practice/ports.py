@@ -105,3 +105,8 @@ class PracticeSystem(Protocol):
 
     async def add_popup(self, patient_id: int, text: str) -> None:
         """Add a pop-up note staff see when they open the patient."""
+
+    async def check_keys(self) -> None:
+        """Ask the system something harmless (no patient data) with these keys. Raises
+        CredentialsRejected when it refuses them, ProviderUnavailable (or
+        CircuitBreakerOpenError) when it cannot answer."""

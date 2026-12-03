@@ -9,7 +9,7 @@ import json
 from cryptography.fernet import InvalidToken
 from app.security.encryption import decode_secret, decode_json_secret, encrypt_secret, encrypt_json_secret, hash_lookup
 from app.security.search_index import name_index
-from app.models.entities import Patients, RegisteredClinics, AppointmentSyncLog, InboundEvent, Audit_logs, PaymentTransaction, WalletLedgerEntry
+from app.models.entities import Patients, ClinicIntegrations, AppointmentSyncLog, InboundEvent, Audit_logs, PaymentTransaction, WalletLedgerEntry
 
 
 def plaintext(value):
@@ -46,8 +46,20 @@ def plan(db):
             updates["contact_id_hash"] = fingerprint
         if updates:
             changes.append((row, updates)); counts["patients"] += 1
+    # A clinic's keys and webhook secrets (clinic_integrations since f4a100000007): each
+    # credential is encrypted on its own, inside the credentials object.
+    for row in db.query(ClinicIntegrations).yield_per(200):
+        updates = fields(row, ["webhook_secret", "previous_webhook_secret"])
+        credentials = dict(row.credentials or {})
+        for name, stored in credentials.items():
+            value, encrypted = plaintext(stored)
+            if value is not None and not encrypted:
+                credentials[name] = encrypt_secret(value)
+        if credentials != (row.credentials or {}):
+            updates["credentials"] = credentials
+        if updates:
+            changes.append((row, updates)); counts["clinic_integrations"] += 1
     for model, names in (
-        (RegisteredClinics,["od_developer_key","od_customer_key","crm_api_key","webhook_secret","calendar_id"]),
         (InboundEvent,["contact_id"]), (AppointmentSyncLog,["patient_name","contact_id"]),
     ):
         for row in db.query(model).yield_per(200):

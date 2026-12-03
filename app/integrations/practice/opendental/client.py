@@ -8,7 +8,7 @@ from app.domain.operations import RequestNotSent
 from app.integrations.practice.opendental.schemas import Appointments_create, Appointments_update, create_commslogs, create_pop_ups
 from app.schemas.api import patient_model
 from uuid import UUID
-from app.security.encryption import decode_secret
+from collections.abc import Mapping
 from functools import lru_cache
 
 # OpenDental's own names for the shared failures (app.domain.errors).
@@ -49,17 +49,16 @@ class openDentalApi:
         name= "opendental"
     )
 
-    def __init__(self, clinic: RegisteredClinics) -> None:
-        # The caller loads the clinic in its own (async) session; no I/O happens here.
+    def __init__(self, clinic: RegisteredClinics, keys: Mapping[str, str | None]) -> None:
+        """keys: developer_key and customer_key, readable (the registry reads the saved ones,
+        or passes keys the settings page checks before saving them). The caller loads the
+        clinic in its own (async) session; no I/O happens here."""
         if clinic.is_disabled:
             raise OpenDentalAuthError("Clinic is disabled")
-        try:
-            self.developer_key = decode_secret(clinic.od_developer_key)
-            self.customer_key = decode_secret(clinic.od_customer_key)
-        except Exception as exc:
-            raise OpenDentalAuthError("OpenDental credentials cannot be decrypted") from exc
+        self.developer_key = keys.get("developer_key")
+        self.customer_key = keys.get("customer_key")
         if not self.developer_key or not self.customer_key:
-            raise OpenDentalAuthError("OpenDental credentials are missing")
+            raise OpenDentalAuthError("OpenDental credentials are missing or cannot be decrypted")
         self.clinic_num = clinic.clinic_number
         self.cb = clinic_breaker(clinic.id)
         self.base_url = "https://api.opendental.com/api/v1"
@@ -77,6 +76,11 @@ class openDentalApi:
             kwargs.setdefault("json", {})["ClinicNum"] = self.clinic_num
         return await call_provider(method=method, url=f"{self.base_url}{endpoint}", headers=self.headers,
                                    breaker=self.cb, errors=OPENDENTAL_ERRORS, **kwargs)
+
+    async def list_operatories(self):
+        """The clinic's chairs (GET /operatories, OpenDental 21.1+): no patient data, so it is
+        what the settings page asks to check new keys. Tried once: a person is waiting."""
+        return await self._request("GET", "/operatories", read_tries=1, timeout=8.0)
 
     async def search_patients(self, last_name: str, date_of_birth: str | None, *, offset: int = 0):
         # Results come a page at a time (Offset); the first page is a plain GET, as OpenDental advises.

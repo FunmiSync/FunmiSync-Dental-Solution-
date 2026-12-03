@@ -20,6 +20,7 @@ from app.security.encryption import encrypt_secret, decode_json_secret
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from local_database import close_local_session, fake_async_session, local_session
+from clinic_rows import connections
 
 _guard = None
 def setUpModule():
@@ -230,8 +231,7 @@ class DurableTransferTests(unittest.IsolatedAsyncioTestCase):
         self.db, self.engine = await local_session()
         self.dso_id, self.clinic_id = uuid4(), uuid4()
         self.db.add(RegisteredClinics(id=self.clinic_id, crm_type="ghl", clinic_name="Test",clinic_number=1,
-            clinic_timezone="UTC", od_developer_key="unused", od_customer_key="unused", crm_api_key="unused",
-            location_id="location",calendar_id="calendar",owner_id=uuid4(),dso_id=self.dso_id))
+            clinic_timezone="UTC", integrations=connections(), owner_id=uuid4(),dso_id=self.dso_id))
         self.sender = Wallet(id=uuid4(),dso_id=self.dso_id,wallet_type=WalletType.DSO_TREASURY,status=WalletStatus.ACTIVE,
             currency="USD",cached_balance_minor=10000,external_wallet_address="0xsender",external_wallet_password_encrypted=encrypt_secret("password"))
         self.receiver = Wallet(id=uuid4(),clinic_id=self.clinic_id,dso_id=self.dso_id,wallet_type=WalletType.CLINIC,

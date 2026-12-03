@@ -4,7 +4,7 @@ A clinic's GoHighLevel workflow posts one appointment per webhook to its own cli
 with our secret in the X-Webhook-Secret header and the fields the workflow maps
 (Webhook_requests): event_id is GoHighLevel's appointment id, contact_id its contact id.
 """
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from app.integrations.crm.ghl.client import GHL
 from app.integrations.crm.ports import AppointmentChange
@@ -16,10 +16,9 @@ class GhlCrm:
     name = "ghl"
     display_name = "GoHighLevel"
 
-    def check_sender(self, *, headers: Mapping[str, str], body: bytes, clinic: Any) -> None:
+    def check_sender(self, *, headers: Mapping[str, str], body: bytes, secrets: Sequence[str | None]) -> int:
         # Raises HTTPException (403 missing or wrong secret, 500 if the clinic has none).
-        verify_webhook_secret_header(provided_secret=headers.get(WEBHOOK_SECRET_HEADER),
-                                     stored_secret_encrypted=clinic.webhook_secret)
+        return verify_webhook_secret_header(provided_secret=headers.get(WEBHOOK_SECRET_HEADER), secrets=secrets)
 
     def read_events(self, body: Any) -> list[dict]:
         return [Webhook_requests.model_validate(body).model_dump()]
@@ -36,6 +35,13 @@ class GhlCrm:
             note=event.get("Note") or event.get("Notes") or "",
             comm_log=event.get("commslog") or "", popup=event.get("pop_up") or "",
         )
+
+    async def calendar_account(self, *, api_key: str, account_ref: str, calendar_ref: str) -> str | None:
+        # GET /calendars/{id} answers {"calendar": {..., "locationId": "..."}}.
+        reply = await GHL(api_key, account_ref, None).get_calendar(calendar_ref)
+        calendar = reply.get("calendar") if isinstance(reply, dict) else None
+        location = calendar.get("locationId") if isinstance(calendar, dict) else None
+        return location.strip() if isinstance(location, str) and location.strip() else None
 
     async def account_timezone(self, *, api_key: str, account_ref: str) -> str | None:
         # GET /locations/{id} answers {"location": {..., "timezone": "America/Chicago"}}.

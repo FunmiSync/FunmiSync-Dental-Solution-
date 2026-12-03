@@ -121,6 +121,8 @@ REQUIRED_SCHEMA = (
     "SELECT id FROM user_notifications LIMIT 0",
     "SELECT next_attempt_at, attempts, sent_at FROM alert_emails LIMIT 0",  # f4a100000005
     "SELECT dso_id, shown, summary, actor_name, actor_email FROM audit_logs LIMIT 0",  # f4a100000006
+    "SELECT clinic_id, kind, credentials, previous_webhook_secret, previous_secret_until "
+    "FROM clinic_integrations LIMIT 0",  # f4a100000007
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or

@@ -53,5 +53,6 @@
   "app.services.sync_log_events": "Async clinic lookup and async Redis publish.",
   "app.services.sync_log_service": "Select-based queries on the async session; raise service domain errors. Label for superseded events. The four summary totals are one count(*) FILTER query; cached pages and summaries go through cache.versioned (one rebuild at a time).",
   "app.services.team_member_service": "Team listings use the async session and async cache.",
-  "app.services.billing.types": "2026-12-03: custodial wallets. The wallet-creation result carries no password: it stays encrypted with us and is shown only through POST /kyc until KYC is verified."
+  "app.services.billing.types": "2026-12-03: custodial wallets. The wallet-creation result carries no password: it stays encrypted with us and is shown only through POST /kyc until KYC is verified.",
+  "app.security.webhook_secret": "2026-12-03: settings page. The check takes the clinic's webhook secrets that work now (current first, then the previous one during its 24 hours after a rotation) and says which one the request carried."
 }

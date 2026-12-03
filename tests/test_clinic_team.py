@@ -29,6 +29,7 @@ from app.infrastructure import line_queue
 from app.services import alert_emails, notification_service, sync_alerts
 from app.services.billing.wallet_transfer_service import ToroForgeWalletTransferService
 from app.services.errors import NotFound
+from clinic_rows import connections
 
 _guard = None
 
@@ -81,9 +82,7 @@ class ClinicTeamTestCase(unittest.IsolatedAsyncioTestCase):
     async def clinic(self, name, *, owner, dso=None):
         clinic = RegisteredClinics(
             id=uuid4(), crm_type="ghl", clinic_name=name, clinic_number=1, clinic_timezone="UTC",
-            od_developer_key=encrypt_secret("key"), od_customer_key=encrypt_secret("key"),
-            crm_api_key=encrypt_secret("key"), location_id="location", calendar_id=encrypt_secret("calendar"),
-            owner_id=owner.id, dso_id=dso.id if dso else None)
+            integrations=connections(), owner_id=owner.id, dso_id=dso.id if dso else None)
         self.db.add(clinic)
         await self.db.commit()
         return clinic

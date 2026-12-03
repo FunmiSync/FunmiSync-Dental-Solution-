@@ -137,6 +137,21 @@ class operatorymap(BaseModel):
     calendar_id : str 
     operatories : List[int]
 
+
+def check_chair_map(chair_map: Dict[str, List[operatorymap]]) -> None:
+    """Every mapped status needs at least one CRM calendar, each with at least one chair."""
+    for status, mappings in chair_map.items():
+        if not status.strip() or not mappings:
+            raise ValueError("Every mapped status needs an operatory")
+        for item in mappings:
+            if not item.calendar_id.strip() or not item.operatories or any(op <= 0 for op in item.operatories):
+                raise ValueError("Calendar IDs and positive operatory numbers are required")
+
+
+def chair_map_value(chair_map: Dict[str, List[operatorymap]]) -> dict:
+    """The chair map as it is saved (registered_clinics.operatory_calendar_map)."""
+    return {status: [item.model_dump() for item in items] for status, items in chair_map.items()}
+
 class cliniccreate(BaseModel):
     crm_type: str
     clinic_name : str
@@ -161,12 +176,7 @@ class cliniccreate(BaseModel):
             raise ValueError("clinic_timezone must be an IANA timezone") from exc
         if self.clinic_number < 0 or not self.operatory_calendar_map:
             raise ValueError("Clinic number and operatory mapping are invalid")
-        for status, mappings in self.operatory_calendar_map.items():
-            if not status.strip() or not mappings:
-                raise ValueError("Every mapped status needs an operatory")
-            for item in mappings:
-                if not item.calendar_id.strip() or not item.operatories or any(op <= 0 for op in item.operatories):
-                    raise ValueError("Calendar IDs and positive operatory numbers are required")
+        check_chair_map(self.operatory_calendar_map)
         return self
 
 class clinicout(BaseModel):
@@ -623,6 +633,126 @@ class audit_log_row_out(BaseModel):
 class audit_log_page_out(BaseModel):
     items: List[audit_log_row_out]  # newest first
     next_cursor: Optional[str] = None  # older rows: ask again with this cursor; None at the first row
+
+
+# Clinic settings (services.clinic_settings). Saved keys are never sent back: only who
+# changed them and when.
+
+class settings_changed_by_out(BaseModel):
+    name: str                      # their name (username)
+    email: Optional[str] = None
+
+
+class dental_system_settings_out(BaseModel):
+    provider: str                  # e.g. "opendental"
+    name: str                      # how staff know it, e.g. "OpenDental"
+    keys_saved: bool               # every key it needs is saved
+    keys_changed_at: Optional[datetime] = None  # UTC
+    keys_changed_by: Optional[settings_changed_by_out] = None  # None: not known, or no longer a member
+
+
+class crm_settings_out(BaseModel):
+    provider: str                  # e.g. "ghl"
+    name: str                      # e.g. "GoHighLevel"
+    location_id: Optional[str] = None
+    calendar_id: Optional[str] = None  # not a key: shown so the team can see which calendar is used
+    keys_saved: bool               # the key and the calendar are saved
+    keys_changed_at: Optional[datetime] = None
+    keys_changed_by: Optional[settings_changed_by_out] = None
+    webhook_url: str
+    webhook_secret_changed_at: Optional[datetime] = None
+    webhook_secret_changed_by: Optional[settings_changed_by_out] = None
+    old_webhook_secret_works_until: Optional[datetime] = None  # UTC; None: only the current one works
+
+
+class clinic_settings_out(BaseModel):
+    clinic_id: UUID
+    clinic_name: str
+    clinic_timezone: str
+    can_edit: bool                 # the clinic's admins and managers; staff only see the page
+    dental_system: dental_system_settings_out
+    crm: crm_settings_out
+    chair_map: Dict[str, List[operatorymap]]
+
+
+def _key(value: str, name: str) -> str:
+    value = value.strip()
+    if not value or len(value) > 512:
+        raise ValueError(f"{name} must contain 1 to 512 characters")
+    return value
+
+
+class dental_keys_in(BaseModel):
+    developer_key: str
+    customer_key: str
+
+    @model_validator(mode="after")
+    def valid_keys(self):
+        self.developer_key = _key(self.developer_key, "developer_key")
+        self.customer_key = _key(self.customer_key, "customer_key")
+        return self
+
+
+class crm_connection_in(BaseModel):
+    """All three together: a calendar belongs to one location, and the key must reach both."""
+    api_key: str
+    location_id: str
+    calendar_id: str               # the calendar appointments from OpenDental are booked on
+
+    @model_validator(mode="after")
+    def valid_connection(self):
+        self.api_key = _key(self.api_key, "api_key")
+        self.location_id = _key(self.location_id, "location_id")
+        self.calendar_id = _key(self.calendar_id, "calendar_id")
+        return self
+
+
+class chair_map_in(BaseModel):
+    chair_map: Dict[str, List[operatorymap]]
+
+    @model_validator(mode="after")
+    def valid_map(self):
+        if not self.chair_map:
+            raise ValueError("Map at least one status to a chair")
+        check_chair_map(self.chair_map)
+        return self
+
+
+class clinic_details_in(BaseModel):
+    """Leave out what does not change."""
+    clinic_name: Optional[str] = None
+    clinic_timezone: Optional[str] = None
+
+    @model_validator(mode="after")
+    def valid_details(self):
+        if self.clinic_name is None and self.clinic_timezone is None:
+            raise ValueError("Send clinic_name, clinic_timezone or both")
+        if self.clinic_name is not None:
+            self.clinic_name = _username(self.clinic_name)
+        if self.clinic_timezone is not None:
+            try:
+                ZoneInfo(self.clinic_timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError("clinic_timezone must be an IANA timezone") from exc
+        return self
+
+
+class keys_saved_out(BaseModel):
+    checked: bool                  # the provider accepted the keys; False: it could not be asked, saved unchecked
+    message: str
+    sync_restarted: bool = False   # the line was waiting for new OpenDental keys and starts again
+
+
+class webhook_secret_rotate_in(BaseModel):
+    stop_old_now: bool = False     # True when the old secret leaked: it stops at once
+
+
+class webhook_secret_rotated_out(webhook_config_out):
+    old_secret_works_until: Optional[datetime] = None  # UTC; None: the old one has stopped
+
+
+class webhook_secret_stopped_out(BaseModel):
+    stopped: bool                  # False: no old secret was still working
 
 
 # Vendor payloads live with their adapters; still importable here for older imports.

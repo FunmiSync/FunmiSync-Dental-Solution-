@@ -159,9 +159,8 @@ class OpenDentalAppointmentTests(unittest.IsolatedAsyncioTestCase):
                 await self.practice.appointment(12)
 
     async def test_only_a_404_means_not_found(self):
-        api = openDentalApi(SimpleNamespace(id=uuid4(), is_disabled=False, clinic_number=1,
-                                            od_developer_key=encrypt_secret("key"),
-                                            od_customer_key=encrypt_secret("key")))
+        api = openDentalApi(SimpleNamespace(id=uuid4(), is_disabled=False, clinic_number=1),
+                            {"developer_key": "key", "customer_key": "key"})
         for status, error in ((404, OpenDentalNotFoundError), (400, OpenDentalRequestError)):
             response = httpx.Response(status, request=httpx.Request("GET", "https://provider.invalid/appointments/12"))
             client = MagicMock(request=AsyncMock(return_value=response))

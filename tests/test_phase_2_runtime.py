@@ -31,6 +31,8 @@ from core import utils
 from infra.appointment_service import AppointmentService, CustomerConfigurationSyncError
 from infra.sync_log_service import build_clinic_items, _encode_cursor, what_happened
 from sdk.opendental_sdk import openDentalApi, OpenDentalAuthError, OpenDentalUnavailableError
+from app.integrations.practice.registry import practice_system_for
+from clinic_rows import connections, lookup
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from local_database import fake_async_session
 
@@ -63,8 +65,8 @@ def tearDownModule():
 def clinic(**overrides):
     values = dict(id=uuid4(), dso_id=None, is_disabled=False, clinic_name="Test",
                   clinic_timezone="UTC", clinic_number=1,
-                  webhook_secret=encrypt_secret("webhook-secret"),
-                  od_developer_key=encrypt_secret("developer"), od_customer_key=encrypt_secret("customer"))
+                  connection=lookup(connections(developer_key="developer", customer_key="customer",
+                                                webhook_secret="webhook-secret")))
     return SimpleNamespace(**(values | overrides))
 
 
@@ -142,7 +144,8 @@ class AppointmentTests(unittest.IsolatedAsyncioTestCase):
 
 class OpenDentalTests(unittest.IsolatedAsyncioTestCase):
     def make_sdk(self, row=None):
-        return openDentalApi(row or clinic()), None
+        # The registry reads the clinic's saved keys and gives them to the client.
+        return practice_system_for(row or clinic()).client, None
 
     async def test_credentials_are_decrypted_and_breakers_are_per_clinic(self):
         sdk, _ = self.make_sdk(clinic())
@@ -152,9 +155,11 @@ class OpenDentalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(sdk.cb, other.cb)
 
     async def test_bad_ciphertext_or_disabled_clinic_is_an_auth_error(self):
-        for row in (clinic(od_developer_key="broken"), clinic(is_disabled=True)):
+        broken = connections()
+        broken[0].credentials = {"developer_key": "broken", "customer_key": encrypt_secret("customer")}
+        for row in (clinic(connection=lookup(broken)), clinic(connection=lookup([])), clinic(is_disabled=True)):
             with self.subTest(row=row), self.assertRaises(OpenDentalAuthError):
-                openDentalApi(row)
+                practice_system_for(row)
 
     async def test_auth_failure_is_not_retried(self):
         sdk, _ = self.make_sdk()
@@ -375,6 +380,9 @@ class ApiBehaviorTests(unittest.TestCase):
         audit_log = additions["audit_log"]  # reviewed 2026-12-03: new routes only (the audit logs)
         expected["paths"].update(audit_log["openapi_paths"])
         expected["components"]["schemas"].update(audit_log["openapi_schemas"])
+        settings_page = additions["clinic_settings"]  # reviewed 2026-12-03: new routes only (the settings page)
+        expected["paths"].update(settings_page["openapi_paths"])
+        expected["components"]["schemas"].update(settings_page["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):

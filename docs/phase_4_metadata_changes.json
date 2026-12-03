@@ -43,7 +43,7 @@
     ]
   },
   "registered_clinics": {
-    "ddl": "\nCREATE TABLE registered_clinics (\n\tcrm_type VARCHAR NOT NULL, \n\tclinic_name VARCHAR NOT NULL, \n\tclinic_number INTEGER NOT NULL, \n\tclinic_timezone VARCHAR NOT NULL, \n\tod_developer_key VARCHAR NOT NULL, \n\tod_customer_key VARCHAR NOT NULL, \n\tcrm_api_key VARCHAR NOT NULL, \n\twebhook_secret VARCHAR, \n\tlocation_id VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\toperatory_calendar_map JSON, \n\towner_id UUID NOT NULL, \n\tdso_id UUID, \n\tlast_webhook_auth_failed_at TIMESTAMP WITH TIME ZONE, \n\twebhook_auth_failure_count INTEGER DEFAULT '0' NOT NULL, \n\tod_health_status VARCHAR, \n\tod_health_reason VARCHAR, \n\tod_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tsync_paused_until TIMESTAMP WITH TIME ZONE, \n\tpractice_key_checks INTEGER DEFAULT '0' NOT NULL, \n\tcrm_health_status VARCHAR, \n\tcrm_health_reason VARCHAR, \n\tcrm_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tis_disabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tdisabled_at TIMESTAMP WITH TIME ZONE, \n\tdisabled_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(owner_id) REFERENCES users (id) ON DELETE RESTRICT, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(disabled_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE registered_clinics (\n\tcrm_type VARCHAR NOT NULL, \n\tclinic_name VARCHAR NOT NULL, \n\tclinic_number INTEGER NOT NULL, \n\tclinic_timezone VARCHAR NOT NULL, \n\toperatory_calendar_map JSON, \n\towner_id UUID NOT NULL, \n\tdso_id UUID, \n\tlast_webhook_auth_failed_at TIMESTAMP WITH TIME ZONE, \n\twebhook_auth_failure_count INTEGER DEFAULT '0' NOT NULL, \n\tod_health_status VARCHAR, \n\tod_health_reason VARCHAR, \n\tod_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tsync_paused_until TIMESTAMP WITH TIME ZONE, \n\tpractice_key_checks INTEGER DEFAULT '0' NOT NULL, \n\tcrm_health_status VARCHAR, \n\tcrm_health_reason VARCHAR, \n\tcrm_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tis_disabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tdisabled_at TIMESTAMP WITH TIME ZONE, \n\tdisabled_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(owner_id) REFERENCES users (id) ON DELETE RESTRICT, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(disabled_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_registered_clinics_dso_id ON registered_clinics (dso_id)",
       "CREATE INDEX ix_registered_clinics_is_disabled ON registered_clinics (is_disabled)",
@@ -93,6 +93,12 @@
     "indexes": [
       "CREATE INDEX ix_alert_emails_due ON alert_emails (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
       "CREATE UNIQUE INDEX ix_alert_emails_id ON alert_emails (id)"
+    ]
+  },
+  "clinic_integrations": {
+    "ddl": "\nCREATE TABLE clinic_integrations (\n\tclinic_id UUID NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tprovider VARCHAR NOT NULL, \n\tcredentials JSON NOT NULL, \n\taccount_ref VARCHAR, \n\twebhook_secret VARCHAR, \n\tprevious_webhook_secret VARCHAR, \n\tprevious_secret_until TIMESTAMP WITH TIME ZONE, \n\tkeys_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tkeys_changed_by UUID, \n\tsecret_changed_at TIMESTAMP WITH TIME ZONE, \n\tsecret_changed_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_integration_kind UNIQUE (clinic_id, kind), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(keys_changed_by) REFERENCES users (id) ON DELETE SET NULL, \n\tFOREIGN KEY(secret_changed_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_clinic_integrations_id ON clinic_integrations (id)"
     ]
   }
 }

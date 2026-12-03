@@ -23,6 +23,9 @@ class OpenDentalPractice:
     def __init__(self, client: openDentalApi):
         self.client = client
 
+    async def check_keys(self) -> None:
+        await self.client.list_operatories()
+
     async def find_patients(self, *, last_name: str, birth_date: str) -> list[PracticePatient]:
         patients = await _every_page(lambda offset: self.client.search_patients(
             last_name=last_name, date_of_birth=birth_date, offset=offset), _patient, _patient_id,

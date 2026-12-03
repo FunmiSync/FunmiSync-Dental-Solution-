@@ -1,7 +1,7 @@
 """GoHighLevel's API client (services.leadconnectorhq.com): sign-in and its endpoints."""
 from functools import lru_cache
 
-from app.domain.errors import CredentialsRejected, ProviderUnavailable, RequestRefused
+from app.domain.errors import CredentialsRejected, NotFound, ProviderUnavailable, RequestRefused
 from app.domain.operations import RequestNotSent
 from app.infrastructure.circuit_breaker import CircuitBreaker
 from app.infrastructure.http_client import ProviderErrors, call_provider
@@ -27,9 +27,13 @@ class GhlRequestError(RequestRefused):
     pass
 
 
+class GhlNotFoundError(GhlRequestError, NotFound):
+    """GoHighLevel has no such record (404): a calendar id that does not exist, for one."""
+
+
 GHL_ERRORS = ProviderErrors(name="GoHighLevel", unavailable=GhlUnavailableError, not_reached=GhlNotReachedError,
-                            rejected=GhlAuthError,
-                            refused=GhlRequestError, refused_hint="check the location and calendar settings")
+                            rejected=GhlAuthError, refused=GhlRequestError, not_found=GhlNotFoundError,
+                            refused_hint="check the location and calendar settings")
 
 
 @lru_cache(maxsize=1024)
@@ -61,6 +65,11 @@ class GHL():
         registration form, and by each clinic's line before it sends changes, so it is tried
         once with a short timeout: a CRM that cannot answer leaves the clock unchecked."""
         return await self._request("GET", f"/locations/{self.location_id}", read_tries=1, timeout=5.0)
+
+    async def get_calendar(self, calendar_id: str):
+        """One calendar, with the location it belongs to ({"calendar": {"locationId": ...}}).
+        Asked while someone waits on the settings page: tried once, short timeout."""
+        return await self._request("GET", f"/calendars/{calendar_id}", read_tries=1, timeout=5.0)
 
     async def search_contact_by_phone(self, phone: str, ): 
         return await self._request("GET", "/contacts", params={"phone": phone, "locationId": self.location_id})

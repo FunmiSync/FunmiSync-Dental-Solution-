@@ -61,12 +61,17 @@ dental system API
 1. Create `app/integrations/crm/<name>/` (or `practice/<name>/`): a client that calls
    `call_provider` with the vendor's own error subclasses, and an adapter implementing the port.
 2. List the adapter in the registry (`crm/registry.py` or `practice/registry.py`).
-3. Write its adapter tests like `tests/test_crm_adapters.py` or `tests/test_practice_adapters.py`.
+3. Name its credentials in `services/clinic_connections.CREDENTIAL_NAMES`: they are saved in the
+   clinic's `clinic_integrations` row, not in new columns.
+4. Write its adapter tests like `tests/test_crm_adapters.py` or `tests/test_practice_adapters.py`.
 
 The webhook route, the line, retries, the dead queue, alerts and sync logs need no change.
 A CRM's webhook URL is `/webhook/<adapter name>/<clinic id>`. A CRM adapter also answers
 `account_timezone` (the timezone its account keeps appointment times in, or `None` if the CRM
-cannot say), which registration checks against the clinic's timezone.
+cannot say), which registration checks against the clinic's timezone. Its `check_sender` gets
+the clinic's webhook secrets that work now (current first) and says which one the request
+carried. A dental system's adapter answers `check_keys`, which the settings page calls before
+saving new keys.
 
 ## Technology Stack
 
@@ -273,7 +278,7 @@ Events are never dropped for their age. Retries are counted, and stop after five
 | The CRM's location keeps another clock than the clinic (its timezone was changed in the CRM after registration). Asked once a turn, before anything is sent | Pauses the clinic's line before anything is booked (no event uses its retries). Asks again every 10 minutes, for as long as it takes; once the clocks agree the alert closes and the held changes go in order. If the CRM cannot answer, its last answer stands | The clinic, once (`crm_timezone`) |
 | OpenDental does not answer (timeout, connection, 5xx) | Pauses the clinic's line and tries again after 2, then 5, then 15 minutes, for as long as it takes. Not counted as a retry | After an hour: the clinic |
 | A timed-out booking or patient may still show in OpenDental | Checked again after 2 minutes; settles within 10. Not counted | Nobody (it settles itself) |
-| OpenDental rejects the clinic's API keys | Pauses the clinic's line (no event uses its retries). Checks again every 10 minutes, 5 times; then waits for new keys. `resume_after_new_keys` (or `tools.sync_line resume`) restarts it at once | The clinic, at the first rejection |
+| OpenDental rejects the clinic's API keys | Pauses the clinic's line (no event uses its retries). Checks again every 10 minutes, 5 times; then waits for new keys. `resume_after_new_keys` (or `tools.sync_line resume`) restarts it at once; saving new keys on the settings page does this | The clinic, at the first rejection |
 | A clinic problem: chair mapping, patient match, no free slot, a request OpenDental refuses, a booked appointment moved to another contact, a chair's day OpenDental does not return in full | `needs_attention`; retried after 1 min, 5 min, 30 min, 2 h and 6 h | The clinic, at the first failure |
 | A problem in our app (including an OpenDental answer that is not what its API documents), or an outcome a person must settle | `retrying` (or `waiting` for a person); same five retries | Our team (logs; a person-to-settle case at once) |
 | The fifth retry fails too | `dead`: kept in the **dead queue**, never resent on its own | Our team (`dead_queue` alert) |
@@ -465,8 +470,7 @@ Everything is stored in UTC. Each clinic registers an IANA timezone (`clinic_tim
 - **Registration checks the CRM agrees.** Before saving, it asks the CRM which timezone the
   account keeps its times in (GoHighLevel: `GET /locations/{location_id}`, one try, 5 s). If the
   two keep different time (compared by clock, so `US/Central` matches `America/Chicago`), it
-  refuses with a 400 that names both, because bookings would land hours off and the
-  timezone cannot be changed after registration yet. The clocks must agree at every moment of
+  refuses with a 400 that names both, because bookings would land hours off. The clocks must agree at every moment of
   the next three years, checked at each clock change of either zone (`same_clock`): Jerusalem
   and Athens agree most of the year but change on different days, so they do not match. If the CRM cannot say (slow, down, key
   refused, no timezone in its reply), the clinic is registered and a warning is logged.
@@ -475,6 +479,8 @@ Everything is stored in UTC. Each clinic registers an IANA timezone (`clinic_tim
   because the location's timezone can be changed later in the CRM: its 09:00 would then be
   booked as 08:00. A line held for this asks every 10 minutes and moves on as soon as the
   clocks agree (see the table under "CRM events").
+- **The clinic can change its timezone** on its settings page, but only to the clock the CRM
+  location keeps, checked the same way (see "Clinic settings").
 
 ### Audit logs
 
@@ -522,6 +528,13 @@ What each log shows:
 | KYC opened, refused, verified | `kyc_started`, `kyc_refused`, `kyc_verified` | the DSO's wallet | a stand-alone clinic's wallet |
 | Funding started; succeeded or failed | `funding_started`, `funding_succeeded`, `funding_failed` | the DSO's wallet | a stand-alone clinic's wallet |
 | Webhook secret viewed | `webhook_secret_viewed` | | yes |
+| OpenDental keys changed, or refused by OpenDental | `practice_keys_changed` | | yes |
+| CRM key or location changed, or refused by the CRM | `crm_connection_changed` | | yes |
+| Chair map changed | `chair_map_changed` | | yes |
+| Clinic renamed (old and new name) | `clinic_renamed` | | yes |
+| Timezone changed (old and new), or refused | `clinic_timezone_changed` | | yes |
+| New webhook secret | `webhook_secret_rotated` | | yes |
+| Old webhook secret stopped (by a person, or by FumiSync once the CRM sends the new one) | `webhook_secret_previous_stopped` | | yes |
 | Syncing restarted after new OpenDental keys | `practice_keys_resumed` | | yes |
 | Failed changes resent to OpenDental (our team) | `changes_resent` | | yes |
 
@@ -533,8 +546,8 @@ the DSO's admins and managers). Its wallet is created by the clinic's own admin 
 and the row names whoever did.
 
 Everything else about a clinic stays in the clinic's own log. Not tracked yet: role changes,
-removing a member, switching a clinic back on, settings changes and a new webhook secret (no
-routes for them yet), and deleting a clinic (no route). Sign-in lockouts are not tracked.
+removing a member, switching a clinic back on, and deleting a clinic (no routes for them yet).
+Sign-in lockouts are not tracked. A settings row never holds a key or a secret.
 
 - **Saved with the change.** `services/audit_logs.record_event` joins the caller's transaction:
   a change is never saved without its row, nor a row without its change.
@@ -551,6 +564,76 @@ routes for them yet), and deleting a clinic (no route). Sign-in lockouts are not
 Revision `f4a100000006` adds the columns (all nullable, `shown` false by default), an index per
 log and the trigger. Apply it before deploying this code: readiness reports "upgrade required"
 without it, and older code ignores the new columns.
+
+### Clinic settings
+
+A clinic's own page for what it needs to keep syncing: its OpenDental keys, its CRM key and
+location, its chair map, its webhook secret, and its name and timezone. The clinic's whole team
+sees it; its admins and managers change it. No DSO role opens it: the DSO runs the business,
+the clinic's team runs the clinic. A switched-off clinic's settings cannot be changed (403).
+
+```
+GET    /clinics/{clinic_id}/settings                     the page (can_edit: may this person change it)
+PUT    /clinics/{clinic_id}/settings/dental-keys         {"developer_key", "customer_key"}
+PUT    /clinics/{clinic_id}/settings/crm-connection      {"api_key", "location_id", "calendar_id"}
+PUT    /clinics/{clinic_id}/settings/chair-map           {"chair_map": {"Scheduled": [{"calendar_id", "operatories": [1, 2]}]}}
+PATCH  /clinics/{clinic_id}/settings                     {"clinic_name"?, "clinic_timezone"?}
+POST   /clinics/{clinic_id}/settings/webhook-secret      {"stop_old_now": false}
+DELETE /clinics/{clinic_id}/settings/webhook-secret/old
+```
+
+- **Keys are never shown back.** Once saved, a key never leaves the server. The page says whether
+  every key is saved, who changed it and when (name and email; empty for keys saved before this
+  page, or when that person's account is gone). Not even the last four characters.
+- **Keys are checked before they are saved.** New OpenDental keys read the clinic's chairs
+  (`GET /operatories`, no patient data); a new GoHighLevel key, location and calendar read the
+  location (`GET /locations/{id}`), then the calendar (`GET /calendars/{id}`, which names its
+  location). Each is tried once, as a person is waiting. If the provider clearly refuses them,
+  nothing is saved (400, and a `refused` row in the clinic's log): keys refused, no such
+  location or calendar, or a calendar of another location. If it cannot answer (down, slow), or
+  answers about the calendar in a way GoHighLevel does not document, they are saved anyway and
+  the answer has `"checked": false`: wrong keys then only hold the clinic's changes, with an
+  alert, as before. A wrong key does not trip the provider's circuit breaker for the clinic's
+  line (only outages do).
+- **The CRM key, location and calendar change together.** A GoHighLevel calendar belongs to one
+  location, and it is the calendar appointments from OpenDental are booked on, so a clinic
+  without a readable one counts as "settings incomplete". The page shows the location and
+  calendar ids (they are not keys); the log names what changed ("Changed the GoHighLevel
+  location from A to B, calendar from C to D and key"). Saving the same values again changes
+  nothing.
+- **New OpenDental keys restart a waiting line.** If OpenDental had rejected the old keys, the
+  line starts again at once (`clinic_line.resume_after_new_keys`) and the answer has
+  `"sync_restarted": true`.
+- **A new CRM location on another clock is still saved**, with a warning in the answer: a clinic
+  moving to such a location changes both, and neither may block the other. Until the clocks
+  agree, the line holds the clinic's changes (none are lost).
+- **The timezone** can be changed only to the clock the CRM location keeps (checked as at
+  registration; allowed when the CRM cannot say). Appointments already booked are not touched.
+- **The chair map** follows registration's rules. Changes held for a calendar with no chair go
+  through at their next retry (one already in the dead queue needs `tools.sync_line replay`).
+- **A new webhook secret** is shown once, in the answer, to paste into the CRM workflow. The old
+  one keeps working for 24 hours, so webhooks are not refused while the workflow is updated; it
+  stops sooner once the CRM sends the new one (FumiSync writes that row), or at once with
+  `stop_old_now` or `DELETE .../webhook-secret/old` (it leaked). Rotating again stops the
+  secret before the old one.
+- **Every change is in the clinic's log** (category `settings`): who changed what. Keys and
+  secrets never; plain settings show the old and new value ("Changed the timezone from UTC to
+  America/New_York").
+
+Where the keys live: `clinic_integrations`, one row per clinic and connection (`practice`,
+`crm`), so another CRM or dental system is a new provider name and new credential names, not
+new columns (`services/clinic_connections.CREDENTIAL_NAMES`). Each credential is encrypted on
+its own; the CRM's row also holds the webhook secret and, after a rotation, the previous one.
+The clinic is loaded with its rows (`RegisteredClinics.integrations`, one more query per
+query), so `clinic.connection("practice")` works anywhere, also in async code.
+
+Revision `f4a100000007` creates the table and copies every clinic's encrypted keys into it as
+they are (no encryption key needed). The old columns on `registered_clinics` stay, may be empty
+from now on, and are no longer read: the code still on Render keeps working between the
+migration and the deploy. A later migration drops them. A clinic the old code registers in that
+window has no connections: its team saves its keys on the settings page, which creates them.
+Readiness reports "upgrade required" without the table. Apply `f4a100000002` to `f4a100000007`
+in order.
 
 `tests/test_mvc_architecture.py` fails if an `async def` never awaits or a session call
 (`commit`, `execute`, ...) is not awaited.

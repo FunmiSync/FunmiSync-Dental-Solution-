@@ -26,7 +26,8 @@ from app.integrations.crm.registry import crm_adapter_for
 from app.models.entities import AppointmentSyncLog, InboundEvent, RegisteredClinics, SyncDirection
 from app.security.encryption import decode_secret, encrypt_json_secret, encrypt_secret
 from app.security.webhook_secret import WEBHOOK_SECRET_HEADER
-from app.services.audit_logs import person, record_event
+from app.services.audit_logs import FUMISYNC, person, record_event
+from app.services.clinic_connections import CRM, webhook_secrets_now
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService, SyncLogInput
 from app.services.clinic_health import mark_webhook_auth_failed, reset_webhook_failure_after_success
 from app.services.errors import Conflict, NotFound, OperationFailed, PermissionDenied
@@ -61,6 +62,31 @@ async def record_webhook_auth_failure(db: AsyncSession, clinic: RegisteredClinic
         raise OperationFailed("Unable to update webhook failure state") from exc
     if clinic.dso_id:
         await invalidate_dso_clinic_list_cache(dso_id=clinic.dso_id)
+
+
+def webhook_secrets(clinic: RegisteredClinics) -> list[str | None]:
+    """The secrets a webhook for this clinic may carry now, current first."""
+    return webhook_secrets_now(clinic.connection(CRM), datetime.now(timezone.utc))
+
+
+async def note_secret_used(db: AsyncSession, clinic: RegisteredClinics, used: int) -> None:
+    """The webhook carried the current secret (used 0): if the previous one still works after
+    a rotation, it stops now, because the CRM is sending the new one."""
+    connection = clinic.connection(CRM)
+    if used != 0 or connection is None or not connection.previous_webhook_secret:
+        return
+    connection.previous_webhook_secret = None
+    connection.previous_secret_until = None
+    record_event(db, by=FUMISYNC, action="webhook_secret_previous_stopped", category="settings",
+                 summary="The old webhook secret stopped working: the CRM is sending the new one",
+                 clinic_id=clinic.id, entity_type="clinic", entity_id=clinic.id)
+    try:
+        await db.commit()
+    except SQLAlchemyError:
+        # The next webhook with the new secret tries again; this one is still accepted.
+        await db.rollback()
+        logger.exception("Could not stop the previous webhook secret", extra={"clinic_id": str(clinic.id)})
+        await reload_expired(db, clinic)
 
 
 async def accept_webhook_event(db: AsyncSession, clinic: RegisteredClinics, *, crm_type: str, payload: dict) -> dict:
@@ -108,15 +134,21 @@ async def show_webhook_config(db, clinic: RegisteredClinics, *, viewer) -> dict:
 
 
 def webhook_config_for(clinic: RegisteredClinics) -> dict:
-    header_value = decode_secret(clinic.webhook_secret)
+    connection = clinic.connection(CRM)
+    header_value = decode_secret(connection.webhook_secret) if connection is not None else None
     if header_value is None:
         logger.error("Webhook secret could not be decoded", extra={"clinic_id": str(clinic.id)})
         raise OperationFailed("Webhook secret could not be decoded")
     return {
-        "webhook_url": f"{settings.backend_base_url}/webhook/{clinic.crm_type}/{clinic.id}",
+        "webhook_url": webhook_url(clinic),
         "header_name": WEBHOOK_SECRET_HEADER,
         "header_value": header_value,
     }
+
+
+def webhook_url(clinic: RegisteredClinics) -> str:
+    """Where the clinic's CRM workflow sends its webhooks."""
+    return f"{settings.backend_base_url}/webhook/{clinic.crm_type}/{clinic.id}"
 
 
 # ------------------------------------------------------------- pipeline

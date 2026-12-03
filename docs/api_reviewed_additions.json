@@ -1593,5 +1593,1190 @@
         "description": "One row of a DSO's or a clinic's audit log. Who did it by name and email, never by id."
       }
     }
+  },
+  "clinic_settings": {
+    "_reviewed": "2026-12-03: new routes only, existing routes unchanged (the clinic settings page). GET /clinics/{clinic_id}/settings: the clinic's whole team; can_edit says whether the viewer may change it. Saved keys are never returned: keys_saved, keys_changed_at and keys_changed_by (name, email) only; the CRM's location_id and calendar_id are shown. Changes, for the clinic's admins and managers: PUT dental-keys and PUT crm-connection (api_key, location_id and calendar_id together; checked with the provider first; 400 when it refuses them; checked=false when it could not answer and they were saved anyway), PUT chair-map and PATCH (clinic_name, clinic_timezone; 204), POST webhook-secret (the new secret, shown once; the old one works until old_secret_works_until, null with stop_old_now) and DELETE webhook-secret/old. A switched-off clinic: 403.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/settings",
+        "options": {
+          "response_model": "clinic_settings_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/clinics/{clinic_id}/settings",
+        "options": {
+          "status_code": 204
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "clinic_details_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/chair-map",
+        "options": {
+          "status_code": 204
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "chair_map_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/crm-connection",
+        "options": {
+          "response_model": "keys_saved_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "crm_connection_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/dental-keys",
+        "options": {
+          "response_model": "keys_saved_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "dental_keys_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/settings/webhook-secret",
+        "options": {
+          "response_model": "webhook_secret_rotated_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "webhook_secret_rotate_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/clinics/{clinic_id}/settings/webhook-secret/old",
+        "options": {
+          "response_model": "webhook_secret_stopped_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "chair_map_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "chair_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": true
+          }
+        }
+      },
+      "clinic_details_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "clinic_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "clinic_timezone": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "clinic_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "can_edit": {
+            "type": "bool",
+            "required": true
+          },
+          "dental_system": {
+            "type": "dental_system_settings_out",
+            "required": true
+          },
+          "crm": {
+            "type": "crm_settings_out",
+            "required": true
+          },
+          "chair_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": true
+          }
+        }
+      },
+      "crm_connection_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "api_key": {
+            "type": "str",
+            "required": true
+          },
+          "location_id": {
+            "type": "str",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "crm_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "provider": {
+            "type": "str",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "location_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "calendar_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "keys_saved": {
+            "type": "bool",
+            "required": true
+          },
+          "keys_changed_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "keys_changed_by": {
+            "type": "Optional[settings_changed_by_out]",
+            "required": false,
+            "default": null
+          },
+          "webhook_url": {
+            "type": "str",
+            "required": true
+          },
+          "webhook_secret_changed_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "webhook_secret_changed_by": {
+            "type": "Optional[settings_changed_by_out]",
+            "required": false,
+            "default": null
+          },
+          "old_webhook_secret_works_until": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dental_keys_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "developer_key": {
+            "type": "str",
+            "required": true
+          },
+          "customer_key": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "dental_system_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "provider": {
+            "type": "str",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "keys_saved": {
+            "type": "bool",
+            "required": true
+          },
+          "keys_changed_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "keys_changed_by": {
+            "type": "Optional[settings_changed_by_out]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "keys_saved_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "checked": {
+            "type": "bool",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "sync_restarted": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "settings_changed_by_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "email": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "webhook_secret_rotate_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "stop_old_now": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "webhook_secret_rotated_out": {
+        "bases": [
+          "webhook_config_out"
+        ],
+        "fields": {
+          "old_secret_works_until": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "webhook_secret_stopped_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "stopped": {
+            "type": "bool",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/clinics/{clinic_id}/settings": {
+        "get": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Get Clinic Settings",
+          "operationId": "get_clinic_settings_clinics__clinic_id__settings_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/clinic_settings_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "patch": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Change Clinic Details",
+          "operationId": "change_clinic_details_clinics__clinic_id__settings_patch",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/clinic_details_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/dental-keys": {
+        "put": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Change Dental Keys",
+          "operationId": "change_dental_keys_clinics__clinic_id__settings_dental_keys_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/dental_keys_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/keys_saved_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/crm-connection": {
+        "put": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Change Crm Connection",
+          "operationId": "change_crm_connection_clinics__clinic_id__settings_crm_connection_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/crm_connection_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/keys_saved_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/chair-map": {
+        "put": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Change Chair Map",
+          "operationId": "change_chair_map_clinics__clinic_id__settings_chair_map_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/chair_map_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/webhook-secret": {
+        "post": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Rotate Webhook Secret",
+          "description": "A new secret, shown once: paste it into the CRM workflow. The old one keeps working for\n24 hours, or until the CRM sends the new one; stop_old_now ends it at once.",
+          "operationId": "rotate_webhook_secret_clinics__clinic_id__settings_webhook_secret_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/webhook_secret_rotate_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/webhook_secret_rotated_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/webhook-secret/old": {
+        "delete": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Stop Old Webhook Secret",
+          "operationId": "stop_old_webhook_secret_clinics__clinic_id__settings_webhook_secret_old_delete",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/webhook_secret_stopped_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "chair_map_in": {
+        "properties": {
+          "chair_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Chair Map"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chair_map"
+        ],
+        "title": "chair_map_in"
+      },
+      "clinic_details_in": {
+        "properties": {
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "clinic_timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Timezone"
+          }
+        },
+        "type": "object",
+        "title": "clinic_details_in",
+        "description": "Leave out what does not change."
+      },
+      "clinic_settings_out": {
+        "properties": {
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "dental_system": {
+            "$ref": "#/components/schemas/dental_system_settings_out"
+          },
+          "crm": {
+            "$ref": "#/components/schemas/crm_settings_out"
+          },
+          "chair_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Chair Map"
+          }
+        },
+        "type": "object",
+        "required": [
+          "clinic_id",
+          "clinic_name",
+          "clinic_timezone",
+          "can_edit",
+          "dental_system",
+          "crm",
+          "chair_map"
+        ],
+        "title": "clinic_settings_out"
+      },
+      "crm_connection_in": {
+        "properties": {
+          "api_key": {
+            "type": "string",
+            "title": "Api Key"
+          },
+          "location_id": {
+            "type": "string",
+            "title": "Location Id"
+          },
+          "calendar_id": {
+            "type": "string",
+            "title": "Calendar Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "api_key",
+          "location_id",
+          "calendar_id"
+        ],
+        "title": "crm_connection_in",
+        "description": "All three together: a calendar belongs to one location, and the key must reach both."
+      },
+      "crm_settings_out": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "location_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Location Id"
+          },
+          "calendar_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Id"
+          },
+          "keys_saved": {
+            "type": "boolean",
+            "title": "Keys Saved"
+          },
+          "keys_changed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keys Changed At"
+          },
+          "keys_changed_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/settings_changed_by_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "webhook_url": {
+            "type": "string",
+            "title": "Webhook Url"
+          },
+          "webhook_secret_changed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Webhook Secret Changed At"
+          },
+          "webhook_secret_changed_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/settings_changed_by_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "old_webhook_secret_works_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Old Webhook Secret Works Until"
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider",
+          "name",
+          "keys_saved",
+          "webhook_url"
+        ],
+        "title": "crm_settings_out"
+      },
+      "dental_keys_in": {
+        "properties": {
+          "developer_key": {
+            "type": "string",
+            "title": "Developer Key"
+          },
+          "customer_key": {
+            "type": "string",
+            "title": "Customer Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "developer_key",
+          "customer_key"
+        ],
+        "title": "dental_keys_in"
+      },
+      "dental_system_settings_out": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "keys_saved": {
+            "type": "boolean",
+            "title": "Keys Saved"
+          },
+          "keys_changed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keys Changed At"
+          },
+          "keys_changed_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/settings_changed_by_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider",
+          "name",
+          "keys_saved"
+        ],
+        "title": "dental_system_settings_out"
+      },
+      "keys_saved_out": {
+        "properties": {
+          "checked": {
+            "type": "boolean",
+            "title": "Checked"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "sync_restarted": {
+            "type": "boolean",
+            "title": "Sync Restarted",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "checked",
+          "message"
+        ],
+        "title": "keys_saved_out"
+      },
+      "settings_changed_by_out": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "settings_changed_by_out"
+      },
+      "webhook_secret_rotate_in": {
+        "properties": {
+          "stop_old_now": {
+            "type": "boolean",
+            "title": "Stop Old Now",
+            "default": false
+          }
+        },
+        "type": "object",
+        "title": "webhook_secret_rotate_in"
+      },
+      "webhook_secret_rotated_out": {
+        "properties": {
+          "webhook_url": {
+            "type": "string",
+            "title": "Webhook Url"
+          },
+          "header_name": {
+            "type": "string",
+            "title": "Header Name"
+          },
+          "header_value": {
+            "type": "string",
+            "title": "Header Value"
+          },
+          "old_secret_works_until": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Old Secret Works Until"
+          }
+        },
+        "type": "object",
+        "required": [
+          "webhook_url",
+          "header_name",
+          "header_value"
+        ],
+        "title": "webhook_secret_rotated_out"
+      },
+      "webhook_secret_stopped_out": {
+        "properties": {
+          "stopped": {
+            "type": "boolean",
+            "title": "Stopped"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stopped"
+        ],
+        "title": "webhook_secret_stopped_out"
+      }
+    }
   }
 }
