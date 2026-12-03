@@ -27,8 +27,10 @@
     ]
   },
   "audit_logs": {
-    "ddl": "\nCREATE TABLE audit_logs (\n\tclinic_id UUID, \n\tentity_type VARCHAR NOT NULL, \n\tentity_id VARCHAR, \n\taction VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tsource VARCHAR NOT NULL, \n\tdetails JSON, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id)\n)\n\n",
+    "ddl": "\nCREATE TABLE audit_logs (\n\tclinic_id UUID, \n\tentity_type VARCHAR NOT NULL, \n\tentity_id VARCHAR, \n\taction VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tsource VARCHAR NOT NULL, \n\tdetails JSON, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tdso_id UUID, \n\tshown BOOLEAN DEFAULT false NOT NULL, \n\tcategory VARCHAR, \n\tsummary TEXT, \n\ttarget VARCHAR, \n\tactor_kind VARCHAR, \n\tactor_user_id UUID, \n\tactor_name VARCHAR, \n\tactor_email VARCHAR, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id)\n)\n\n",
     "indexes": [
+      "CREATE INDEX ix_audit_logs_clinic_log ON audit_logs (clinic_id, created_at, id) WHERE shown",
+      "CREATE INDEX ix_audit_logs_dso_log ON audit_logs (dso_id, created_at, id) WHERE shown",
       "CREATE UNIQUE INDEX ix_audit_logs_id ON audit_logs (id)"
     ]
   },
@@ -41,11 +43,13 @@
     ]
   },
   "registered_clinics": {
-    "ddl": "\nCREATE TABLE registered_clinics (\n\tcrm_type VARCHAR NOT NULL, \n\tclinic_name VARCHAR NOT NULL, \n\tclinic_number INTEGER NOT NULL, \n\tclinic_timezone VARCHAR NOT NULL, \n\tod_developer_key VARCHAR NOT NULL, \n\tod_customer_key VARCHAR NOT NULL, \n\tcrm_api_key VARCHAR NOT NULL, \n\twebhook_secret VARCHAR, \n\tlocation_id VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\toperatory_calendar_map JSON, \n\towner_id UUID NOT NULL, \n\tdso_id UUID, \n\tlast_webhook_auth_failed_at TIMESTAMP WITH TIME ZONE, \n\twebhook_auth_failure_count INTEGER DEFAULT '0' NOT NULL, \n\tod_health_status VARCHAR, \n\tod_health_reason VARCHAR, \n\tod_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tsync_paused_until TIMESTAMP WITH TIME ZONE, \n\tcrm_health_status VARCHAR, \n\tcrm_health_reason VARCHAR, \n\tcrm_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tis_disabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tdisabled_at TIMESTAMP WITH TIME ZONE, \n\tdisabled_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(owner_id) REFERENCES users (id) ON DELETE RESTRICT, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(disabled_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE registered_clinics (\n\tcrm_type VARCHAR NOT NULL, \n\tclinic_name VARCHAR NOT NULL, \n\tclinic_number INTEGER NOT NULL, \n\tclinic_timezone VARCHAR NOT NULL, \n\tod_developer_key VARCHAR NOT NULL, \n\tod_customer_key VARCHAR NOT NULL, \n\tcrm_api_key VARCHAR NOT NULL, \n\twebhook_secret VARCHAR, \n\tlocation_id VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\toperatory_calendar_map JSON, \n\towner_id UUID NOT NULL, \n\tdso_id UUID, \n\tlast_webhook_auth_failed_at TIMESTAMP WITH TIME ZONE, \n\twebhook_auth_failure_count INTEGER DEFAULT '0' NOT NULL, \n\tod_health_status VARCHAR, \n\tod_health_reason VARCHAR, \n\tod_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tsync_paused_until TIMESTAMP WITH TIME ZONE, \n\tpractice_key_checks INTEGER DEFAULT '0' NOT NULL, \n\tcrm_health_status VARCHAR, \n\tcrm_health_reason VARCHAR, \n\tcrm_health_changed_at TIMESTAMP WITH TIME ZONE, \n\tis_disabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tdisabled_at TIMESTAMP WITH TIME ZONE, \n\tdisabled_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(owner_id) REFERENCES users (id) ON DELETE RESTRICT, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(disabled_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_registered_clinics_dso_id ON registered_clinics (dso_id)",
       "CREATE INDEX ix_registered_clinics_is_disabled ON registered_clinics (is_disabled)",
-      "CREATE UNIQUE INDEX ix_registered_clinics_id ON registered_clinics (id)"
+      "CREATE UNIQUE INDEX ix_registered_clinics_id ON registered_clinics (id)",
+      "CREATE UNIQUE INDEX uq_dso_clinic_number ON registered_clinics (dso_id, clinic_number) WHERE dso_id IS NOT NULL",
+      "CREATE UNIQUE INDEX uq_standalone_clinic_name ON registered_clinics (owner_id, clinic_name) WHERE dso_id IS NULL"
     ]
   },
   "inbound_events": {
@@ -74,6 +78,21 @@
     "indexes": [
       "CREATE INDEX ix_user_notifications_user_created ON user_notifications (user_id, created_at)",
       "CREATE UNIQUE INDEX ix_user_notifications_id ON user_notifications (id)"
+    ]
+  },
+  "member_invites": {
+    "ddl": "\nCREATE TABLE member_invites (\n\temail VARCHAR NOT NULL, \n\ttoken_hash VARCHAR NOT NULL, \n\tscope_type scope_type_enum NOT NULL, \n\trole role_type_enum NOT NULL, \n\tdso_id UUID, \n\tclinic_id UUID, \n\tcreated_by UUID, \n\texpires_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\taccepted_at TIMESTAMP WITH TIME ZONE, \n\trevoked_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tUNIQUE (token_hash), \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(created_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_member_invites_id ON member_invites (id)",
+      "CREATE UNIQUE INDEX uq_pending_clinic_invite ON member_invites (email, clinic_id) WHERE scope_type = 'CLINIC' AND accepted_at IS NULL AND revoked_at IS NULL",
+      "CREATE UNIQUE INDEX uq_pending_dso_invite ON member_invites (email, dso_id) WHERE scope_type = 'DSO' AND accepted_at IS NULL AND revoked_at IS NULL"
+    ]
+  },
+  "alert_emails": {
+    "ddl": "\nCREATE TABLE alert_emails (\n\talert_id UUID NOT NULL, \n\tuser_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tnext_attempt_at TIMESTAMP WITH TIME ZONE, \n\tattempts INTEGER DEFAULT '0' NOT NULL, \n\tsent_at TIMESTAMP WITH TIME ZONE, \n\tlast_error VARCHAR, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_alert_email_recipient UNIQUE (alert_id, user_id), \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE CASCADE, \n\tFOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_alert_emails_due ON alert_emails (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
+      "CREATE UNIQUE INDEX ix_alert_emails_id ON alert_emails (id)"
     ]
   }
 }

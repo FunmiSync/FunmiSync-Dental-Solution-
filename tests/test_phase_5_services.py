@@ -22,7 +22,10 @@ from app.security.encryption import decode_secret, encrypt_secret
 from app.security.oauth2 import hashpassword
 from app.services import invite_service
 from app.services.auth.authentication import authenticate_with_google, authenticate_with_password
-from app.services.errors import AuthenticationFailed, Gone, NotFound, PermissionDenied, TooManyRequests
+from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
+from app.integrations.crm.ghl.adapter import GhlCrm
+from app.integrations.crm.ghl.client import GhlAuthError, GhlUnavailableError
+from app.services.errors import AuthenticationFailed, Conflict, Gone, InvalidRequest, NotFound, PermissionDenied, TooManyRequests
 from app.services.registration import RegistrationConflict, register_dso_clinic, register_standalone_clinic
 from app.services.workspace_service import build_my_workspaces
 
@@ -99,8 +102,8 @@ class ServiceTestCase(unittest.IsolatedAsyncioTestCase):
         await self.membership(owner, RoleType.ADMIN, dso=row)
         return row
 
-    async def clinic(self, owner, *, name="Main Street", dso=None):
-        row = RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name=name, clinic_number=1, clinic_timezone="UTC",
+    async def clinic(self, owner, *, name="Main Street", dso=None, number=1):
+        row = RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name=name, clinic_number=number, clinic_timezone="UTC",
                                 od_developer_key=encrypt_secret("key"), od_customer_key=encrypt_secret("key"),
                                 crm_api_key=encrypt_secret("key"), location_id="location",
                                 calendar_id=encrypt_secret("calendar"), owner_id=owner.id,
@@ -111,6 +114,14 @@ class ServiceTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class ClinicRegistrationTests(ServiceTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        # A stand-in for GoHighLevel's location lookup; it agrees with the form unless a test says otherwise.
+        self.crm_timezone = AsyncMock(return_value="America/New_York")
+        patcher = patch.object(GhlCrm, "account_timezone", self.crm_timezone)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     async def test_dso_clinic_is_owned_by_dso_owner_and_administered_by_creator(self):
         owner, manager = await self.user("owner@example.com"), await self.user("manager@example.com")
         dso = await self.dso(owner)
@@ -146,6 +157,108 @@ class ClinicRegistrationTests(ServiceTestCase):
                 await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(clinic_name="Other"), actor_user_id=owner.id)
         self.assertEqual(await self.count(RegisteredClinics), 2)
 
+    async def test_a_timezone_the_crm_disagrees_with_is_refused_and_nothing_is_saved(self):
+        owner = await self.user("owner@example.com")
+        dso = await self.dso(owner)
+        self.crm_timezone.return_value = "America/Chicago"
+
+        with self.assertRaisesRegex(InvalidRequest, "GoHighLevel keeps this location's appointment times in "
+                                    "America/Chicago, but the clinic's timezone was entered as America/New_York"):
+            await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+        with patch("app.services.registration.invalidate_dso_clinic_list_cache"), \
+                self.assertRaisesRegex(InvalidRequest, "Choose America/Chicago"):
+            await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(), actor_user_id=owner.id)
+
+        self.assertEqual(await self.count(RegisteredClinics), 0)
+        self.crm_timezone.assert_awaited_with(api_key="crm-key", account_ref="location")
+
+    async def test_the_same_clock_under_another_name_is_accepted(self):
+        # Older GoHighLevel locations carry legacy names; US/Eastern keeps New York's time all year.
+        owner = await self.user("owner@example.com")
+        self.crm_timezone.return_value = "US/Eastern"
+        clinic = await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+        self.assertEqual(clinic.clinic_timezone, "America/New_York")  # what the clinic chose is kept
+
+    async def test_when_the_crm_cannot_say_the_clinic_is_registered_and_that_is_logged(self):
+        answers = (GhlUnavailableError("slow"), GhlAuthError("keys refused"), CircuitBreakerOpenError("open"),
+                   None, "Not/A_Zone")
+        for number, answer in enumerate(answers):
+            with self.subTest(answer=repr(answer)):
+                self.crm_timezone.side_effect = answer if isinstance(answer, Exception) else None
+                self.crm_timezone.return_value = None if isinstance(answer, Exception) else answer
+                owner = await self.user(f"owner{number}@example.com")
+                with self.assertLogs("app.services.crm_clock", "WARNING") as logs:
+                    await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+                self.assertIn("Clinic timezone not checked", logs.output[0])
+        self.assertEqual(await self.count(RegisteredClinics), len(answers))
+
+    async def test_no_database_transaction_waits_on_the_crm(self):
+        owner = await self.user("owner@example.com")
+        in_transaction = []
+
+        async def answer(**_):
+            in_transaction.append(self.db.in_transaction())
+            return "America/New_York"
+        self.crm_timezone.side_effect = answer
+
+        await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+        self.assertEqual(in_transaction, [False])
+
+
+def first_check_sees_nothing(db, method="scalar"):
+    """Another request saves the same thing between this request's "does it exist?" check and
+    its insert (a double click, two people at once): the check finds nothing."""
+    real = getattr(db, method)
+    calls = []
+
+    async def look(statement, *args, **kwargs):
+        calls.append(statement)
+        if len(calls) == 1:
+            return SimpleNamespace(all=lambda: []) if method == "scalars" else None
+        return await real(statement, *args, **kwargs)
+    return patch.object(db, method, look)
+
+
+class RegistrationRaceTests(ServiceTestCase):
+    """The same clinic registered twice at once: the database's unique rule refuses the second
+    insert, and the second request is answered like any duplicate registration."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        patcher = patch.object(GhlCrm, "account_timezone", AsyncMock(return_value="America/New_York"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = patch("app.services.registration.invalidate_dso_clinic_list_cache", AsyncMock())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_a_standalone_clinic_registered_twice_at_once_is_made_once(self):
+        owner = await self.user("owner@example.com")
+        await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+        with first_check_sees_nothing(self.db), self.assertRaises(RegistrationConflict):
+            await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+        self.assertEqual(await self.count(RegisteredClinics), 1)
+        self.assertEqual(await self.count(RoleAssignment), 1)  # no admin role for the clinic that was not made
+
+    async def test_a_dso_clinic_number_registered_twice_at_once_is_made_once(self):
+        owner = await self.user("owner@example.com")
+        dso = await self.dso(owner)
+        await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(), actor_user_id=owner.id)
+        with first_check_sees_nothing(self.db), self.assertRaises(RegistrationConflict):
+            await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(clinic_name="Elsewhere"),
+                                      actor_user_id=owner.id)
+        self.assertEqual(await self.count(RegisteredClinics), 1)
+
+    async def test_each_rule_covers_only_its_own_kind_of_clinic(self):
+        ada, bola = await self.user("ada@example.com"), await self.user("bola@example.com")
+        await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=ada.id)
+        await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=bola.id)  # another owner
+        await register_standalone_clinic(self.db, payload=clinic_payload(clinic_name="Second"), owner_id=ada.id)
+        ada_group, bola_group = await self.dso(ada), await self.dso(bola, name="Other Group")
+        await register_dso_clinic(self.db, dso=ada_group, payload=clinic_payload(), actor_user_id=ada.id)
+        await register_dso_clinic(self.db, dso=bola_group, payload=clinic_payload(), actor_user_id=bola.id)
+        self.assertEqual(await self.count(RegisteredClinics), 5)  # names and numbers repeat across kinds and groups
+
 
 @patch.object(invite_service, "_now", naive_utc_now)
 @patch.object(invite_service, "invalidate_dso_team_members_cache")
@@ -160,6 +273,34 @@ class InviteServiceTests(ServiceTestCase):
     async def invite_dso(self, email="new@example.com", role="staff", actor=None):
         return await invite_service.create_dso_invite(self.db, dso_id=self.dso_row.id, actor=actor or self.admin,
                                                 email=email, role=role, created_by=self.owner.id)
+
+    async def test_two_invites_for_one_person_at_once_leave_one_pending(self, *_):
+        await self.invite_dso()
+        with first_check_sees_nothing(self.db, "scalars"), self.assertRaises(Conflict):
+            await self.invite_dso(role="manager")
+        pending = [row for row in await self.all_rows(MemberInvite) if row.revoked_at is None]
+        self.assertEqual([row.role for row in pending], [RoleType.STAFF])
+
+    async def test_an_invite_is_issued_under_a_lock_on_the_person_and_scope(self, *_):
+        order = []
+        real_scalars = self.db.scalars
+
+        async def lock(db, name):
+            order.append(("lock", name))
+
+        async def scalars(statement, *args, **kwargs):
+            order.append(("look for pending", None))
+            return await real_scalars(statement, *args, **kwargs)
+        with patch.object(invite_service, "hold_until_commit", lock), patch.object(self.db, "scalars", scalars):
+            await self.invite_dso(email=" New@Example.com ")
+            for number, name in enumerate(("North", "South"), start=1):  # two clinics of the same DSO
+                clinic = await self.clinic(self.owner, name=name, dso=self.dso_row, number=number)
+                await invite_service.create_clinic_invite(self.db, clinic=clinic, email="new@example.com",
+                                                          role="staff", created_by=self.owner.id)
+        locks = [name for step, name in order if step == "lock"]
+        self.assertEqual([step for step, _ in order][:2], ["lock", "look for pending"])  # the lock comes first
+        self.assertEqual(len(set(locks)), 3)  # one per scope: the DSO and each clinic wait only for themselves
+        self.assertTrue(all("new@example.com" in name for name in locks))  # the same person, however typed
 
     async def test_a_new_invite_revokes_the_pending_one_and_stores_only_a_hash(self, *_):
         first = await self.invite_dso()
@@ -221,6 +362,26 @@ class InviteServiceTests(ServiceTestCase):
             await invite_service.accept_invite(self.db, token=token, user=invitee)
         self.assertEqual(len(await self.all_rows(RoleAssignment, user_id=invitee.id)), 0)
 
+    async def test_an_invite_that_expires_while_its_lookup_waits_is_refused(self, *_):
+        invitee = await self.user("new@example.com")
+        token = (await self.invite_dso())["invite_token"]
+        [invite] = await self.all_rows(MemberInvite)
+        expires = invite.expires_at
+        clock = [expires - timedelta(seconds=1)]  # a second before the invite expires
+        real_scalar = self.db.scalar
+
+        async def lookup_waits_for_the_row_lock(statement, *args, **kwargs):
+            found = await real_scalar(statement, *args, **kwargs)
+            if isinstance(found, MemberInvite):
+                clock[0] = expires + timedelta(seconds=1)  # another request held the row; by now it has expired
+            return found
+
+        with patch.object(invite_service, "_now", lambda: clock[0]), \
+                patch.object(self.db, "scalar", lookup_waits_for_the_row_lock), \
+                self.assertRaisesRegex(Gone, "Invite token expired"):
+            await invite_service.accept_invite(self.db, token=token, user=invitee)
+        self.assertEqual(len(await self.all_rows(RoleAssignment, user_id=invitee.id)), 0)
+
     async def test_accepting_into_an_existing_membership_does_not_duplicate_it(self, *_):
         invitee = await self.user("new@example.com")
         await self.membership(invitee, RoleType.STAFF, dso=self.dso_row)
@@ -265,20 +426,30 @@ class WalletAccessThenServiceTests(ServiceTestCase):
         await super().asyncSetUp()
         from app.models.entities import Wallet, WalletStatus, WalletType
         self.Wallet = Wallet
+        from app.security.encryption import encrypt_secret
         wallet = Wallet(id=uuid4(), clinic_id=uuid4(), wallet_type=WalletType.CLINIC, status=WalletStatus.ACTIVE,
-                        currency="USD", cached_balance_minor=0, external_wallet_address="0xabc", kyc_verified=False)
+                        currency="USD", cached_balance_minor=0, external_wallet_address="0xabc", kyc_verified=False,
+                        external_wallet_password_encrypted=encrypt_secret("shown-for-kyc"))
         self.db.add(wallet)
+        self.checker = Users(id=uuid4(), username="checker", email="checker@example.com", password="x")
+        self.db.add(self.checker)
         await self.db.commit()
-        self.wallet_id = wallet.id
+        self.wallet_id, self.checker_id = wallet.id, self.checker.id
         self.db.expunge_all()
 
     async def kyc_status_after_access_check(self, verified):
         from app.security.wallet_access import get_wallet_for_access_check
         from app.services.billing.kyc_service import ToroForgeKYCService
         checked = await get_wallet_for_access_check(db=self.db, wallet_id=self.wallet_id)  # the endpoint keeps it
+        from app.services.billing.wallet_service import ToroForgeWalletService
+        # Verified for the first time: the wallet also gets its new password (tests/test_wallet_kyc.py).
+        keystore = SimpleNamespace(update_key_password=AsyncMock(return_value={"result": True}))
+        wallets = ToroForgeWalletService(self.db, keystore, AsyncMock())
         service = ToroForgeKYCService(self.db, SimpleNamespace(
-            check_address_verified=AsyncMock(return_value={"verified": verified})))
-        result = await service.check_wallet_kyc_status(wallet_id=self.wallet_id)
+            check_address_verified=AsyncMock(return_value={"verified": verified})), wallets=wallets)
+        checker = await self.db.get(Users, self.checker_id)
+        with patch("app.services.billing.wallet_service.invalidate_billing_scope", AsyncMock()):
+            result = await service.check_wallet_kyc_status(wallet_id=self.wallet_id, checked_by=checker)
         return checked, result
 
     async def test_refreshing_kyc_status_works_when_the_provider_changes_it(self):

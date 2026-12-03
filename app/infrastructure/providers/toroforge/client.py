@@ -6,9 +6,12 @@ import random
 from typing import Any, Callable
 from app.config import settings
 import httpx
-from app.infrastructure.circuit_breaker import CircuitBreaker
+from app.infrastructure.circuit_breaker import BreakerCall, CircuitBreaker
 from app.infrastructure.providers.toroforge.config import ToroforgeConfig
-from app.infrastructure.providers.toroforge.exceptions import ToroForgeAuthError, ToroForgeHTTPError, ToroForgeTimeoutError, ToroForgeUnavailableError, ToroForgeValidationError
+from app.infrastructure.providers.toroforge.exceptions import ToroForgeAuthError, ToroForgeHTTPError, ToroForgeNotReachedError, ToroForgeTimeoutError, ToroForgeUnavailableError, ToroForgeValidationError
+
+# Raised before the request left our server (no connection, or none free to send on).
+NOT_SENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
 logger = logging.getLogger(__name__)
 
 class ToroForgeClient:
@@ -127,7 +130,7 @@ class ToroForgeClient:
             base_url: str | None
     ) -> dict[str, Any]:
         if self.breaker is not None and not self.breaker.allow_request():
-             raise ToroForgeUnavailableError(
+             raise ToroForgeNotReachedError(
                 "ToroForge circuit breaker is open. Upstream is temporarily unavailable."
             )
 
@@ -135,46 +138,50 @@ class ToroForgeClient:
         payload = {"op": op, "params": params}
         request_headers = self.build_headers(headers)
 
-        try:
-            response = await self.client.request(
-                method = method.upper(),
-                url=url,
-                json= payload,
-                headers= request_headers
-            )
-
-            response.raise_for_status()
-
+        # Every way this call ends reports to the breaker, or frees its trial slot (BreakerCall).
+        with BreakerCall(self.breaker) as call:
             try:
-                data = response.json()
-            except json.JSONDecodeError as exc:
-                raise ToroForgeValidationError(
-                    f"ToroForge returned non-JSON response for op={op} path={path}"
+                response = await self.client.request(
+                    method = method.upper(),
+                    url=url,
+                    json= payload,
+                    headers= request_headers
+                )
+
+                response.raise_for_status()
+
+                try:
+                    data = response.json()
+                except json.JSONDecodeError as exc:
+                    call.failure()  # a reply we cannot read is a broken provider, like a 5xx
+                    raise ToroForgeValidationError(
+                        f"ToroForge returned non-JSON response for op={op} path={path}"
+                    ) from exc
+
+                call.success()
+                return data
+
+            except NOT_SENT_ERRORS as exc:
+                call.failure()
+                raise ToroForgeNotReachedError(
+                    f"ToroForge could not be reached for op={op} path={path}"
                 ) from exc
 
-            if self.breaker is not None:
-                self.breaker.success()
+            except httpx.TimeoutException as exc:
+                call.failure()
+                raise ToroForgeTimeoutError(
+                    f"ToroForge timeout for op={op} path={path}"
+                ) from exc
 
-            return data 
-        
-        except httpx.TimeoutException as exc:
-            if self.breaker is not None:
-                self.breaker.on_failure()
-            raise ToroForgeTimeoutError(
-                f"ToroForge timeout for op={op} path={path}"
-            ) from exc
-        
-        except httpx.HTTPStatusError as exc:
-            if self.breaker is not None:
-                self.breaker.on_failure()
-            raise self.map_http_status_error(exc, op=op, path=path) from exc
-        
-        except httpx.RequestError as exc:
-            if self.breaker is not None:
-                self.breaker.on_failure()
-            raise ToroForgeUnavailableError(
-                f"ToroForge request error for op={op} path={path}: {exc}"
-            ) from exc
+            except httpx.HTTPStatusError as exc:
+                call.failure()
+                raise self.map_http_status_error(exc, op=op, path=path) from exc
+
+            except httpx.RequestError as exc:
+                call.failure()
+                raise ToroForgeUnavailableError(
+                    f"ToroForge request error for op={op} path={path}: {exc}"
+                ) from exc
 
 
         
@@ -252,57 +259,62 @@ class ToroForgeClient:
             base_url: str | None = None
     ) -> dict[str, Any]:
         if self.breaker is not None and not self.breaker.allow_request():
-            raise ToroForgeUnavailableError(
+            raise ToroForgeNotReachedError(
             "ToroForge circuit breaker is open. Upstream is temporarily unavailable."
         )
 
         url = self.build_url(path=path, base_url=base_url)
         request_headers = self.build_headers(headers)
 
-        try:
-            response = await self.client.request(
-                method = method.upper(),
-                url=url,
-                json=json_body,
-                headers=request_headers
-            )
-
-            response.raise_for_status()
-
+        # Every way this call ends reports to the breaker, or frees its trial slot (BreakerCall).
+        with BreakerCall(self.breaker) as call:
             try:
-                data = response.json()
-            except  json.JSONDecodeError as exc:
-                raise ToroForgeValidationError(
-                f"ToroForge returned non-JSON response for path={path}"
+                response = await self.client.request(
+                    method = method.upper(),
+                    url=url,
+                    json=json_body,
+                    headers=request_headers
+                )
+
+                response.raise_for_status()
+
+                try:
+                    data = response.json()
+                except json.JSONDecodeError as exc:
+                    call.failure()  # a reply we cannot read is a broken provider, like a 5xx
+                    raise ToroForgeValidationError(
+                    f"ToroForge returned non-JSON response for path={path}"
+                    ) from exc
+
+                call.success()
+
+                if not isinstance(data, dict):
+                    raise ToroForgeValidationError(
+                    f"ToroForge returned unexpected JSON response for path={path}: {data}"
+                )
+
+                return data
+            except NOT_SENT_ERRORS as exc:
+                call.failure()
+                raise ToroForgeNotReachedError(
+                f"ToroForge could not be reached for path={path}"
                 ) from exc
-            
-            if self.breaker is not None:
-                self.breaker.success()
 
-            if not isinstance(data, dict):
-                raise ToroForgeValidationError(
-                f"ToroForge returned unexpected JSON response for path={path}: {data}"
-            )
+            except httpx.TimeoutException as exc:
+                call.failure()
+                raise ToroForgeTimeoutError(
+                f"ToroForge timeout for path={path}"
+                ) from exc
 
-            return data 
-        except httpx.TimeoutException as exc:
-            if self.breaker is not None:
-                self.breaker.on_failure()
-            raise ToroForgeTimeoutError(
-            f"ToroForge timeout for path={path}"
+            except httpx.HTTPStatusError as exc:
+                call.failure()
+                raise self.map_http_status_error(exc, op="json_request", path=path) from exc
+
+            except httpx.RequestError as exc:
+                call.failure()
+                raise ToroForgeUnavailableError(
+                f"ToroForge request error for path={path}: {exc}"
             ) from exc
-        
-        except httpx.HTTPStatusError as exc:
-            if self.breaker is not None:
-                self.breaker.on_failure()
-            raise self.map_http_status_error(exc, op="json_request", path=path) from exc
-        
-        except httpx.RequestError as exc:
-            if self.breaker is not None:
-                self.breaker.on_failure()
-            raise ToroForgeUnavailableError(
-            f"ToroForge request error for path={path}: {exc}"
-        ) from exc
             
             
             

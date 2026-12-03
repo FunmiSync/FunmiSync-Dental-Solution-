@@ -3,7 +3,9 @@
 When ToroForge or OpenDental does not answer, ExternalOperations parks the action as
 "uncertain" (or leaves it "in_flight" if the process died mid-call) and refuses to
 repeat it, so a retry can never pay or book twice. Funding starts whose checkout link
-never came back are parked the same way, as pending payments with no provider id.
+never came back are parked the same way, as pending payments with no provider id. A pending
+transfer blocks its treasury, so every one is listed: through its journal entry while the
+call's outcome is unknown, or as an unfinished transfer when the journal has no such entry.
 
 An operator checks the provider, then records here what really happened:
 - happened:  the stored result is reused, so nothing is sent again;
@@ -12,26 +14,28 @@ auto_resolve() does the same from read-only provider checks (reconciliation_chec
 and leaves anything unclear for a person. Every resolution is written to the audit
 log with who checked and why.
 """
+import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.ids import exact_id
 from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_scope
 from app.models.entities import (
     ExternalOperation, LedgerDirection, LedgerEntryType, LedgerStatus, Patients, PaymentTransaction,
     PaymentTransactionStatus, Wallet, WalletLedgerEntry, WalletTransfer, WalletTransferStatus,
 )
 from app.security.encryption import decode_json_secret, encrypt_json_secret, encrypt_secret
-from app.services.audit_logs import record_audit
+from app.services.audit_logs import FUMISYNC, Actor, record_audit, support
 from app.services.billing.funding_service import ToroForgeFundingService
 from app.services.billing.wallet_transfer_service import ToroForgeWalletTransferService
 from app.services.billing_service import money_amount_string
 from app.services.errors import Conflict, InvalidRequest, NotFound, ServiceError
-from app.services.external_operations import ExternalOperations
+from app.services.external_operations import ExternalOperations, request_fingerprint
 from app.services.reconciliation_checks import HAPPENED, UNCLEAR, WAITING, Finding
 
 logger = logging.getLogger(__name__)
@@ -70,7 +74,7 @@ WHERE_TO_CHECK = {
 
 @dataclass
 class StuckItem:
-    kind: str                      # "operation" or "funding_start"
+    kind: str                      # "operation", "funding_start" or "unfinished_transfer"
     id: UUID
     action: str
     state: str
@@ -95,6 +99,10 @@ def _age(created_at: datetime, now: datetime) -> timedelta:
 
 def _transfer_id(operation_key: str) -> UUID:
     return UUID(operation_key.split("#", 1)[0].split(":", 1)[1])
+
+
+def transfer_key(transfer: WalletTransfer) -> str:
+    return f"wallet-transfer:{transfer.id}"
 
 
 # ------------------------------------------------------------------ list
@@ -128,6 +136,23 @@ async def list_unknown_outcomes(db: AsyncSession, *, now: datetime | None = None
             context={"wallet": str(payment.wallet_id),
                      "amount": f"{money_amount_string(amount_minor=payment.amount_minor, currency=payment.currency)} {payment.currency}"},
         ))
+
+    # The worker can stop with a transfer pending and no unknown call in the journal: before the
+    # transfer and its intent were saved together (older code), or after ToroForge's answer was
+    # recorded but before it was applied. Each still blocks the treasury, so each is listed.
+    journal = ExternalOperations(db)
+    transfers = (await db.scalars(
+        select(WalletTransfer).where(WalletTransfer.status == WalletTransferStatus.PENDING).order_by(WalletTransfer.created_at)
+    )).all()
+    for transfer in transfers:
+        operation = await journal.get(transfer_key(transfer))
+        if operation is not None and operation.state in UNKNOWN_STATES:
+            continue  # listed above, through its journal entry
+        items.append(StuckItem(
+            kind="unfinished_transfer", id=transfer.id, action="wallet_transfer",
+            state=f"pending; journal: {operation.state if operation else 'no entry'}",
+            age=_age(transfer.created_at, now), may_still_be_running=False, context=await _transfer_context(db, transfer),
+        ))
     return items
 
 
@@ -136,13 +161,7 @@ async def _operation_context(db: AsyncSession, operation: ExternalOperation) -> 
     if operation.action == "wallet_transfer":
         transfer = await db.get(WalletTransfer, _transfer_id(operation.operation_key))
         if transfer:
-            sender = await db.get(Wallet, transfer.from_wallet_id)
-            receiver = await db.get(Wallet, transfer.to_wallet_id)
-            context.update({
-                "amount": f"{money_amount_string(amount_minor=transfer.amount_minor, currency=transfer.currency)} {transfer.currency}",
-                "from": sender.external_wallet_address if sender else str(transfer.from_wallet_id),
-                "to": receiver.external_wallet_address if receiver else str(transfer.to_wallet_id),
-            })
+            context.update(await _transfer_context(db, transfer))
     elif operation.action.startswith("wallet_"):
         wallet = await db.get(Wallet, operation.resource_id)
         if wallet:
@@ -157,6 +176,16 @@ async def _operation_context(db: AsyncSession, operation: ExternalOperation) -> 
         if len(parts) >= 2:
             context["clinic"] = parts[1]
     return context
+
+
+async def _transfer_context(db: AsyncSession, transfer: WalletTransfer) -> dict[str, str]:
+    sender = await db.get(Wallet, transfer.from_wallet_id)
+    receiver = await db.get(Wallet, transfer.to_wallet_id)
+    return {
+        "amount": f"{money_amount_string(amount_minor=transfer.amount_minor, currency=transfer.currency)} {transfer.currency}",
+        "from": sender.external_wallet_address if sender else str(transfer.from_wallet_id),
+        "to": receiver.external_wallet_address if receiver else str(transfer.to_wallet_id),
+    }
 
 
 # --------------------------------------------------------------- resolve
@@ -176,7 +205,11 @@ async def resolve(db: AsyncSession, item_id: UUID, *, happened: bool, resolved_b
     if payment:
         return await _resolve_funding_start(db, payment, happened=happened, resolved_by=resolved_by,
                                             note=note, fields=fields or {}, force=force)
-    raise NotFound("No stuck operation or funding start has that id")
+    transfer = await db.scalar(select(WalletTransfer).where(WalletTransfer.id == item_id).with_for_update().limit(1))
+    if transfer:
+        return await _resolve_unfinished_transfer(db, transfer, happened=happened, resolved_by=resolved_by,
+                                                  note=note, fields=fields or {}, force=force)
+    raise NotFound("No stuck operation, funding start or transfer has that id")
 
 
 def _check_not_running(created_at: datetime, *, running: bool, force: bool) -> None:
@@ -191,10 +224,17 @@ def _success_result(action: str, fields: dict, resolved_by: str) -> dict:
     missing = [name for name in required if not str(fields.get(name, "")).strip()]
     if missing:
         raise InvalidRequest(f"Provide {', '.join(missing)} from the provider")
-    try:
-        values = {name: int(fields[name]) if name in INTEGER_FIELDS else str(fields[name]).strip() for name in required}
-    except ValueError as exc:
-        raise InvalidRequest("PatNum and AptNum must be whole numbers") from exc
+    values = {}
+    for name in required:
+        if name not in INTEGER_FIELDS:
+            values[name] = str(fields[name]).strip()
+            continue
+        # The same rule as OpenDental's own answers: a typo such as "0" or "-12" is refused,
+        # never recorded as confirmed for a later retry to link or book with.
+        number = exact_id(fields[name])
+        if number is None:
+            raise InvalidRequest(f"{name} must be OpenDental's number as shown there: plain digits, above 0")
+        values[name] = number
 
     # Shape each result exactly as the workflow stores a real provider reply.
     if action == "wallet_transfer":
@@ -229,7 +269,8 @@ async def _resolve_operation(db: AsyncSession, operation: ExternalOperation, *, 
     else:
         ExternalOperations.retire(operation, failure_code="operator_confirmed_not_done")
         if transfer is not None:
-            await _fail_transfer(db, transfer, reason=f"Confirmed not sent at ToroForge (checked by {resolved_by})")
+            await _fail_transfer(db, transfer, reason="Confirmed not sent at ToroForge",
+                                 by=_closed_by(resolved_by, note))
 
     record_audit(db, entity_type="external_operation", entity_id=operation.id,
                  action="operator_resolved_happened" if happened else "operator_resolved_not_done",
@@ -250,6 +291,45 @@ async def _resolve_operation(db: AsyncSession, operation: ExternalOperation, *, 
     return "Recorded as not done. The next attempt calls the provider again."
 
 
+async def _resolve_unfinished_transfer(db: AsyncSession, transfer: WalletTransfer, *, happened: bool,
+                                       resolved_by: str, note: str, fields: dict, force: bool) -> str:
+    """A pending transfer whose journal entry is missing, or records an outcome never applied."""
+    if transfer.status != WalletTransferStatus.PENDING:
+        raise Conflict("This transfer is not pending; nothing to resolve")
+    operation = await db.scalar(select(ExternalOperation).where(
+        ExternalOperation.operation_key == transfer_key(transfer)).with_for_update().limit(1))
+    if operation is None:
+        # Nothing records whether ToroForge was called. Add the entry as "outcome unknown", and
+        # settle it like any other transfer: Toronet, or a person, says whether money moved.
+        request = {"to": transfer.to_wallet_id, "amount_minor": transfer.amount_minor, "currency": transfer.currency}
+        operation = ExternalOperation(id=uuid4(), operation_key=transfer_key(transfer), resource_id=transfer.from_wallet_id,
+                                      action="wallet_transfer", request_hash=request_fingerprint(request),
+                                      state="uncertain", failure_code="no_journal_entry",
+                                      request_encrypted=encrypt_json_secret(json.loads(json.dumps(request, default=str))))
+        db.add(operation)
+        record_audit(db, entity_type="external_operation", entity_id=operation.id, action="journal_entry_added",
+                     details={"operation": "wallet_transfer", "resolved_by": resolved_by})
+    if operation.state in UNKNOWN_STATES:
+        return await _resolve_operation(db, operation, happened=happened, resolved_by=resolved_by,
+                                        note=note, fields=fields, force=force)
+
+    # The journal knows what ToroForge answered; the worker stopped before applying it.
+    confirmed = operation.state == "succeeded"
+    if happened != confirmed:
+        raise Conflict(f"The journal records that ToroForge {'made' if confirmed else 'refused'} this transfer")
+    record_audit(db, entity_type="external_operation", entity_id=operation.id,
+                 action="operator_resolved_happened" if happened else "operator_resolved_not_done",
+                 details={"operation": "wallet_transfer", "resolved_by": resolved_by, "note": note})
+    if confirmed:
+        await db.commit()
+        await ToroForgeWalletTransferService(db, transfer_client=None).post_confirmed_transfer(
+            transfer.id, decode_json_secret(operation.result_encrypted), reused=False)
+        return "Transfer recorded as completed from ToroForge's confirmation; both wallet balances are updated."
+    await _fail_transfer(db, transfer, reason="Refused by ToroForge", by=_closed_by(resolved_by, note))
+    await db.commit()
+    return "Transfer recorded as not sent; balances are unchanged and the DSO can transfer again."
+
+
 async def _apply_new_password(db: AsyncSession, operation: ExternalOperation) -> None:
     # ToroForge already uses the new password; the wallet must too, or its next transfer fails.
     new_password = (decode_json_secret(operation.secrets_encrypted) or {}).get("new_password")
@@ -260,7 +340,16 @@ async def _apply_new_password(db: AsyncSession, operation: ExternalOperation) ->
     operation.state = "applied"
 
 
-async def _fail_transfer(db: AsyncSession, transfer: WalletTransfer, *, reason: str) -> None:
+def _closed_by(resolved_by: str, note: str) -> Actor:
+    """Who the clinic's and the DSO's logs say closed it: FumiSync's own check, or our team
+    with the tools. Who in our team, and why, stays with us (the actor's details)."""
+    if resolved_by == AUTOMATIC_CHECK:
+        return replace(FUMISYNC, details=(("by", AUTOMATIC_CHECK), ("note", note)))
+    return support(resolved_by, note)
+
+
+async def _fail_transfer(db: AsyncSession, transfer: WalletTransfer, *, reason: str, by: Actor) -> None:
+    """Closed as failed by the automatic check or our team. Also in the clinic's and the DSO's logs."""
     transfer.status = WalletTransferStatus.FAILED
     transfer.failure_reason = reason
     ledgers = (await db.scalars(select(WalletLedgerEntry).where(
@@ -272,6 +361,8 @@ async def _fail_transfer(db: AsyncSession, transfer: WalletTransfer, *, reason: 
             ledger.status = LedgerStatus.FAILED
             ledger.failure_reason = reason
             ledger.details = {**(ledger.details or {}), "stage": "operator_confirmed_not_sent", "failure_reason": reason}
+    await ToroForgeWalletTransferService(db, transfer_client=None).record_transfer_event(
+        transfer, "transfer_failed", reason=reason, by=by)
     sender = await db.get(Wallet, transfer.from_wallet_id)
     receiver = await db.get(Wallet, transfer.to_wallet_id)
     await invalidate_billing_scope(clinic_id=receiver.clinic_id if receiver else None,
@@ -306,8 +397,9 @@ async def _resolve_funding_start(db: AsyncSession, payment: PaymentTransaction, 
         return f"Payment linked to ToroForge transaction {txid}; verify the deposit to credit the wallet."
 
     await ToroForgeFundingService(db, payment_client=None).record_verified_funding_failure(
+        by=_closed_by(resolved_by, note),
         payment_transaction_id=payment.id,
-        reason=f"Confirmed no payment was started at ToroForge (checked by {resolved_by})",
+        reason="Confirmed no payment was started at ToroForge",  # the customer's log reads it: no names
     )
     return "Funding start closed as failed; the wallet can start a new top-up."
 

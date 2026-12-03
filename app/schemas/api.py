@@ -22,47 +22,8 @@ def _password(value):
         raise ValueError("Password must be nonempty and at most 72 UTF-8 bytes")
 
 
-def _valid_times(day, start, end):
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-        raise ValueError("Date must use YYYY-MM-DD")
-    date.fromisoformat(day)
-    for value in (start, end):
-        if not re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", value):
-            raise ValueError("Appointment time must use HH:MM or HH:MM:SS")
-    a, b = time.fromisoformat(start), time.fromisoformat(end)
-    seconds = (b.hour-a.hour)*3600 + (b.minute-a.minute)*60 + b.second-a.second
-    if seconds <= 0 or seconds > 32400 or seconds % 300:
-        raise ValueError("Appointment duration must be positive, five-minute aligned and at most nine hours")
 
 
-class Webhook_requests(BaseModel):
-    event_id : str
-    contact_id : str 
-    commslog: str
-    status : str
-    Date : str 
-    start_time : str
-    end_time: str   
-    first_name: str 
-    last_name : str 
-    BirthDate: str 
-    Gender: str 
-    Notes: Optional[str] = None 
-    pop_up: Optional[str] = None 
-    calendar_id : str 
-    Note : str 
-    WirelessPhone:str 
-    Email: EmailStr 
-    PriProv:str
-
-    @model_validator(mode="after")
-    def valid_event(self):
-        for name in ("event_id", "contact_id", "calendar_id", "status", "first_name", "last_name"):
-            if not getattr(self, name).strip() or len(getattr(self, name)) > 255:
-                raise ValueError(f"{name} must be nonempty and at most 255 characters")
-        _valid_times(self.Date, self.start_time, self.end_time)
-        date.fromisoformat(self.BirthDate)
-        return self
 
 
 class webhook_response(BaseModel):
@@ -85,59 +46,17 @@ class patient_model(BaseModel):
     position: Optional[str] = None
 
 
-class Appointments_create(BaseModel):
-    PatNum:int
-    Pattern: str 
-    AptDateTime : str
-    Op: str
-    AptStatus: str
-    Note: Optional[str] = None
 
-class Appointments_update(  BaseModel):
-    Pattern : str 
-    AptDateTime : str 
-    Op : str 
-    AptStatus : str 
-    Note : Optional[str] = None  # replaces OpenDental's note when given
 
-class create_commslogs(BaseModel):
-    commlogs : str 
-    PatNum : int 
 
-class create_pop_ups(BaseModel):
-    pop_ups: str 
-    PatNum :int 
 
 
 
 ###########################################  GHL  WORKKS 
 
-class create_contact_ghl(BaseModel):
-    firstName: str 
-    lastName:str
-    email: EmailStr
-    phone:str 
-    dateOfBirth: Datestr
 
-class create_appointment_ghl(BaseModel):
-    calendarId: str 
-    locationId: str 
-    contactId : str 
-    startTime : str 
-    endTime : str 
-    ignoreFreeSlotValidation : Literal[True]
-    assignedUserId : str 
-    appointmentStatus : str 
     
 
-class update_appointment_ghl(BaseModel):
-    calendarId: str 
-    locationId: str  
-    startTime : str 
-    endTime : str 
-    ignoreFreeSlotValidation : Literal[True]
-    assignedUserId : str 
-    appointmentStatus : str 
 
 
 
@@ -342,6 +261,8 @@ class sync_log_row_out(BaseModel):
     started_at:datetime
     clinic_id: UUID
     clinic_name:str
+    # Times are UTC; show them on this clinic's clock (an IANA name such as "Africa/Lagos").
+    clinic_timezone: str
     patient_name: Optional[str] = None
     record_label:str
     what_happened:str
@@ -444,7 +365,7 @@ class toroforge_wallet_create_response(BaseModel):
     dso_id: Optional[UUID] = None
     external_wallet_address: str
     external_wallet_username: str
-    generated_password: Optional[str] = None
+    # No password: the wallets are custodial (see app/services/billing/kyc_service.py).
 
 
 class toroforge_wallet_funding_initialize_request(BaseModel):
@@ -680,3 +601,34 @@ class notification_page_out(BaseModel):
 
 class notifications_read_out(BaseModel):
     updated: int
+
+
+AuditCategory = Literal["organization", "team", "money", "settings", "support"]
+
+
+class audit_log_row_out(BaseModel):
+    """One row of a DSO's or a clinic's audit log. Who did it by name and email, never by id."""
+    id: UUID                       # the row's own id (a key for the list), not a person's
+    at: datetime                   # UTC
+    who: str                       # their name (username), or "FumiSync (automatic)" / "FumiSync support"
+    who_email: Optional[str] = None
+    who_kind: Literal["person", "fumisync", "support"]
+    action: str                    # e.g. invite_sent, for icons and filters
+    category: AuditCategory
+    summary: str                   # what happened, e.g. "Invited ade@example.com as Staff"
+    target: Optional[str] = None   # what it was done to, e.g. "ade@example.com"
+    result: Literal["success", "failed", "refused"]
+
+
+class audit_log_page_out(BaseModel):
+    items: List[audit_log_row_out]  # newest first
+    next_cursor: Optional[str] = None  # older rows: ask again with this cursor; None at the first row
+
+
+# Vendor payloads live with their adapters; still importable here for older imports.
+from app.integrations.crm.ghl.schemas import (  # noqa: E402,F401  (re-exported)
+    Webhook_requests, create_appointment_ghl, create_contact_ghl, update_appointment_ghl,
+)
+from app.integrations.practice.opendental.schemas import (  # noqa: E402,F401  (re-exported)
+    Appointments_create, Appointments_update, create_commslogs, create_pop_ups,
+)

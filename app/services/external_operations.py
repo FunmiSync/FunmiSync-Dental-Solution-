@@ -5,20 +5,13 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from app.models.entities import ExternalOperation
 from app.security.encryption import hash_lookup, encrypt_json_secret, decode_json_secret
-from app.infrastructure.providers.toroforge.exceptions import ToroForgeError, ToroForgeValidationError, DefinitiveRejection
+# The journal's outcomes are the core's own (app.domain.operations), not any provider's;
+# they are re-exported here because callers have long imported them from this module.
+from app.domain.operations import (  # noqa: F401  (re-exported)
+    AlreadyRefused, DefinitiveRejection, OperationRequestMismatch, OutcomeNeedsPerson, OutcomeNotKnownYet,
+    ReconciliationRequired, RequestNotSent,
+)
 from app.services.audit_logs import record_audit
-
-
-class ReconciliationRequired(ToroForgeError):
-    pass
-
-
-class OutcomeNotKnownYet(ReconciliationRequired):
-    """A timed-out call may still show up at the provider; look again shortly."""
-
-
-class OutcomeNeedsPerson(ReconciliationRequired):
-    """The provider's records do not settle what happened; a person must decide."""
 
 
 def stored_request(operation: ExternalOperation) -> dict | None:
@@ -51,28 +44,77 @@ class ExternalOperations:
         ).limit(1))
 
     async def execute(self, *, key, resource_id, action, request, call, secrets=None):
+        """Record the intent, call the provider once, record the result.
+
+        Commits twice, its own rows only: the intent before the call (so a crash cannot
+        lose it) and the result after. On failure it rolls the session back. The caller's
+        own changes therefore must not be pending: commit or roll them back first.
+
+        How a failed call is recorded decides what the next attempt may do:
+        - not sent (RequestNotSent): the provider cannot have acted. The key is freed, so
+          the next attempt sends it straight away.
+        - refused (DefinitiveRejection): the provider said no. The same request is never
+          sent again (AlreadyRefused); a new attempt with different details is.
+        - anything else: unknown. Nothing is sent until someone, or a read of the
+          provider's records, settles whether it happened (ReconciliationRequired)."""
+        pending = [*self.db.new, *self.db.deleted, *(row for row in self.db.dirty if self.db.is_modified(row))]
+        if pending:
+            raise RuntimeError(f"Commit or roll back your changes before a journaled call ({action}): "
+                               f"the journal commits, and would save {len(pending)} unrelated change(s) with it")
         fingerprint = request_fingerprint(request)
         operation = await self.get(key)
+        if operation and operation.state == "failed":
+            if operation.request_hash == fingerprint:
+                raise AlreadyRefused("The provider already refused this exact request; sending it again would be "
+                                     "refused the same way. Change it (for example, choose another username).")
+            # A new attempt with different details. The refusal stays on record under a retired key.
+            self.retire(operation, failure_code=operation.failure_code or "refused")
+            record_audit(self.db, entity_type="external_operation", entity_id=operation.id,
+                         action="new_attempt_after_refusal", details={"operation": action})
+            await self.db.commit()
+            operation = None
         if operation:
             if operation.request_hash != fingerprint:
-                raise ToroForgeValidationError("Idempotency key was used for a different request")
+                raise OperationRequestMismatch("Idempotency key was used for a different request")
             if operation.state in {"succeeded", "applied"}:
                 return decode_json_secret(operation.result_encrypted)
             raise ReconciliationRequired("Existing external operation requires reconciliation")
         if await self.active(resource_id, action):
             raise ReconciliationRequired("An external operation for this resource requires reconciliation")
-        operation = ExternalOperation(id=uuid4(), operation_key=key, resource_id=resource_id,
-                                      action=action, request_hash=fingerprint, state="in_flight",
-                                      request_encrypted=encrypt_json_secret(json.loads(json.dumps(request, default=str))),
-                                      secrets_encrypted=encrypt_json_secret(secrets))
-        self.db.add(operation)
-        record_audit(self.db,entity_type="external_operation",entity_id=operation.id,action="intent",
-                     details={"resource_id":str(resource_id),"operation":action})
+        operation = self._add_intent(key=key, resource_id=resource_id, action=action, request=request, secrets=secrets)
         try:
             await self.db.commit()  # durable before the provider can do anything
         except IntegrityError as exc:
             await self.db.rollback()
             raise ReconciliationRequired("Concurrent external operation requires reconciliation") from exc
+        return await self.send(key, operation, call)
+
+    async def prepare(self, *, key, resource_id, action, request, secrets=None) -> ExternalOperation:
+        """The intent for a new call, added to the caller's transaction and not committed: the
+        caller commits it together with its own rows, so neither is ever saved without the other
+        (a pending transfer always has the entry recovery finds it by). Then call send().
+
+        Unlike execute, it does not refuse pending changes: they are the rows that belong with
+        this intent. For a key never used before."""
+        if await self.get(key) is not None:
+            raise ReconciliationRequired("This operation is already in the journal")
+        if await self.active(resource_id, action):
+            raise ReconciliationRequired("An external operation for this resource requires reconciliation")
+        return self._add_intent(key=key, resource_id=resource_id, action=action, request=request, secrets=secrets)
+
+    def _add_intent(self, *, key, resource_id, action, request, secrets) -> ExternalOperation:
+        operation = ExternalOperation(id=uuid4(), operation_key=key, resource_id=resource_id,
+                                      action=action, request_hash=request_fingerprint(request), state="in_flight",
+                                      request_encrypted=encrypt_json_secret(json.loads(json.dumps(request, default=str))),
+                                      secrets_encrypted=encrypt_json_secret(secrets))
+        self.db.add(operation)
+        record_audit(self.db,entity_type="external_operation",entity_id=operation.id,action="intent",
+                     details={"resource_id":str(resource_id),"operation":action})
+        return operation
+
+    async def send(self, key, operation, call):
+        """Call the provider once for an intent already committed, and record what came back
+        (see execute for how a failure is recorded)."""
         try:
             result = await call()
         except BaseException as exc:
@@ -83,9 +125,15 @@ class ExternalOperations:
             await self.db.rollback()
             operation = await self.get(key)
             if operation:
-                operation.state = "failed" if isinstance(exc, DefinitiveRejection) else "uncertain"
-                operation.failure_code = type(exc).__name__
-                record_audit(self.db,entity_type="external_operation",entity_id=operation.id,action=operation.state,
+                if isinstance(exc, RequestNotSent):
+                    # Nothing left our server: free the key; the row stays as evidence.
+                    self.retire(operation, failure_code=f"not_sent:{type(exc).__name__}")
+                    outcome = "not_sent"
+                else:
+                    operation.state = "failed" if isinstance(exc, DefinitiveRejection) else "uncertain"
+                    operation.failure_code = type(exc).__name__
+                    outcome = operation.state
+                record_audit(self.db,entity_type="external_operation",entity_id=operation.id,action=outcome,
                              status="failure",details={"failure_code":operation.failure_code})
                 await self.db.commit()
             raise
@@ -115,8 +163,9 @@ class ExternalOperations:
 
     @staticmethod
     def retire(operation, *, failure_code: str) -> None:
-        """Closed as not done. Frees the key so the next attempt calls the provider afresh;
-        the row stays as evidence. The caller commits."""
+        """Closed as not done (checked, never sent, or refused and replaced by a new attempt).
+        Frees the key so the next attempt calls the provider afresh; the row stays as
+        evidence. The caller commits."""
         operation.state = "failed"
         operation.failure_code = failure_code
         operation.operation_key = f"{operation.operation_key}#retired-{uuid4().hex[:12]}"

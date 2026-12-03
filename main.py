@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from app.controllers import health
 from app.config import settings
 from app.controllers.webhooks import webhook_config
-from app.infrastructure import database
+from app.infrastructure import database, http_client
 from app.controllers.webhooks import webhook_crm
 from app.infrastructure.middleware import RateLimitMiddleware
 from fastapi.middleware.cors import CORSMiddleware
@@ -25,6 +25,7 @@ from app.controllers.billing import toroforge_wallet_creation
 from app.controllers.billing import toroforge_billing_wallet_read
 from app.controllers.billing import toroforge_funding
 from app.controllers import notifications
+from app.controllers import audit_log
 from app.controllers.errors import service_error_handler
 from app.services.errors import ServiceError
 
@@ -39,6 +40,7 @@ logging.basicConfig(
 async def lifespan(application):
     await verify_db_on_start()
     yield
+    await http_client.close_shared_client()  # the outside systems' connections
 
 
 origins = settings.cors_origins
@@ -74,6 +76,7 @@ app.include_router(toroforge_funding.router)
 app.include_router(toroforge_wallet_transfer.router)
 app.include_router(health.router)
 app.include_router(notifications.router)
+app.include_router(audit_log.router)
 
 
 async def verify_db_on_start():

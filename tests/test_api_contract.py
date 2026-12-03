@@ -23,6 +23,20 @@ class ApiContractTests(unittest.TestCase):
         expected["routes"] += additions["contract_routes"]
         expected["schemas"].update(additions["contract_schemas"])
         expected["schemas"].update(additions["contract_schema_changes"])  # internal, optional Note
+        for name in additions["vendor_schemas_moved"]["names"]:  # reviewed: they live with their adapters
+            expected["schemas"].pop(name)
+        webhook = additions["webhook_route"]  # reviewed: each CRM adapter reads its own body
+        expected["routes"] = [webhook["contract_route"] if (r["method"], r["path"]) == ("POST", webhook["contract_route"]["path"])
+                              else r for r in expected["routes"]]
+        custody = additions["wallet_custody"]  # reviewed 2026-12-03: customers never hold a wallet's password
+        removed = {(r["method"], r["path"]) for r in custody["removed_routes"]}
+        changed = (custody["contract_route"]["method"], custody["contract_route"]["path"])
+        expected["routes"] = [custody["contract_route"] if (r["method"], r["path"]) == changed else r
+                              for r in expected["routes"] if (r["method"], r["path"]) not in removed]
+        expected["schemas"].update(custody["contract_schemas"])
+        audit_log = additions["audit_log"]  # reviewed 2026-12-03: new routes only (the audit logs)
+        expected["routes"] += audit_log["contract_routes"]
+        expected["schemas"].update(audit_log["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

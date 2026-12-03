@@ -68,8 +68,16 @@ async def require_wallet_manage_access(*, db: AsyncSession, user_id: UUID, walle
 
 
 async def require_wallet_funding_access(*, db: AsyncSession, user_id: UUID, wallet: Wallet) -> None:
-    """Funding: a standalone clinic manages its own wallet; any DSO-linked wallet needs DSO management."""
-    if wallet.clinic_id is not None and wallet.dso_id is None:
+    """Funding (adding money from outside): the DSO's treasury, by the DSO's admins and managers,
+    or a stand-alone clinic's wallet, by its own. A clinic under a DSO is never funded directly:
+    its money comes only by transfer from the DSO's treasury (wallet_transfer_service)."""
+    if wallet.clinic_id is not None and wallet.dso_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Clinics under a DSO receive funds by transfer from the DSO",
+        )
+
+    if wallet.clinic_id is not None:
         await require_clinic_manage(db=db, user_id=user_id, clinic_id=wallet.clinic_id)
         return
 

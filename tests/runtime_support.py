@@ -2,7 +2,19 @@
 import os
 import base64
 from contextlib import contextmanager
+from datetime import datetime
 from unittest.mock import patch
+
+
+def frozen_clock(moment: datetime) -> type[datetime]:
+    """A datetime class whose now() is always `moment` (an aware datetime). Patch it over a
+    module's `datetime`, so the code under test and the test's records share one clock and
+    a test never depends on when it runs (just after midnight, "a few minutes ago" is yesterday)."""
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
+    return FrozenClock
 
 
 def configure_test_environment():

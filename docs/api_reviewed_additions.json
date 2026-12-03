@@ -1,5 +1,5 @@
 {
-  "_reviewed": "2026-11-13: in-app notifications for clinic sync alerts (new routes and shapes only; existing routes unchanged). Appointments_update gains an optional Note: internal, used only to build the OpenDental request, never received or returned by the API.",
+  "_reviewed": "2026-11-13: in-app notifications for clinic sync alerts (new routes and shapes only; existing routes unchanged). Appointments_update gains an optional Note: internal, used only to build the OpenDental request, never received or returned by the API. 2026-11-25: sync-log rows and details gain clinic_timezone, an added field (existing fields unchanged): their times are UTC, and the frontend shows each row on its clinic's clock.",
   "contract_routes": [
     {
       "method": "GET",
@@ -87,6 +87,86 @@
         "Pattern": {
           "required": true,
           "type": "str"
+        }
+      }
+    },
+    "sync_log_row_out": {
+      "bases": [
+        "BaseModel"
+      ],
+      "fields": {
+        "id": {
+          "type": "UUID",
+          "required": true
+        },
+        "started_at": {
+          "type": "datetime",
+          "required": true
+        },
+        "clinic_id": {
+          "type": "UUID",
+          "required": true
+        },
+        "clinic_name": {
+          "type": "str",
+          "required": true
+        },
+        "clinic_timezone": {
+          "type": "str",
+          "required": true
+        },
+        "patient_name": {
+          "type": "Optional[str]",
+          "required": false,
+          "default": null
+        },
+        "record_label": {
+          "type": "str",
+          "required": true
+        },
+        "what_happened": {
+          "type": "str",
+          "required": true
+        },
+        "direction": {
+          "type": "Literal['crm_to_od', 'od_to_crm']",
+          "required": true
+        },
+        "direction_label": {
+          "type": "str",
+          "required": true
+        },
+        "status": {
+          "type": "Literal['queued', 'processing', 'retrying', 'processed', 'failed']",
+          "required": true
+        },
+        "status_label": {
+          "type": "str",
+          "required": true
+        },
+        "reason": {
+          "type": "Optional[str]",
+          "required": false,
+          "default": null
+        },
+        "event_id": {
+          "type": "Optional[str]",
+          "required": false,
+          "default": null
+        },
+        "apt_num": {
+          "type": "Optional[int]",
+          "required": false,
+          "default": null
+        },
+        "operation": {
+          "type": "Optional[str]",
+          "required": false,
+          "default": null
+        },
+        "attempt_count": {
+          "type": "int",
+          "required": true
         }
       }
     }
@@ -396,6 +476,1122 @@
       ],
       "title": "notifications_read_out",
       "type": "object"
+    },
+    "sync_log_row_out": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "title": "Id"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "title": "Started At"
+        },
+        "clinic_id": {
+          "type": "string",
+          "format": "uuid",
+          "title": "Clinic Id"
+        },
+        "clinic_name": {
+          "type": "string",
+          "title": "Clinic Name"
+        },
+        "clinic_timezone": {
+          "type": "string",
+          "title": "Clinic Timezone"
+        },
+        "patient_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Patient Name"
+        },
+        "record_label": {
+          "type": "string",
+          "title": "Record Label"
+        },
+        "what_happened": {
+          "type": "string",
+          "title": "What Happened"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "crm_to_od",
+            "od_to_crm"
+          ],
+          "title": "Direction"
+        },
+        "direction_label": {
+          "type": "string",
+          "title": "Direction Label"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "processing",
+            "retrying",
+            "processed",
+            "failed"
+          ],
+          "title": "Status"
+        },
+        "status_label": {
+          "type": "string",
+          "title": "Status Label"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "event_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Event Id"
+        },
+        "apt_num": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Apt Num"
+        },
+        "operation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Operation"
+        },
+        "attempt_count": {
+          "type": "integer",
+          "title": "Attempt Count"
+        }
+      },
+      "type": "object",
+      "required": [
+        "id",
+        "started_at",
+        "clinic_id",
+        "clinic_name",
+        "clinic_timezone",
+        "record_label",
+        "what_happened",
+        "direction",
+        "direction_label",
+        "status",
+        "status_label",
+        "attempt_count"
+      ],
+      "title": "sync_log_row_out"
+    },
+    "sync_log_detail_out": {
+      "properties": {
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "title": "Id"
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "title": "Started At"
+        },
+        "clinic_id": {
+          "type": "string",
+          "format": "uuid",
+          "title": "Clinic Id"
+        },
+        "clinic_name": {
+          "type": "string",
+          "title": "Clinic Name"
+        },
+        "clinic_timezone": {
+          "type": "string",
+          "title": "Clinic Timezone"
+        },
+        "patient_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Patient Name"
+        },
+        "record_label": {
+          "type": "string",
+          "title": "Record Label"
+        },
+        "what_happened": {
+          "type": "string",
+          "title": "What Happened"
+        },
+        "direction": {
+          "type": "string",
+          "enum": [
+            "crm_to_od",
+            "od_to_crm"
+          ],
+          "title": "Direction"
+        },
+        "direction_label": {
+          "type": "string",
+          "title": "Direction Label"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "processing",
+            "retrying",
+            "processed",
+            "failed"
+          ],
+          "title": "Status"
+        },
+        "status_label": {
+          "type": "string",
+          "title": "Status Label"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "event_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Event Id"
+        },
+        "apt_num": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Apt Num"
+        },
+        "operation": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Operation"
+        },
+        "attempt_count": {
+          "type": "integer",
+          "title": "Attempt Count"
+        },
+        "completed_at": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Completed At"
+        },
+        "appointment_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Appointment Id"
+        },
+        "inbound_event_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Inbound Event Id"
+        },
+        "pat_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Pat Id"
+        },
+        "appointment_status": {
+          "type": "string",
+          "title": "Appointment Status"
+        },
+        "payload": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Payload"
+        }
+      },
+      "type": "object",
+      "required": [
+        "id",
+        "started_at",
+        "clinic_id",
+        "clinic_name",
+        "clinic_timezone",
+        "record_label",
+        "what_happened",
+        "direction",
+        "direction_label",
+        "status",
+        "status_label",
+        "attempt_count",
+        "appointment_id",
+        "inbound_event_id",
+        "appointment_status"
+      ],
+      "title": "sync_log_detail_out"
+    }
+  },
+  "vendor_schemas_moved": {
+    "_reviewed": "2026-11-15: vendor payloads moved to their adapters (app/integrations/crm/ghl/schemas.py, app/integrations/practice/opendental/schemas.py). They were never request or response shapes of our API: they are what GoHighLevel sends us or what we send to vendors. Still importable from app.schemas.api.",
+    "names": [
+      "Appointments_create",
+      "Appointments_update",
+      "Webhook_requests",
+      "create_appointment_ghl",
+      "create_commslogs",
+      "create_contact_ghl",
+      "create_pop_ups",
+      "update_appointment_ghl"
+    ]
+  },
+  "webhook_route": {
+    "_reviewed": "2026-11-13: the CRM webhook route reads the raw body so each CRM's adapter checks the sender first, then reads its own payload. Called by CRMs only, never by the frontend; GoHighLevel's URL, header, fields and error codes are unchanged. Webhook_requests is no longer referenced in the OpenAPI document (the GoHighLevel adapter still validates with it).",
+    "contract_route": {
+      "method": "POST",
+      "options": {
+        "response_model": "webhook_response",
+        "status_code": 202
+      },
+      "parameters": [
+        {
+          "name": "crm_type",
+          "type": "str"
+        },
+        {
+          "name": "clinic_id",
+          "type": "UUID"
+        }
+      ],
+      "path": "/webhook/{crm_type}/{clinic_id}"
+    },
+    "openapi_path": {
+      "post": {
+        "operationId": "webhooks_webhook__crm_type___clinic_id__post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "crm_type",
+            "required": true,
+            "schema": {
+              "title": "Crm Type",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "clinic_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Clinic Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "The CRM's own webhook payload, checked by its adapter.",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/webhook_response"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Webhooks",
+        "tags": [
+          "CRM Webhooks"
+        ]
+      }
+    },
+    "openapi_removed_schemas": [
+      "Webhook_requests"
+    ]
+  },
+  "wallet_custody": {
+    "_reviewed": "2026-12-03: custodial wallets; the owner decided customers never hold a wallet's password. Wallet creation no longer returns generated_password. POST /toroforge/wallets/{wallet_id}/kyc now needs the CSRF cookie and X-CSRF-Token header, as the removed rotate route did (an extra lock: sign-in travels in the Authorization header), and answers 409 once KYC is verified instead of showing the password (its 200 body is unchanged). POST /toroforge/wallets/{wallet_id}/password/rotate is removed: the password is replaced automatically when the KYC status check first sees KYC verified, and our team uses tools.wallet_password. Frontend: stop reading generated_password, send X-CSRF-Token on /kyc, show the 409 detail, and drop any call to /password/rotate.",
+    "removed_routes": [
+      {
+        "method": "POST",
+        "path": "/toroforge/wallets/{wallet_id}/password/rotate"
+      }
+    ],
+    "contract_route": {
+      "method": "POST",
+      "path": "/toroforge/wallets/{wallet_id}/kyc",
+      "options": {
+        "status_code": 200
+      },
+      "parameters": [
+        {
+          "name": "wallet_id",
+          "type": "UUID"
+        },
+        {
+          "name": "current_user",
+          "type": "Users",
+          "default": "Depends(get_current_user)",
+          "dependency": "get_current_user"
+        },
+        {
+          "name": "csrf_cookie",
+          "type": "str | None",
+          "default": "Cookie(default=None, alias='csrf_token')"
+        },
+        {
+          "name": "csrf_header",
+          "type": "str | None",
+          "default": "Header(default=None, alias='X-CSRF-Token')"
+        }
+      ]
+    },
+    "contract_schemas": {
+      "toroforge_wallet_create_response": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "wallet_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "scope_type": {
+            "type": "Literal['clinic', 'dso']",
+            "required": true
+          },
+          "clinic_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "external_wallet_address": {
+            "type": "str",
+            "required": true
+          },
+          "external_wallet_username": {
+            "type": "str",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_removed_paths": [
+      "/toroforge/wallets/{wallet_id}/password/rotate"
+    ],
+    "openapi_paths": {
+      "/toroforge/wallets/{wallet_id}/kyc": {
+        "post": {
+          "tags": [
+            "ToroForge KYC"
+          ],
+          "summary": "Start Wallet Kyc",
+          "description": "ToroForge's KYC link and the wallet's password, for its admins and managers, until KYC\nis verified (then 409). Every request, and every refusal, goes to the wallet's audit log.",
+          "operationId": "start_wallet_kyc_toroforge_wallets__wallet_id__kyc_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "wallet_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Wallet Id"
+              }
+            },
+            {
+              "name": "X-CSRF-Token",
+              "in": "header",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "X-Csrf-Token"
+              }
+            },
+            {
+              "name": "csrf_token",
+              "in": "cookie",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Csrf Token"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {}
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "toroforge_wallet_create_response": {
+        "properties": {
+          "wallet_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Wallet Id"
+          },
+          "scope_type": {
+            "type": "string",
+            "enum": [
+              "clinic",
+              "dso"
+            ],
+            "title": "Scope Type"
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "external_wallet_address": {
+            "type": "string",
+            "title": "External Wallet Address"
+          },
+          "external_wallet_username": {
+            "type": "string",
+            "title": "External Wallet Username"
+          }
+        },
+        "type": "object",
+        "required": [
+          "wallet_id",
+          "scope_type",
+          "external_wallet_address",
+          "external_wallet_username"
+        ],
+        "title": "toroforge_wallet_create_response"
+      }
+    }
+  },
+  "audit_log": {
+    "_reviewed": "2026-12-03: new routes only, existing routes unchanged. GET /dsos/{dso_id}/audit-log (everyone with a role in the DSO) and GET /clinics/{clinic_id}/audit-log (everyone on the clinic's team) list who did what, newest first: who (name), who_email, who_kind (person | fumisync | support), summary, category, result. No user ids. Optional category filter; cursor pagination (pass next_cursor back as cursor; null means no older rows); limit 1-200, default 50.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/audit-log",
+        "options": {
+          "response_model": "audit_log_page_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "category",
+            "type": "AuditCategory | None",
+            "default": "Query(default=None)"
+          },
+          {
+            "name": "cursor",
+            "type": "str | None",
+            "default": "Query(default=None)"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "Query(default=50, ge=1, le=200)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/dsos/{dso_id}/audit-log",
+        "options": {
+          "response_model": "audit_log_page_out"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "category",
+            "type": "AuditCategory | None",
+            "default": "Query(default=None)"
+          },
+          {
+            "name": "cursor",
+            "type": "str | None",
+            "default": "Query(default=None)"
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "Query(default=50, ge=1, le=200)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "audit_log_row_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "at": {
+            "type": "datetime",
+            "required": true
+          },
+          "who": {
+            "type": "str",
+            "required": true
+          },
+          "who_email": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "who_kind": {
+            "type": "Literal['person', 'fumisync', 'support']",
+            "required": true
+          },
+          "action": {
+            "type": "str",
+            "required": true
+          },
+          "category": {
+            "type": "AuditCategory",
+            "required": true
+          },
+          "summary": {
+            "type": "str",
+            "required": true
+          },
+          "target": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "result": {
+            "type": "Literal['success', 'failed', 'refused']",
+            "required": true
+          }
+        }
+      },
+      "audit_log_page_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "items": {
+            "type": "List[audit_log_row_out]",
+            "required": true
+          },
+          "next_cursor": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/dsos/{dso_id}/audit-log": {
+        "get": {
+          "tags": [
+            "Audit Log"
+          ],
+          "summary": "Get Dso Audit Log",
+          "operationId": "get_dso_audit_log_dsos__dso_id__audit_log_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            },
+            {
+              "name": "category",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "organization",
+                      "team",
+                      "money",
+                      "settings",
+                      "support"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Category"
+              }
+            },
+            {
+              "name": "cursor",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Cursor"
+              }
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 200,
+                "minimum": 1,
+                "default": 50,
+                "title": "Limit"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/audit_log_page_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/audit-log": {
+        "get": {
+          "tags": [
+            "Audit Log"
+          ],
+          "summary": "Get Clinic Audit Log",
+          "operationId": "get_clinic_audit_log_clinics__clinic_id__audit_log_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "category",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "organization",
+                      "team",
+                      "money",
+                      "settings",
+                      "support"
+                    ],
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Category"
+              }
+            },
+            {
+              "name": "cursor",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Cursor"
+              }
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 200,
+                "minimum": 1,
+                "default": 50,
+                "title": "Limit"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/audit_log_page_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "audit_log_page_out": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/audit_log_row_out"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "audit_log_page_out"
+      },
+      "audit_log_row_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "At"
+          },
+          "who": {
+            "type": "string",
+            "title": "Who"
+          },
+          "who_email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Who Email"
+          },
+          "who_kind": {
+            "type": "string",
+            "enum": [
+              "person",
+              "fumisync",
+              "support"
+            ],
+            "title": "Who Kind"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "organization",
+              "team",
+              "money",
+              "settings",
+              "support"
+            ],
+            "title": "Category"
+          },
+          "summary": {
+            "type": "string",
+            "title": "Summary"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "result": {
+            "type": "string",
+            "enum": [
+              "success",
+              "failed",
+              "refused"
+            ],
+            "title": "Result"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "at",
+          "who",
+          "who_kind",
+          "action",
+          "category",
+          "summary",
+          "result"
+        ],
+        "title": "audit_log_row_out",
+        "description": "One row of a DSO's or a clinic's audit log. Who did it by name and email, never by id."
+      }
     }
   }
 }

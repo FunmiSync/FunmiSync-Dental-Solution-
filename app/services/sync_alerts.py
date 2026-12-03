@@ -2,8 +2,9 @@
 
 A problem is announced once. Events with the same code and subject share one open
 alert, so 50 events failing for one reason, or one event retried every hour, raise one
-alert. A clinic alert emails the clinic manager at once and notifies every team member
-in the app; it also shows in the DSO clinic list and on the event's sync log. An
+alert. A clinic alert emails the clinic's managers and notifies every team member in the
+app. The emails are saved with the alert, one row per person (alert_emails), and sent by
+their own job (services.alert_emails), so the line never waits on an email server; it also shows in the DSO clinic list and on the event's sync log. An
 internal alert is for our team: it is logged as an error and listed by tools.sync_line.
 An alert closes by itself when an event goes through and no other event is still waiting
 on it: the cause is evidently fixed. Events in the dead queue do not hold it open; they are
@@ -14,19 +15,20 @@ import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from sqlalchemy import exists, func, select
+from sqlalchemy import exists, func, select, update
 from sqlalchemy.exc import IntegrityError
 
-from app.config import settings
+from app.infrastructure import line_queue
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
-from app.infrastructure.email import send_email
 from app.models.entities import (
-    InboundEvent, RegisteredClinics, RoleAssignment, RoleType, ScopeType, SyncAlert, UserNotification, Users,
+    AlertEmail, InboundEvent, RegisteredClinics, RoleAssignment, RoleType, ScopeType, SyncAlert, UserNotification, Users,
 )
+from app.security.rbac import on_clinic_team
 
 logger = logging.getLogger(__name__)
 
 CLINIC, INTERNAL = "clinic", "internal"
+NOBODY_TO_EMAIL = "Nobody to email: no manager, admin or owner on the clinic's team"
 DEAD_QUEUE = "dead_queue"
 # Events in these statuses keep their alert open (the worker's waiting statuses).
 STILL_WAITING = ("queued", "waiting", "retrying", "needs_attention", "processing")
@@ -40,38 +42,52 @@ async def raise_alert(db, clinic: RegisteredClinics, *, audience: str, code: str
                       subject: str = "") -> SyncAlert:
     """Open an alert for this problem, or return the one already open. Commits.
 
-    Only a new clinic alert notifies the team; the manager's email is tried again on later
-    sightings until it has gone out (for example once email is set up)."""
+    Only a new clinic alert notifies the team and queues its managers' emails, in the same
+    commit that saves it; the email job is rung after. If nobody manages the clinic then, a
+    later sighting queues the emails for whoever does by that time."""
     alert = await _open_alert(db, clinic.id, code, subject)
     created = alert is None
+    emails_queued = False
     if created:
         alert = SyncAlert(id=uuid4(), clinic_id=clinic.id, audience=audience, code=code, subject_key=subject,
                           message=message)
-        db.add(alert)
         try:
-            await db.commit()
+            # A savepoint: should another worker have opened this alert since the look above (the
+            # partial unique index allows one open alert per problem), only this insert is undone.
+            # A full rollback would also throw away the caller's unsaved work (an event's retry
+            # count) and leave every loaded row expired.
+            async with db.begin_nested():
+                db.add(alert)
+                if audience == CLINIC:
+                    # Saved together. A worker stopping between them would leave an alert the
+                    # team never hears of: the event's next try finds it open and tells no one.
+                    await _notify_team(db, clinic, alert)
+                    emails_queued = await _queue_emails(db, clinic, alert)
         except IntegrityError:
-            # Opened in the meantime (the partial unique index allows one open alert per problem).
-            await db.rollback()
             alert, created = await _open_alert(db, clinic.id, code, subject), False
+        else:
+            await db.commit()
     if not created:
         alert.last_seen_at = _now()
         alert.message = message
+        emails_queued = await _queue_emails_if_none(db, clinic, alert)
         await db.commit()
-        return await _email_if_needed(db, clinic, alert)
-
-    if audience == INTERNAL:
+    elif audience == INTERNAL:
         logger.error("CRM events need our team", extra={"clinic_id": str(clinic.id), "code": code,
                                                         "alert_id": str(alert.id), "detail": message})
-    else:
-        await _notify_team(db, clinic, alert)
-    await _changed(clinic)
-    return await _email_if_needed(db, clinic, alert)
+    if created:
+        await _changed(clinic)
+    if audience == CLINIC and emails_queued:
+        await line_queue.ring_alert_emails()
+    return alert
 
 
 async def resolve_alert(db, clinic: RegisteredClinics, alert: SyncAlert) -> None:
     if alert.resolved_at is None:
         alert.resolved_at = _now()
+        # Fixed: an email not sent yet would only report a problem that is gone.
+        await db.execute(update(AlertEmail).where(AlertEmail.alert_id == alert.id, AlertEmail.sent_at.is_(None))
+                         .values(next_attempt_at=None))
         await db.commit()
         await _changed(clinic)
 
@@ -120,6 +136,11 @@ async def open_clinic_alerts(db, clinic_ids) -> dict:
 
 # ------------------------------------------------------------------ who hears
 
+async def open_alert(db, clinic: RegisteredClinics, code: str, subject: str = "") -> SyncAlert | None:
+    """The clinic's open alert for this problem, or None."""
+    return await _open_alert(db, clinic.id, code, subject)
+
+
 async def _open_alert(db, clinic_id, code, subject) -> SyncAlert | None:
     return await db.scalar(select(SyncAlert).where(
         SyncAlert.clinic_id == clinic_id, SyncAlert.code == code, SyncAlert.subject_key == subject,
@@ -127,62 +148,55 @@ async def _open_alert(db, clinic_id, code, subject) -> SyncAlert | None:
 
 
 async def clinic_team(db, clinic: RegisteredClinics) -> list[Users]:
-    """Everyone on the clinic's team (any role), plus its owner; active users only."""
-    members = (await db.scalars(select(Users).join(RoleAssignment, RoleAssignment.user_id == Users.id).where(
-        RoleAssignment.scope_type == ScopeType.CLINIC, RoleAssignment.clinic_id == clinic.id,
-        RoleAssignment.is_active.is_(True), Users.is_active.is_(True)))).unique().all()
-    owner = await db.get(Users, clinic.owner_id)
-    team = {user.id: user for user in members}
-    if owner is not None and owner.is_active:
-        team.setdefault(owner.id, owner)
-    return list(team.values())
+    """Everyone on the clinic's team now (rbac.on_clinic_team: active roles, plus the owner of
+    a stand-alone clinic); active users only. Each person once, however many roles they hold."""
+    return list((await db.scalars(
+        select(Users)
+        .join(RegisteredClinics, RegisteredClinics.id == clinic.id)
+        .where(Users.is_active.is_(True), on_clinic_team(Users.id))
+        .order_by(Users.id))).all())
 
 
 async def clinic_managers(db, clinic: RegisteredClinics) -> list[Users]:
-    """Who is emailed: the clinic's managers; if it has none, its admins; else its owner."""
+    """Who is emailed: the clinic's managers; if it has none, its admins; else its owner, if
+    the owner is on its team (a stand-alone clinic's owner is; a DSO clinic's is not)."""
     for role in (RoleType.MANAGER, RoleType.ADMIN):
         users = (await db.scalars(select(Users).join(RoleAssignment, RoleAssignment.user_id == Users.id).where(
             RoleAssignment.scope_type == ScopeType.CLINIC, RoleAssignment.clinic_id == clinic.id,
             RoleAssignment.role == role, RoleAssignment.is_active.is_(True), Users.is_active.is_(True)))).unique().all()
         if users:
             return list(users)
-    owner = await db.get(Users, clinic.owner_id)
-    return [owner] if owner is not None and owner.is_active else []
+    return [user for user in await clinic_team(db, clinic) if user.id == clinic.owner_id]
 
 
 async def _notify_team(db, clinic: RegisteredClinics, alert: SyncAlert) -> None:
+    """One notification per team member, added to the alert's transaction; the caller saves."""
     for user in await clinic_team(db, clinic):
         db.add(UserNotification(id=uuid4(), user_id=user.id, alert_id=alert.id))
-    await db.commit()
 
 
-async def _email_if_needed(db, clinic: RegisteredClinics, alert: SyncAlert) -> SyncAlert:
-    if alert.audience != CLINIC or alert.emailed_at is not None:
-        return alert
+async def _queue_emails(db, clinic: RegisteredClinics, alert: SyncAlert) -> bool:
+    """Queue an email to each of the clinic's managers (clinic_managers), added to the alert's
+    transaction; the caller saves. Returns whether any was queued."""
     managers = await clinic_managers(db, clinic)
     if not managers:
-        alert.email_error = "Nobody to email: the clinic has no manager, admin or active owner"
-        await db.commit()
-        return alert
-    subject = f"Action needed: CRM changes for {clinic.clinic_name} are not reaching OpenDental"
-    body = (f"{alert.message}\n\n"
-            "Every change waiting for this is kept, and sent to OpenDental automatically once it is fixed. "
-            "We try again every hour.\n\n"
-            f"Open FunmiSync: {settings.frontend_base_url}\n")
-    errors = []
-    for manager in managers:
-        try:
-            await send_email(to=manager.email, subject=subject, body=body)
-        except Exception as exc:  # an email failure must never stop the line
-            errors.append(type(exc).__name__ if not str(exc) else str(exc))
-    if len(errors) < len(managers):
-        alert.emailed_at = _now()
-    alert.email_error = "; ".join(sorted(set(errors))) or None
-    if errors:
-        logger.warning("Could not email every clinic manager about a sync alert",
-                       extra={"clinic_id": str(clinic.id), "alert_id": str(alert.id), "error": alert.email_error})
-    await db.commit()
-    return alert
+        alert.email_error = NOBODY_TO_EMAIL
+        return False
+    for user in managers:
+        db.add(AlertEmail(id=uuid4(), alert_id=alert.id, user_id=user.id, next_attempt_at=_now()))
+    alert.email_error = None
+    return True
+
+
+async def _queue_emails_if_none(db, clinic: RegisteredClinics, alert: SyncAlert) -> bool:
+    """A later sighting: queue the emails if nobody could be emailed before."""
+    if alert.audience != CLINIC or await db.scalar(select(exists().where(AlertEmail.alert_id == alert.id))):
+        return False
+    try:
+        async with db.begin_nested():
+            return await _queue_emails(db, clinic, alert)
+    except IntegrityError:
+        return False  # another worker queued them a moment ago
 
 
 async def _changed(clinic: RegisteredClinics) -> None:

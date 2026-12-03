@@ -7,15 +7,16 @@ from typing import cast
 from uuid import UUID
 
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.infrastructure.cache.team_member_cache import invalidate_clinic_team_members_cache, invalidate_dso_team_members_cache
+from app.infrastructure.transaction_lock import hold_until_commit
 from app.models.entities import MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
 from app.security.rbac import get_clinic_role, get_dso_role
-from app.services.audit_logs import record_audit
-from app.services.errors import Gone, NotFound, OperationFailed, PermissionDenied
+from app.services.audit_logs import person, person_by_id, record_event
+from app.services.errors import Conflict, Gone, NotFound, OperationFailed, PermissionDenied
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +95,10 @@ async def _issue_invite(db: AsyncSession, *, email: str, scope_type: ScopeType, 
     now = _now()
 
     # Issuing a new invite cancels any earlier pending invite for the same person and scope.
+    # Two issued at once would each find none to cancel and leave two valid invites, so they
+    # take turns: the second waits for the first to save, then cancels it like any other.
+    scope_id = clinic_id if scope_type == ScopeType.CLINIC else dso_id
+    await hold_until_commit(db, f"invite:{scope_type.value}:{scope_id}:{email}")
     pending = (await db.scalars(select(MemberInvite).where(
         MemberInvite.email == email,
         MemberInvite.scope_type == scope_type,
@@ -116,12 +121,24 @@ async def _issue_invite(db: AsyncSession, *, email: str, scope_type: ScopeType, 
         expires_at=now + timedelta(hours=INVITE_TTL_HOURS),
     )
 
+    by = await person_by_id(db, created_by)
+    as_role = RoleType(role).value.title()
     try:
         db.add(invite)
         await db.flush()
-        record_audit(db, clinic_id=invite.clinic_id, entity_type="invite", entity_id=invite.id, action="create",
-                     details={"actor_user_id": str(created_by)})
+        record_event(db, by=by, action="invite_resent" if pending else "invite_sent", category="team",
+                     summary=(f"Sent a new invite to {email} as {as_role}; the earlier one no longer works" if pending
+                              else f"Invited {email} as {as_role}"),
+                     target=email, entity_type="invite", entity_id=invite.id, **_invite_log(invite))
         await db.commit()
+    except IntegrityError as exc:
+        # The database allows one pending invite per person and scope (uq_pending_*_invite).
+        # The lock above makes requests take turns, so this means one slipped past it.
+        await db.rollback()
+        logger.warning("Invite not created: another was issued for this person at the same moment",
+                       extra={"user_id": created_by})
+        raise Conflict("Another invite for this person was issued at the same moment; send it again "
+                       "to replace that one") from exc
     except SQLAlchemyError as exc:
         await db.rollback()
         logger.exception("Invite creation failed: database error", extra={"user_id": created_by})
@@ -133,8 +150,6 @@ async def _issue_invite(db: AsyncSession, *, email: str, scope_type: ScopeType, 
 # --------------------------------------------------------------- accept
 
 async def accept_invite(db: AsyncSession, *, token: str, user: Users) -> dict:
-    now = _now()
-
     # Lock the invite row so two concurrent accepts cannot both create memberships.
     invite = await db.scalar(
         select(MemberInvite)
@@ -150,6 +165,9 @@ async def accept_invite(db: AsyncSession, *, token: str, user: Users) -> dict:
         logger.warning("Invite accept rejected: invalid invite token", extra={"user_id": user.id})
         raise NotFound("Invalid invite token")
 
+    # The time is read once the row is ours: the lookup may have waited for another request's
+    # lock, and the invite may have expired meanwhile. The same time is its accepted_at.
+    now = _now()
     if invite.expires_at is None or invite.expires_at <= now:
         raise Gone("Invite token expired")
 
@@ -160,7 +178,7 @@ async def accept_invite(db: AsyncSession, *, token: str, user: Users) -> dict:
 
     if await _has_active_membership(db, user_id=user.id, invite=invite):
         invite.accepted_at = now
-        _audit_accept(db, invite, user)
+        _audit_accept(db, invite, user, already_member=True)
         await db.commit()
         return {"message": "Already a member in this scope"}
 
@@ -196,9 +214,19 @@ async def _has_active_membership(db: AsyncSession, *, user_id: UUID, invite: Mem
     ).limit(1)) is not None
 
 
-def _audit_accept(db: AsyncSession, invite: MemberInvite, user: Users) -> None:
-    record_audit(db, clinic_id=invite.clinic_id, entity_type="invite", entity_id=invite.id, action="accept",
-                 details={"actor_user_id": str(user.id)})
+def _audit_accept(db: AsyncSession, invite: MemberInvite, user: Users, *, already_member: bool = False) -> None:
+    as_role = invite.role.value.title()
+    record_event(db, by=person(user), action="invite_accepted", category="team",
+                 summary=(f"Accepted the invite as {as_role}; was already a member" if already_member
+                          else f"Accepted the invite and joined as {as_role}"),
+                 entity_type="invite", entity_id=invite.id, **_invite_log(invite))
+
+
+def _invite_log(invite: MemberInvite) -> dict:
+    """A clinic invite is in the clinic's log only (also a DSO clinic's); a DSO invite in the DSO's."""
+    if invite.scope_type == ScopeType.CLINIC:
+        return {"clinic_id": invite.clinic_id}
+    return {"dso_id": invite.dso_id}
 
 
 async def _invalidate_team_cache(invite: MemberInvite) -> None:

@@ -13,6 +13,7 @@ from app.models.entities import Users
 from app.schemas.api import toroforge_wallet_deposit_verify_request, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
 from app.security.oauth2 import get_current_user
 from app.security.wallet_access import get_wallet_for_access_check, require_wallet_funding_access
+from app.services.audit_logs import person
 from app.services.billing.funding_service import ToroForgeFundingService
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ async def initialize_wallet_funding(
             payer_zipcode=payload.payer_zipcode,
             payer_phone=payload.payer_phone,
             description=payload.description,
+            started_by=person(current_user),
         )
     except Exception as exc:
         logger.exception("ToroForge wallet funding initialize failed", extra=log_ctx)
@@ -115,6 +117,7 @@ async def verify_wallet_deposit(
             wallet_id=wallet_id,
             payment_transaction_id=payment_transaction_id,
             txid=payload.txid,
+            checked_by=person(current_user),
         )
     except Exception as exc:
         logger.exception("ToroForge wallet deposit verification failed", extra=log_ctx)

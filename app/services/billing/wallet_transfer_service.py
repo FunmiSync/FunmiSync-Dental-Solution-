@@ -12,8 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.security.encryption import decode_secret, decode_json_secret, encrypt_json_secret, hash_lookup
 from app.infrastructure.providers.toroforge.exceptions import ToroForgeError, ToroForgeValidationError
 from app.services.billing.money import coerce_amount_decimal, to_amount_minor, to_provider_amount_string, MAX_MINOR
-from app.services.external_operations import ExternalOperations, ReconciliationRequired, DefinitiveRejection
-from app.services.audit_logs import record_audit
+from app.services.external_operations import ExternalOperations, ReconciliationRequired, DefinitiveRejection, RequestNotSent
+from app.services.audit_logs import Actor, money, person_by_id, record_event
 from app.infrastructure.providers.toroforge.wallet_transfer_client import ToroForgeWalletTransferClient
 from app.models.entities import LedgerDirection, LedgerEntryType, LedgerStatus, PaymentProvider, RegisteredClinics, Wallet, WalletLedgerEntry, WalletStatus, WalletTransfer, WalletTransferStatus, WalletType
 
@@ -159,8 +159,14 @@ class ToroForgeWalletTransferService:
             failure_reason=None,
         )
 
-        self.db.add(transfer)
         transfer_id = transfer.id  # still readable after a rollback expires the row
+        operation_key = f"wallet-transfer:{transfer_id}"
+        # The journal's intent is saved in the same commit as the transfer and its ledger entries,
+        # so a pending transfer always has the entry the recovery tool finds and settles it by.
+        intent = await self.operations.prepare(
+            key=operation_key, resource_id=sender_wallet.id, action="wallet_transfer",
+            request={"to": receiver_wallet.id, "amount_minor": amount_minor, "currency": normalized_currency})
+        self.db.add(transfer)
 
         transaction_group_id = uuid4()
 
@@ -219,8 +225,9 @@ class ToroForgeWalletTransferService:
         self.db.add(sender_ledger)
         self.db.add(receiver_ledger)
 
+        await self.record_transfer_event(transfer, "transfer_sent")
         try:
-            await self.db.commit()  # intent + both pending ledger entries survive remote failure
+            await self.db.commit()  # the transfer, both pending ledger entries and the journal's intent
         except IntegrityError as exc:
             await self.db.rollback()
             raise ReconciliationRequired("Concurrent transfer request; reload the existing operation") from exc
@@ -236,21 +243,38 @@ class ToroForgeWalletTransferService:
             return result
 
         try:
-            response = await self.operations.execute(
-                key=f"wallet-transfer:{transfer_id}", resource_id=sender_wallet.id,
-                action="wallet_transfer", request={"to": receiver_wallet.id, "amount_minor": amount_minor,
-                                                   "currency": normalized_currency}, call=send,
-            )
+            response = await self.operations.send(operation_key, intent, send)
             return await self.post_confirmed_transfer(transfer_id, response, reused=False)
         except DefinitiveRejection:
             await self.db.rollback()
             await self.mark_transfer_failed_safely(transfer_id=transfer_id, reason="Provider explicitly rejected transfer")
+            raise
+        except RequestNotSent:
+            # Nothing reached ToroForge, so no money moved: close it, and a new transfer can go at once.
+            await self.db.rollback()
+            await self.mark_transfer_failed_safely(transfer_id=transfer_id,
+                                                   reason="ToroForge could not be reached; nothing was sent")
             raise
         except Exception:
             await self.db.rollback()
             # The committed pending intent deliberately remains. A different key
             # cannot spend this treasury again until the outcome is reconciled.
             raise
+
+    async def record_transfer_event(self, transfer: WalletTransfer, action: str, *, reason: str | None = None,
+                                    by: Actor | None = None) -> None:
+        """One row when it is sent, one more only if it fails; in the DSO's log only. The DSO's log
+        shows who sent how much to which clinic; the clinic's wallet ledger already shows what
+        reached it. Named after the person who sent it; `by` when FumiSync or our team closed it."""
+        receiver = await self.db.get(Wallet, transfer.to_wallet_id)
+        name = await self.db.scalar(select(RegisteredClinics.clinic_name).where(RegisteredClinics.id == receiver.clinic_id))
+        amount = money(transfer.amount_minor, transfer.currency)
+        summary = {"transfer_sent": f"Sent {amount} to {name}",
+                   "transfer_failed": f"Sending {amount} to {name} failed: {reason}"}[action]
+        record_event(self.db, by=by or await person_by_id(self.db, transfer.initiated_by_user_id), action=action,
+                     category="money", status="failed" if action == "transfer_failed" else "success", summary=summary,
+                     target=name, dso_id=receiver.dso_id, entity_type="wallet_transfer",
+                     entity_id=transfer.id)
 
     def transfer_result(self, transfer, *, reused):
         return {"wallet_transfer_id": str(transfer.id), "status": transfer.status.value,
@@ -308,8 +332,6 @@ class ToroForgeWalletTransferService:
                 ledger.details = {**(ledger.details or {}), "stage": "provider_transfer_completed",
                                   "provider_response_encrypted": encrypt_json_secret(response)}
             await self.operations.mark_applied(operation_key)
-            record_audit(self.db,clinic_id=receiver.clinic_id,entity_type="wallet_transfer",entity_id=transfer.id,
-                         action="completed",details={"actor_user_id":str(transfer.initiated_by_user_id)})
             await self.db.commit()
             await invalidate_billing_scope(clinic_id=receiver.clinic_id, dso_id=sender.dso_id)
             debit = next(entry for entry in ledgers if entry.wallet_id == sender.id)
@@ -457,6 +479,7 @@ class ToroForgeWalletTransferService:
                         "stage": "provider_transfer_failed",
                         "failure_reason": reason,
                     }
+            await self.record_transfer_event(transfer, "transfer_failed", reason=reason)
 
             await self.db.commit()
 

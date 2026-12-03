@@ -19,11 +19,15 @@ from app.schemas.api import AppointmentRequest
 from app.security.encryption import decode_json_secret, decode_secret, encrypt_json_secret, encrypt_secret
 from app.services import reconciliation_service as reconciliation
 from app.services.appointment_service import AppointmentService, OpenDentalSyncError
+from app.integrations.practice.opendental.adapter import OpenDentalPractice
+from app.integrations.practice.opendental.client import OpenDentalNotFoundError
+from app.services.audit_logs import FUMISYNC
 from app.services.billing.funding_service import ToroForgeFundingService
 from app.services.billing.wallet_transfer_service import ToroForgeWalletTransferService
 from app.services.errors import Conflict, InvalidRequest, NotFound
 from app.services.external_operations import ExternalOperations, ReconciliationRequired, stored_request
-from app.services.reconciliation_checks import ProviderChecks
+from app.integrations.practice.ports import ChairBooking
+from app.services.reconciliation_checks import NOT_DONE, UNCLEAR, Finding, ProviderChecks, look_elsewhere_for_patient
 
 _guard = None
 
@@ -48,16 +52,14 @@ def clinic_row(**values):
 class ReconciliationTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db, self.engine = await local_session()
+        # Registered at once, so a setup that fails later still closes the database.
+        self.addAsyncCleanup(close_local_session, self.db, self.engine)
         self.caches = [patch(f"app.services.{module}.invalidate_billing_scope")
                        for module in ("billing.wallet_transfer_service", "billing.funding_service", "reconciliation_service")]
         for cache in self.caches:
             cache.start()
+            self.addCleanup(cache.stop)
         self.fake_providers_checks = self.fake_providers()
-
-    async def asyncTearDown(self):
-        for cache in self.caches:
-            cache.stop()
-        await close_local_session(self.db, self.engine)
 
     def fake_providers(self):
         """Read-only provider clients for the automatic checks; tests set what they answer."""
@@ -66,13 +68,14 @@ class ReconciliationTestCase(unittest.IsolatedAsyncioTestCase):
         self.tns_lookup = AsyncMock(return_value=None)
         self.verify_key = AsyncMock(return_value=False)
         self.opendental = SimpleNamespace(search_patients=AsyncMock(return_value=[]),
-                                          get_appointments_in_operatory=AsyncMock(return_value=[]))
+                                          get_appointments_in_operatory=AsyncMock(return_value=[]),
+                                          get_patient_appointments=AsyncMock(return_value=[]))
         return ProviderChecks(
             self.db, transfers=SimpleNamespace(get_dollar_transactions=self.toronet),
             payments=SimpleNamespace(get_payments_for_address=self.fiat,
                                      client=SimpleNamespace(config=SimpleNamespace(admin="admin", adminpwd="pwd"))),
             tns=SimpleNamespace(get_address_for_name=self.tns_lookup), keystore=SimpleNamespace(verify_key=self.verify_key),
-            opendental_for=lambda clinic: self.opendental)
+            practice_for=lambda clinic: OpenDentalPractice(self.opendental))
 
     async def auto(self, **options):
         return await reconciliation.auto_resolve(self.db, self.fake_providers_checks, **options)
@@ -163,6 +166,8 @@ class TransferResolutionTests(TransferTestCase):
                          {LedgerStatus.FAILED})
         self.assertEqual(await reconciliation.list_unknown_outcomes(self.db), [])
         self.assertIn("operator_resolved_not_done", await self.audit_actions())
+        failed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_failed"))).one()
+        self.assertEqual((failed.actor_name, failed.status), ("FumiSync support", "failed"))
 
         self.toroforge_answers("TX-RETRY")
         self.assertEqual((await self.send(key="retry"))["status"], "completed")
@@ -185,13 +190,14 @@ class AppointmentTestCase(ReconciliationTestCase):
         self.db.add(self.clinic)
         await self.db.commit()
         self.provider = SimpleNamespace(create_appointments=AsyncMock(side_effect=TimeoutError("no answer")))
-        self.service = AppointmentService(self.db, self.clinic, self.provider)
+        self.service = AppointmentService(self.db, self.clinic, OpenDentalPractice(self.provider))
         self.req = AppointmentRequest(date_str="2026-10-17", start_str="09:00", end_str="09:30", status="Scheduled",
                                       calendar_id="calendar", event_id="event", contact_id="contact", pat_id=uuid4(),
                                       pat_Num=12, clinic_timezone="UTC", commslog="", pop_up="")
 
     async def create(self):
-        return await self.service.create_appointment(self.req, "XXXXXX", 1, datetime(2026, 10, 17, 9))
+        return await self.service.create_appointment(self.req, chair=1, start_dt=datetime(2026, 10, 17, 9),
+                                                     end_dt=datetime(2026, 10, 17, 9, 30))
 
     async def stuck_appointment(self):
         with self.assertRaises(OpenDentalSyncError):
@@ -217,10 +223,16 @@ class AppointmentResolutionTests(AppointmentTestCase):
         self.assertEqual(await self.create(), {"AptNum": 77})
         self.assertEqual(self.provider.create_appointments.await_count, 2)
 
-    async def test_appointment_numbers_must_be_whole_numbers(self):
+    async def test_an_appointment_number_typed_by_hand_is_taken_exactly_or_refused(self):
+        # The rule OpenDental's own answers follow: int() would record "-12" as -12 and "٣" as 3.
         item = await self.stuck_appointment()
-        with self.assertRaisesRegex(InvalidRequest, "whole numbers"):
-            await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi", fields={"AptNum": "abc"})
+        for typed in ("abc", "0", "-12", "+7", "1_000", "٣", "7.9"):
+            with self.subTest(typed=typed), self.assertRaisesRegex(InvalidRequest, "AptNum must be"):
+                await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi",
+                                             fields={"AptNum": typed})
+        self.assertEqual([stuck.id for stuck in await reconciliation.list_unknown_outcomes(self.db)], [item.id])
+        await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi", fields={"AptNum": " 42 "})
+        self.assertEqual(await self.create(), {"AptNum": 42})
 
 
 class BookingTestCase(AppointmentTestCase):
@@ -231,21 +243,46 @@ class BookingTestCase(AppointmentTestCase):
         self.clinic.operatory_calendar_map = {"Scheduled": [{"calendar_id": "calendar", "operatories": [1, 2]}]}
         await self.db.commit()
         self.in_opendental = {1: [], 2: []}  # what each chair holds on 2026-10-17
-        self.provider.get_appointments_in_operatory = AsyncMock(side_effect=lambda op, start, end: self.in_opendental[op])
-        self.provider.update_appointment = AsyncMock(return_value={})
+        self.provider.get_appointments_in_operatory = AsyncMock(side_effect=lambda op, start, end, offset=0: self.in_opendental[int(op)])
+        self.provider.update_appointment = AsyncMock(side_effect=self.opendental_moves)
+        self.provider.get_appointment = AsyncMock(side_effect=self.opendental_has)
+        self.provider.get_patient_appointments = AsyncMock(side_effect=lambda patient, offset=0: [
+            row for rows in self.in_opendental.values() for row in rows if row.get("PatNum") == patient][offset:offset + 100])
         self.booking_caches = [patch(f"app.services.appointment_service.{name}", AsyncMock(return_value=None))
-                               for name in ("get_operatory_day_appointments_cached",
-                                            "set_operatory_day_appointments_cached", "invalidate_operatory_day_cache")]
+                               for name in ("set_operatory_day_appointments_cached", "invalidate_operatory_day_cache")]
         for cache in self.booking_caches:
             cache.start()
-
-    async def asyncTearDown(self):
-        for cache in self.booking_caches:
-            cache.stop()
-        await super().asyncTearDown()
+            self.addCleanup(cache.stop)
 
     async def appointment_row(self):
         return await self.db.scalar(select(Appointments).filter_by(clinic_id=self.clinic.id, event_id="event"))
+
+    def opendental_creates(self, apt_num):
+        """OpenDental books the next new appointment as apt_num."""
+        async def create(appointment_data):
+            self.in_opendental[int(appointment_data.Op)].append({
+                "AptNum": apt_num, "PatNum": appointment_data.PatNum, "AptDateTime": appointment_data.AptDateTime,
+                "Pattern": appointment_data.Pattern, "AptStatus": appointment_data.AptStatus})
+            return {"AptNum": apt_num}
+        self.provider.create_appointments = AsyncMock(side_effect=create)
+
+    async def opendental_moves(self, Aptnum, appointment_data):
+        for rows in self.in_opendental.values():
+            for row in rows:
+                if row["AptNum"] == Aptnum:
+                    rows.remove(row)
+                    row.update(AptDateTime=appointment_data.AptDateTime, Pattern=appointment_data.Pattern,
+                               AptStatus=appointment_data.AptStatus)
+                    self.in_opendental[int(appointment_data.Op)].append(row)
+                    return {}
+        raise OpenDentalNotFoundError("OpenDental has no such record")
+
+    async def opendental_has(self, Aptnum):
+        for chair, rows in self.in_opendental.items():
+            for row in rows:
+                if row["AptNum"] == Aptnum:
+                    return {"AptStatus": "Scheduled", **row, "Op": chair}
+        raise OpenDentalNotFoundError("OpenDental has no such record")
 
 
 class BookingAfterResolutionTests(BookingTestCase):
@@ -281,7 +318,7 @@ class NewerEventWinsTests(BookingTestCase):
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.provider.create_appointments = AsyncMock(return_value={"AptNum": 50})
+        self.opendental_creates(50)
         self.a_arrived = datetime(2026, 10, 1, 9, 0, 0, tzinfo=timezone.utc)
         self.b_arrived = self.a_arrived + timedelta(seconds=20)
         self.event_a = self.req  # 09:00
@@ -337,7 +374,7 @@ class FundingTestCase(ReconciliationTestCase):
     async def initialize(self, key="first"):
         return await self.service.initialize_wallet_funding(
             wallet_id=self.wallet.id, request_id=key, amount="10", currency="USD", payment_type="card",
-            success_url="https://example.com/ok", cancel_url="https://example.com/no")
+            success_url="https://example.com/ok", cancel_url="https://example.com/no", started_by=FUMISYNC)
 
     async def stuck_funding(self, *, old=True):
         with self.assertRaises(TimeoutError):
@@ -366,6 +403,11 @@ class FundingStartResolutionTests(FundingTestCase):
         payment = await self.db.get(PaymentTransaction, item.id)
         self.assertEqual(payment.status, PaymentTransactionStatus.FAILED)
         self.assertEqual((await self.db.scalars(select(WalletLedgerEntry))).one().status, LedgerStatus.FAILED)
+        # The clinic's log says our team closed it, never who in our team.
+        closed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_failed"))).one()
+        self.assertEqual((closed.actor_name, closed.clinic_id), ("FumiSync support", self.wallet.clinic_id))
+        self.assertNotIn("Funmi", closed.summary)
+        self.assertEqual(decode_json_secret(closed.details["encrypted"])["by"], "Funmi")  # kept for us
 
         self.client.initialize_payment.side_effect = None
         self.client.initialize_payment.return_value = {"result": True, "data": [{"TX_ID": "TX-NEW"}]}
@@ -472,6 +514,8 @@ class AutomaticTransferTests(TransferTestCase):
         self.assertEqual(result.outcome, "resolved")
         self.assertEqual(await self.transfer_status(), WalletTransferStatus.FAILED)
         self.assertEqual(await self.balances(), (10000, 0))
+        failed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_failed"))).one()
+        self.assertEqual(failed.actor_name, "FumiSync (automatic)")  # the app on its own, not our team
 
     async def stuck_for_longer(self):
         for row in ((await self.db.scalars(select(ExternalOperation))).one(), (await self.db.scalars(select(WalletTransfer))).one()):
@@ -527,6 +571,97 @@ class AutomaticTransferTests(TransferTestCase):
         self.assertNotIn("2500", operation.request_encrypted)
 
 
+class InterruptedTransferTests(TransferTestCase):
+    """The worker stopped part-way through a transfer. A pending transfer blocks its treasury, so
+    every one must be in the recovery list and be settled there, never left with no way out."""
+
+    async def stop_after_the_first_save(self):
+        from sqlalchemy.ext.asyncio import AsyncSession
+        real_commit = AsyncSession.commit
+
+        async def then_stop(session):
+            await real_commit(session)
+            raise SystemExit("worker stopped")
+        with patch.object(AsyncSession, "commit", then_stop), self.assertRaises(SystemExit):
+            await self.send()
+        await self.db.rollback()
+
+    async def transfer(self):
+        return (await self.db.scalars(select(WalletTransfer).execution_options(populate_existing=True))).one()
+
+    async def journal(self):
+        return (await self.db.scalars(select(ExternalOperation).execution_options(populate_existing=True))).all()
+
+    async def two_hours_on(self):
+        for row in [await self.transfer(), *await self.journal()]:
+            await self.make_old(row, by=timedelta(hours=2))
+        self.started = datetime.now(timezone.utc) - timedelta(hours=2)
+
+    async def unfinished(self, journal_state):
+        """A pending transfer whose journal entry is missing (older code saved the transfer
+        first), or records an outcome the worker stopped before applying."""
+        await self.stop_after_the_first_save()
+        [operation] = await self.journal()
+        if journal_state is None:
+            await self.db.delete(operation)
+        else:
+            operation.state = journal_state
+            if journal_state == "succeeded":
+                operation.result_encrypted = encrypt_json_secret({"result": True, "data": [{"TX_ID": "TX-JOURNAL"}]})
+        await self.db.commit()
+        await self.two_hours_on()
+
+    async def test_a_transfer_and_its_journal_entry_are_saved_together(self):
+        await self.stop_after_the_first_save()
+        self.client.make_inter_wallet_transfer.assert_not_awaited()
+        [item] = await reconciliation.list_unknown_outcomes(self.db)
+        self.assertEqual((item.kind, item.action, item.state), ("operation", "wallet_transfer", "in_flight"))
+
+        await self.two_hours_on()  # nothing on Toronet for two hours: closed, and the DSO can send again
+        [result] = await self.auto()
+        self.assertEqual(result.outcome, "resolved")
+        self.toroforge_answers("TX-NEXT")
+        self.assertEqual((await self.send(key="second"))["status"], "completed")
+
+    async def test_a_pending_transfer_with_no_journal_entry_is_listed_and_settled_from_toronet(self):
+        await self.unfinished(None)
+        [item] = await reconciliation.list_unknown_outcomes(self.db)
+        self.assertEqual((item.kind, item.action), ("unfinished_transfer", "wallet_transfer"))
+        self.assertEqual(item.context["amount"], "25.00 USD")
+        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3))]
+        [result] = await self.auto()
+        self.assertEqual(result.outcome, "resolved")
+        self.assertEqual(await self.balances(), (7500, 2500))
+        self.assertEqual(((await self.transfer()).status, (await self.transfer()).external_transaction_id),
+                         (WalletTransferStatus.COMPLETED, "0xhash"))
+
+    async def test_a_transfer_toroforge_confirmed_but_never_posted_is_posted_from_the_journal(self):
+        await self.unfinished("succeeded")
+        [item] = await reconciliation.list_unknown_outcomes(self.db)
+        self.assertEqual(item.kind, "unfinished_transfer")
+        with self.assertRaisesRegex(Conflict, "journal"):  # the journal knows: no one can say otherwise
+            await reconciliation.resolve(self.db, item.id, happened=False, resolved_by="Funmi")
+        await self.db.rollback()
+        [result] = await self.auto()
+        self.assertEqual(result.outcome, "resolved")
+        self.toronet.assert_not_awaited()
+        self.assertEqual(await self.balances(), (7500, 2500))
+        self.assertEqual((await self.transfer()).external_transaction_id, "TX-JOURNAL")
+
+    async def test_a_transfer_toroforge_refused_but_never_closed_is_closed_and_the_dso_can_send_again(self):
+        await self.unfinished("failed")
+        [result] = await self.auto()
+        self.assertEqual(result.outcome, "resolved")
+        self.toronet.assert_not_awaited()
+        self.assertEqual(((await self.transfer()).status, await self.balances()), (WalletTransferStatus.FAILED, (10000, 0)))
+        self.assertEqual(await reconciliation.list_unknown_outcomes(self.db), [])
+        failed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_failed"))).one()
+        self.assertEqual((failed.actor_name, failed.summary),
+                         ("FumiSync (automatic)", "Sending 25.00 USD to Test failed: Refused by ToroForge"))
+        self.toroforge_answers("TX-NEXT")
+        self.assertEqual((await self.send(key="second"))["status"], "completed")
+
+
 class AutomaticFundingTests(FundingTestCase):
     def payment_record(self, txid, amount="10"):
         return {"TX_ID": txid, "TX_Address": "0xABC", "TX_Currency": "USD", "TX_Amount": amount}
@@ -554,6 +689,9 @@ class AutomaticFundingTests(FundingTestCase):
         [result] = await self.auto()
         self.assertEqual(result.outcome, "resolved")
         self.assertEqual((await self.db.get(PaymentTransaction, item.id)).status, PaymentTransactionStatus.FAILED)
+        # Closed by the app on its own: not by our team.
+        closed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_failed"))).one()
+        self.assertEqual((closed.actor_name, closed.actor_kind), ("FumiSync (automatic)", "fumisync"))
 
     async def test_two_unlinked_payments_are_left_for_a_person(self):
         await self.stuck_funding()
@@ -635,15 +773,27 @@ class AutomaticAppointmentTests(AppointmentTestCase):
         item = await self.stuck_appointment()
         await self.make_old(await self.db.get(ExternalOperation, item.id), by=timedelta(minutes=20))
         self.opendental.get_appointments_in_operatory.return_value = [
-            {"AptNum": 41, "PatNum": 99, "AptDateTime": "2026-10-17 09:00:00"},
-            {"AptNum": 42, "PatNum": 12, "AptDateTime": "2026-10-17 09:00:00"},
-            {"AptNum": 43, "PatNum": 12, "AptDateTime": "2026-10-17 11:00:00"},
+            {"AptNum": 41, "PatNum": 99, "AptDateTime": "2026-10-17 09:00:00", "Pattern": "XXXXXX"},
+            {"AptNum": 42, "PatNum": 12, "AptDateTime": "2026-10-17 09:00:00", "Pattern": "XXXXXX"},
+            {"AptNum": 43, "PatNum": 12, "AptDateTime": "2026-10-17 11:00:00", "Pattern": "XXXXXX"},
         ]
         [result] = await self.auto()
         self.assertEqual(result.outcome, "resolved")
-        self.opendental.get_appointments_in_operatory.assert_awaited_once_with("1", "2026-10-17", "2026-10-17")
+        self.opendental.get_appointments_in_operatory.assert_awaited_once_with("1", "2026-10-17", "2026-10-17", offset=0)
         self.assertEqual(await self.create(), {"AptNum": 42})
         self.provider.create_appointments.assert_awaited_once()  # never booked twice
+
+    async def test_a_booking_that_may_have_been_moved_is_left_for_a_person(self):
+        item = await self.stuck_appointment()
+        operation = await self.db.get(ExternalOperation, item.id)
+        await self.make_old(operation, by=timedelta(hours=2))
+        entered = (operation.created_at.replace(tzinfo=None) + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S")
+        self.opendental.get_patient_appointments.side_effect = [
+            [{"AptNum": 88, "PatNum": 12, "AptDateTime": "2026-10-17 11:00:00", "Pattern": "XXXXXX", "SecDateTEntry": entered}], []]
+        [result] = await self.auto()
+        self.assertEqual(result.outcome, "needs a person")
+        operation = await self.db.get(ExternalOperation, item.id, populate_existing=True)
+        self.assertEqual(operation.state, "uncertain")  # not closed as not done
 
     async def test_an_appointment_missing_after_an_hour_is_booked_on_the_next_attempt(self):
         item = await self.stuck_appointment()
@@ -653,6 +803,55 @@ class AutomaticAppointmentTests(AppointmentTestCase):
         self.provider.create_appointments.side_effect = None
         self.provider.create_appointments.return_value = {"AptNum": 77}
         self.assertEqual(await self.create(), {"AptNum": 77})
+
+
+class LookElsewhereTests(ReconciliationTestCase):
+    """A booking missing from its slot is only not done if nothing else for the patient could be it."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.clinic = clinic_row()
+        self.clinic.clinic_timezone = "America/New_York"
+        patient = Patients(id=uuid4(), FName="Ada", LName="Lovelace", Gender="F", phone="555", contact_id="c1",
+                           clinic_id=self.clinic.id)
+        self.db.add_all([self.clinic, patient])
+        await self.db.commit()
+        # An appointment this app booked itself, for another CRM appointment of the same patient.
+        self.db.add(Appointments(id=uuid4(), clinic_id=self.clinic.id, pat_id=patient.id, AptNum=501, event_id="other",
+                                 status="Scheduled", start_time="10:00", end_time="10:30", date="2026-12-01",
+                                 calendar_id="calendar"))
+        await self.db.commit()
+        self.sent_at = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)  # 09:00 in New York
+
+    async def finding(self, bookings):
+        not_found = Finding(NOT_DONE, "The dental system has no appointment for this patient at 2026-12-01 09:00:00")
+        return await look_elsewhere_for_patient(
+            self.db, self.clinic, not_found, {"patient_id": 12, "chair": 1, "start": "2026-12-01 09:00:00"},
+            sent_at=self.sent_at, read_patient_bookings=AsyncMock(return_value=bookings))
+
+    @staticmethod
+    def booking(apt_num, entered_at):
+        return ChairBooking(appointment_id=apt_num, patient_id=12, start=datetime(2026, 12, 1, 11),
+                            end=datetime(2026, 12, 1, 11, 30), entered_at=entered_at)
+
+    async def test_only_nothing_unexplained_means_not_done(self):
+        cases = {  # New York times; the booking was sent at 09:00
+            "nothing else": ([], NOT_DONE),
+            "booked by this app": ([self.booking(501, datetime(2026, 12, 1, 9, 5))], NOT_DONE),
+            "entered well before it was sent": ([self.booking(502, datetime(2026, 12, 1, 7, 30))], NOT_DONE),
+            "entered since it was sent": ([self.booking(503, datetime(2026, 12, 1, 9, 2))], UNCLEAR),
+            "entered within the clock margin": ([self.booking(504, datetime(2026, 12, 1, 8, 30))], UNCLEAR),
+            "no entry time": ([self.booking(505, None)], UNCLEAR),
+            "could not all be read": (None, UNCLEAR),
+        }
+        for name, (bookings, outcome) in cases.items():
+            with self.subTest(name):
+                self.assertEqual((await self.finding(bookings)).outcome, outcome)
+
+    async def test_the_person_is_told_which_appointments_to_look_at(self):
+        finding = await self.finding([self.booking(503, datetime(2026, 12, 1, 9, 2))])
+        self.assertIn("AptNum 503", finding.evidence)
+        self.assertIn("Staff may have moved it", finding.evidence)
 
 
 class AutomaticPatientTests(ReconciliationTestCase):
@@ -677,11 +876,22 @@ class AutomaticPatientTests(ReconciliationTestCase):
         operation = await self.db.get(ExternalOperation, self.operation.id, populate_existing=True)
         return result.outcome, operation.state
 
+    async def test_a_patient_number_typed_by_hand_is_taken_exactly_or_refused(self):
+        for typed in ("0", "-12", "٣"):
+            with self.subTest(typed=typed), self.assertRaisesRegex(InvalidRequest, "PatNum must be"):
+                await reconciliation.resolve(self.db, self.operation.id, happened=True, resolved_by="Funmi",
+                                             fields={"PatNum": typed})
+        await reconciliation.resolve(self.db, self.operation.id, happened=True, resolved_by="Funmi",
+                                     fields={"PatNum": "9"})
+        self.assertEqual(await ExternalOperations(self.db).confirmed_result(f"patient-create:{self.patient_id}"),
+                         {"PatNum": 9})
+
     async def test_the_patient_found_in_opendental_is_reused(self):
         self.opendental.search_patients.return_value = [
             {"PatNum": 9, "FName": " ada ", "LName": "LOVELACE", "Birthdate": "1990-01-02T00:00:00"}]
         self.assertEqual(await self.result_of_auto(), ("resolved", "succeeded"))
-        self.opendental.search_patients.assert_awaited_once_with(last_name="Lovelace", date_of_birth="1990-01-02")
+        self.opendental.search_patients.assert_awaited_once_with(last_name="Lovelace", date_of_birth="1990-01-02",
+                                                                 offset=0)
 
     async def test_a_patient_linked_by_a_later_attempt_needs_no_search(self):
         (await self.db.get(Patients, self.patient_id)).pat_num = 9
@@ -693,6 +903,21 @@ class AutomaticPatientTests(ReconciliationTestCase):
         self.opendental.search_patients.return_value = [
             {"PatNum": 9, "FName": "Adaline", "LName": "Lovelace", "Birthdate": "1990-01-02"}]
         self.assertEqual(await self.result_of_auto(), ("needs a person", "uncertain"))
+
+    def adalines(self, first, count):
+        return [{"PatNum": n, "FName": "Adaline", "LName": "Lovelace", "Birthdate": "1990-01-02"}
+                for n in range(first, first + count)]
+
+    async def test_a_second_ada_on_a_later_page_is_left_for_a_person(self):
+        ada = {"PatNum": 9, "FName": "Ada", "LName": "Lovelace", "Birthdate": "1990-01-02"}
+        self.opendental.search_patients.side_effect = [[ada, *self.adalines(200, 99)], [ada | {"PatNum": 10}]]
+        self.assertEqual(await self.result_of_auto(), ("needs a person", "uncertain"))
+
+    async def test_a_search_too_long_to_read_is_left_for_a_person_not_retried_forever(self):
+        self.opendental.search_patients.side_effect = lambda **search: self.adalines(200, 100)  # Offset ignored
+        [result] = await self.auto()
+        self.assertEqual(result.outcome, "needs a person")
+        self.assertIn("more patients", result.finding.evidence)
 
     async def test_no_patient_after_an_hour_allows_a_fresh_attempt(self):
         self.assertEqual(await self.result_of_auto(), ("resolved", "failed"))

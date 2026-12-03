@@ -26,7 +26,7 @@ import sys
 from uuid import UUID
 
 from app.infrastructure.database import AsyncSessionLocal, engine
-from app.infrastructure.providers.opendental import openDentalApi
+from app.integrations.practice.registry import practice_system_for
 from app.infrastructure.providers.toroforge.client import ToroForgeClient
 from app.infrastructure.providers.toroforge.config import get_toroforge_config
 from app.infrastructure.providers.toroforge.keystore_client import ToroForgeKeyStoreClient
@@ -69,7 +69,7 @@ async def run_auto(args) -> int:
         async with AsyncSessionLocal() as db:
             checks = ProviderChecks(
                 db, transfers=ToroForgeWalletTransferClient(client), payments=ToroForgePaymentClient(client),
-                tns=ToroForgeTNSClient(client), keystore=ToroForgeKeyStoreClient(client), opendental_for=openDentalApi)
+                tns=ToroForgeTNSClient(client), keystore=ToroForgeKeyStoreClient(client), practice_for=practice_system_for)
             results = await reconciliation.auto_resolve(db, checks, dry_run=args.dry_run)
     finally:
         await client.aclose()

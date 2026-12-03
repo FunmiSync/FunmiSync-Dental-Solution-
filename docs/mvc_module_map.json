@@ -63,7 +63,9 @@
   "infra.sync_log_service": "app.services.sync_log_service",
   "infra.team_member_service": "app.services.team_member_service",
   "infra.webhook_secret": "app.security.webhook_secret",
-  "sdk for crms.ghl _crm_sdk": "app.infrastructure.providers.ghl",
-  "sdk.opendental_sdk": "app.infrastructure.providers.opendental",
-  "workers.workers": "app.infrastructure.workers.appointments"
+  "sdk for crms.ghl _crm_sdk": "app.integrations.crm.ghl.client",
+  "sdk.opendental_sdk": "app.integrations.practice.opendental.client",
+  "workers.workers": "app.infrastructure.workers.appointments",
+  "app.infrastructure.providers.opendental": "app.integrations.practice.opendental.client",
+  "app.infrastructure.providers.ghl": "app.integrations.crm.ghl.client"
 }

@@ -1,5 +1,6 @@
 from sqlalchemy import Column, String, Integer, DateTime, Text, func, ForeignKey, UniqueConstraint, Date, BigInteger, Boolean, Enum, text
-from sqlalchemy.orm import relationship, Mapped, mapped_column
+from sqlalchemy import event
+from sqlalchemy.orm import relationship, Mapped, mapped_column, object_session
 from datetime import datetime, date
 from sqlalchemy.ext.declarative import declared_attr
 from sqlalchemy import Index
@@ -241,6 +242,9 @@ class RegisteredClinics(Base, Autoid):
     # While OpenDental is not answering, this clinic's line of CRM events waits until
     # this time and then tries again. Cleared by the first OpenDental call that works.
     sync_paused_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # After the dental system rejects the clinic's keys: how many 10-minute checks have
+    # failed since. At KEY_CHECKS the line stops checking and waits for new keys.
+    practice_key_checks: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     crm_health_status: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     crm_health_reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     crm_health_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -252,6 +256,15 @@ class RegisteredClinics(Base, Autoid):
     owner = relationship("Users", back_populates="clinics", foreign_keys=[owner_id])
     patients = relationship("Patients", back_populates="clinic", cascade="all, delete")
     appointments = relationship("Appointments", back_populates="clinic", cascade="all, delete")
+
+    # Registration checks these before inserting; the database makes them hold when two
+    # registrations race (f4a100000004). Each covers one kind of clinic only.
+    __table_args__ = (
+        Index("uq_dso_clinic_number", "dso_id", "clinic_number", unique=True,
+              postgresql_where=text("dso_id IS NOT NULL")),
+        Index("uq_standalone_clinic_name", "owner_id", "clinic_name", unique=True,
+              postgresql_where=text("dso_id IS NULL")),
+    )
 
 
 
@@ -316,10 +329,11 @@ class InboundEvent(Base, Autoid):
     contact_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     job_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     # Each clinic's waiting events form a line, worked through oldest first
-    # (app/infrastructure/workers/appointments.py). Waiting: queued, waiting, retrying,
-    # needs_attention (retried hourly until fixed) and processing (only left behind by a
-    # worker that died). Done: processed, superseded. Before the line: received, and
-    # enqueue_failed (the CRM retries that webhook). No event is dropped for its age.
+    # (app/services/clinic_line.py). Waiting: queued, waiting, retrying, needs_attention and
+    # processing (only left behind by a worker that died). Done: processed, superseded.
+    # Dead: retries used up, kept until replayed. An event joins the line as queued in the
+    # same commit that saves it, and stays there even if its job cannot be queued. No event
+    # is dropped for its age; tools.sync_line status reports any other status.
     processing_status: Mapped[str] = mapped_column(String, nullable=False, default="received", server_default="received",)
     # Failed attempts that count toward the retry limit. Waiting for OpenDental to come
     # back, or for a timed-out booking to be checked, does not count.
@@ -395,8 +409,41 @@ class UserNotification(Base, Autoid):
     )
 
 
+class AlertEmail(Base, Autoid):
+    """One person's email about a clinic alert: an outbox row, saved with the alert and sent by
+    the email job (services.alert_emails), never by the clinic's line. Each person's delivery is
+    tried on its own, so one failure is retried without emailing the others twice."""
+    __tablename__ = "alert_emails"
+
+    alert_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sync_alerts.id", ondelete="CASCADE"), nullable=False)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # When it is next tried; None once it is sent, given up, or its alert is closed.
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("alert_id", "user_id", name="uq_alert_email_recipient"),
+        Index("ix_alert_emails_due", "next_attempt_at", postgresql_where=text("next_attempt_at IS NOT NULL")),
+    )
+
+
 
 class Audit_logs(Base, Autoid):
+    """Who did what. Two kinds of row share the table.
+
+    Rows of a clinic's or a DSO's own audit log (shown = true, written by
+    services.audit_logs.record_event): the log of clinic_id, of dso_id, or of both. Each names
+    who did it as they were then (actor_*) and says what happened in a sentence (summary).
+    The other rows (shown = false: the journal's steps, internal wallet saves, and every row
+    from before these logs existed) are for our team only.
+
+    Rows are final: the app refuses to change or delete one (services.audit_logs), and so
+    does the database (migration f4a100000006)."""
     __tablename__ = "audit_logs"
     clinic_id = Column(UUID(as_uuid=True), nullable=True)
     entity_type = Column(String, nullable=False)
@@ -406,6 +453,34 @@ class Audit_logs(Base, Autoid):
     source = Column(String, nullable=False)
     details = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # Added by f4a100000006, in this order.
+    dso_id = Column(UUID(as_uuid=True), nullable=True)
+    shown = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    category = Column(String, nullable=True)
+    summary = Column(Text, nullable=True)
+    target = Column(String, nullable=True)
+    actor_kind = Column(String, nullable=True)       # person | fumisync | support
+    actor_user_id = Column(UUID(as_uuid=True), nullable=True)  # never sent to the frontend
+    actor_name = Column(String, nullable=True)
+    actor_email = Column(String, nullable=True)
+
+    __table_args__ = (
+        # Each log reads newest first, a page at a time.
+        Index("ix_audit_logs_clinic_log", "clinic_id", "created_at", "id", postgresql_where=text("shown")),
+        Index("ix_audit_logs_dso_log", "dso_id", "created_at", "id", postgresql_where=text("shown")),
+    )
+
+
+class AuditRowsAreFinal(Exception):
+    """An audit row was about to be changed or deleted."""
+
+
+@event.listens_for(Audit_logs, "before_update")
+@event.listens_for(Audit_logs, "before_delete")
+def _audit_rows_are_final(mapper, connection, row):
+    session = object_session(row)
+    if session is None or session.is_modified(row) or row in session.deleted:
+        raise AuditRowsAreFinal("audit_logs rows are final: they cannot be changed or deleted")
 
 
 class RoleAssignment(Base, Autoid):
@@ -456,6 +531,15 @@ class MemberInvite(Base, Autoid):
     accepted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    # One pending invite per person and scope: a new invite revokes the earlier one, and the
+    # database holds that when two are issued at once (f4a100000004).
+    __table_args__ = (
+        Index("uq_pending_dso_invite", "email", "dso_id", unique=True,
+              postgresql_where=text("scope_type = 'DSO' AND accepted_at IS NULL AND revoked_at IS NULL")),
+        Index("uq_pending_clinic_invite", "email", "clinic_id", unique=True,
+              postgresql_where=text("scope_type = 'CLINIC' AND accepted_at IS NULL AND revoked_at IS NULL")),
+    )
 
 
 

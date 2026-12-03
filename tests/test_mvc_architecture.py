@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 41  # 38 + 3 reviewed notification routes
+    assert len(app.openapi()["paths"]) == 42  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes (2026-12-03)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -132,6 +132,23 @@ class ArchitectureBoundaryTests(unittest.TestCase):
                 if isinstance(node, ast.ImportFrom) and node.module:
                     self.assertFalse(node.module.startswith("app.controllers"), str(path))
 
+    def test_the_core_reaches_vendors_only_through_ports_and_registries(self):
+        # Services, the worker and controllers speak the core's language. A vendor's own
+        # folder (or its old provider path) is imported only by app/integrations itself,
+        # so adding a vendor never means editing the core.
+        vendor_modules = ("app.integrations.practice.opendental", "app.integrations.crm.ghl",
+                          "app.infrastructure.providers.opendental", "app.infrastructure.providers.ghl",
+                          "app.infrastructure.providers.payloads")
+        core = [ROOT / "app" / part for part in ("services", "controllers", "infrastructure/workers")]
+        for folder in core:
+            for path in folder.rglob("*.py"):
+                for node in ast.walk(ast.parse(path.read_text())):
+                    modules = [node.module] if isinstance(node, ast.ImportFrom) and node.module else \
+                        [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
+                    for module in modules:
+                        self.assertFalse(module.startswith(vendor_modules),
+                                         f"{path.relative_to(ROOT)} imports {module}; use the port and registry")
+
     def test_moved_implementations_preserve_non_import_ast(self):
         # Separate source relocation from workflow edits. Later phases can deliberately
         # replace this migration-only invariant with focused behavior tests.
@@ -158,8 +175,9 @@ class ArchitectureBoundaryTests(unittest.TestCase):
 
     def test_original_offline_contract_inspection_follows_aliases(self):
         captured = capture_contract()
-        self.assertEqual(len(captured["routes"]), 41)  # 38 + 3 reviewed notification routes
-        self.assertEqual(len(captured["schemas"]), 64)  # 61 + 3 reviewed notification shapes
+        self.assertEqual(len(captured["routes"]), 42)  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes (2026-12-03)
+        # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes (all reviewed)
+        self.assertEqual(len(captured["schemas"]), 58)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -203,8 +221,13 @@ class LayerRuleTests(unittest.TestCase):
         allowed = {("app/controllers/errors.py", "service_error_handler")}  # builds a response, no I/O
         for path in (ROOT / "app").rglob("*.py"):
             relative = str(path.relative_to(ROOT))
-            for node in ast.walk(ast.parse(path.read_text())):
-                if not isinstance(node, ast.AsyncFunctionDef) or (relative, node.name) in allowed:
+            tree = ast.parse(path.read_text())
+            # A port (a typing.Protocol) only declares what adapters must offer; its methods never run.
+            declared = {id(item) for node in ast.walk(tree) if isinstance(node, ast.ClassDef)
+                        and any(getattr(base, "id", getattr(base, "attr", None)) == "Protocol" for base in node.bases)
+                        for item in node.body}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.AsyncFunctionDef) or (relative, node.name) in allowed or id(node) in declared:
                     continue
                 waits = any(isinstance(n, (ast.Await, ast.AsyncWith, ast.AsyncFor)) for n in _own_nodes(node))
                 self.assertTrue(waits, f"{relative}:{node.lineno} {node.name} is async but never awaits; make it def")
@@ -276,7 +299,7 @@ class ModelMetadataTests(unittest.TestCase):
         self.assertIs(Base, LegacyBase)
         self.assertIs(Base, DatabaseBase)
         self.assertIs(Users.__table__, Base.metadata.tables["users"])
-        self.assertEqual(len(Base.registry.mappers), 21)  # + SyncAlert, UserNotification
+        self.assertEqual(len(Base.registry.mappers), 22)  # + SyncAlert, UserNotification, AlertEmail
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -293,7 +316,9 @@ class ModelMetadataTests(unittest.TestCase):
         changes = json.loads((ROOT / "docs/phase_4_metadata_changes.json").read_text())
         self.assertEqual(set(changes), {"wallets", "role_assignments", "audit_logs", "external_operations",
                                         "appointments", "inbound_events", "registered_clinics",
-                                        "sync_alerts", "user_notifications"})
+                                        "sync_alerts", "user_notifications",
+                                        "member_invites",  # one pending invite per person (f4a100000004)
+                                        "alert_emails"})  # each person's alert email, tried on its own (f4a100000005)
         expected.update(changes)
         self.assertEqual(expected, actual)
 

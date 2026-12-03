@@ -9,11 +9,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
+from app.integrations.crm.registry import crm_adapter_for
 from app.models.entities import Dso, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
 from app.schemas.api import cliniccreate
 from app.security.encryption import encrypt_secret
 from app.security.oauth2 import hashpassword
-from app.services.audit_logs import record_audit
+from app.services.audit_logs import person_by_id, record_audit, record_event
+from app.services import crm_clock
+from app.services.clinic_time import same_clock
 from app.services.errors import InvalidRequest, NotFound, OperationFailed
 
 logger = logging.getLogger(__name__)
@@ -103,7 +106,8 @@ async def _insert_dso(db: AsyncSession, *, user_id: UUID, name: str) -> Dso:
         await db.flush()
         db.add(RoleAssignment(user_id=user_id, scope_type=ScopeType.DSO, dso_id=dso.id,
                               role=RoleType.ADMIN, created_by=user_id))
-        record_audit(db, entity_type="dso", entity_id=dso.id, action="create", details={"actor_user_id": str(user_id)})
+        record_event(db, by=await person_by_id(db, user_id), action="dso_created", category="organization",
+                     summary=f"Created the DSO {name}", target=name, dso_id=dso.id, entity_type="dso", entity_id=dso.id)
         await db.commit()
         await db.refresh(dso)
         return dso
@@ -125,20 +129,23 @@ async def get_dso(db: AsyncSession, *, dso_id: UUID) -> Dso:
 # -------------------------------------------------------------- clinics
 
 async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate, owner_id: UUID, request_id: str | None = None) -> RegisteredClinics:
-    existing = await db.scalar(select(RegisteredClinics.id).where(
+    await check_timezone_matches_crm(payload, request_id=request_id)
+    same_clinic = select(RegisteredClinics.id).where(
         RegisteredClinics.owner_id == owner_id,
         RegisteredClinics.clinic_name == payload.clinic_name,
         RegisteredClinics.dso_id.is_(None),
-    ).limit(1))
-    if existing:
+    ).limit(1)
+    duplicate = "You Already have a clinic created already"
+    if await db.scalar(same_clinic):
         logger.warning("Duplicate clinic creation attempt",
                        extra={"user_id": owner_id, "clinic_name": payload.clinic_name, "request_id": request_id})
-        raise RegistrationConflict("You Already have a clinic created already")
+        raise RegistrationConflict(duplicate)
 
     clinic = await _save_clinic_with_admin(
         db,
         _new_clinic(payload, owner_id=owner_id),
         admin_user_id=owner_id,
+        same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": owner_id, "request_id": request_id, "clinic_name": payload.clinic_name},
     )
     logger.info("Standalone clinic created",
@@ -147,24 +154,57 @@ async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate,
 
 
 async def register_dso_clinic(db: AsyncSession, *, dso: Dso, payload: cliniccreate, actor_user_id: UUID, request_id: str | None = None) -> RegisteredClinics:
-    existing = await db.scalar(select(RegisteredClinics.id).where(
+    await check_timezone_matches_crm(payload, request_id=request_id)
+    same_clinic = select(RegisteredClinics.id).where(
         RegisteredClinics.dso_id == dso.id,
         RegisteredClinics.clinic_number == payload.clinic_number,
-    ).limit(1))
-    if existing:
-        raise RegistrationConflict("Clinic already exist in DSO")
+    ).limit(1)
+    duplicate = "Clinic already exist in DSO"
+    if await db.scalar(same_clinic):
+        raise RegistrationConflict(duplicate)
 
     # The DSO owner owns the clinic; the person who created it becomes its admin.
     clinic = await _save_clinic_with_admin(
         db,
         _new_clinic(payload, owner_id=dso.user_id, dso_id=dso.id),
         admin_user_id=actor_user_id,
+        same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": actor_user_id, "request_id": request_id, "clinic_name": payload.clinic_name, "dso_id": dso.id},
     )
     await invalidate_dso_clinic_list_cache(dso_id=dso.id)
     logger.info("DSO clinic created",
                 extra={"user_id": actor_user_id, "clinic_name": clinic.clinic_name, "dso_id": dso.id, "owner_id": dso.user_id})
     return clinic
+
+
+async def check_timezone_matches_crm(payload: cliniccreate, *, request_id: str | None = None) -> None:
+    """Refuse a clinic timezone that disagrees with the CRM account's own.
+
+    The CRM sends appointment times on its account's clock and we read them on the clinic's
+    (booking_rules.appointment_window), so a mismatch books every appointment hours off.
+    The person registering can correct it now, on the form. The clinic's line asks again
+    before it sends anything (clinic_line), should the CRM's timezone be changed later.
+
+    Runs before any database query, so no transaction waits on the CRM. If the CRM cannot
+    say (slow, down, keys refused, no timezone in its reply), the clinic is registered and
+    the unchecked timezone is logged: an optional check must not block registration.
+    """
+    adapter = crm_adapter_for(payload.crm_type)
+    if adapter is None:
+        return
+    log_extra = {"crm": adapter.name, "clinic_timezone": payload.clinic_timezone, "request_id": request_id}
+    crm_timezone = await crm_clock.crm_timezone(adapter, api_key=payload.crm_api_key,
+                                                account_ref=payload.location_id, log_extra=log_extra)
+    if crm_timezone is None:
+        return  # the CRM could not say; logged
+    if not same_clock(crm_timezone, payload.clinic_timezone):
+        logger.warning("Clinic registration refused: timezone differs from the CRM's",
+                       extra={**log_extra, "crm_timezone": crm_timezone})
+        crm = adapter.display_name
+        raise InvalidRequest(
+            f"{crm} keeps this location's appointment times in {crm_timezone}, but the clinic's timezone "
+            f"was entered as {payload.clinic_timezone}, so appointments would be booked at the wrong time. "
+            f"Choose {crm_timezone}, or correct the location's timezone in {crm} first.")
 
 
 def _new_clinic(payload: cliniccreate, *, owner_id: UUID, dso_id: UUID | None = None) -> RegisteredClinics:
@@ -189,7 +229,11 @@ def _new_clinic(payload: cliniccreate, *, owner_id: UUID, dso_id: UUID | None = 
     )
 
 
-async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *, admin_user_id: UUID, log_extra: dict) -> RegisteredClinics:
+async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *, admin_user_id: UUID,
+                                  same_clinic, duplicate: str, log_extra: dict) -> RegisteredClinics:
+    """Insert the clinic and its admin role together. same_clinic: the query the caller checked
+    before inserting. If another request saved that clinic in between, the database's unique
+    rule refuses this insert; the answer is then the caller's usual duplicate message."""
     try:
         db.add(clinic)
         await db.flush()
@@ -201,9 +245,21 @@ async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *
             created_by=admin_user_id,
             is_active=True,
         ))
+        # In the clinic's log, and in its DSO's: the DSO's log shows who created its clinics.
+        record_event(db, by=await person_by_id(db, admin_user_id), action="clinic_created", category="organization",
+                     summary=f"{'Created' if clinic.dso_id else 'Registered'} the clinic {clinic.clinic_name}",
+                     target=clinic.clinic_name, clinic_id=clinic.id, dso_id=clinic.dso_id, entity_type="clinic",
+                     entity_id=clinic.id)
         await db.commit()
         await db.refresh(clinic)
         return clinic
+    except IntegrityError as exc:
+        await db.rollback()
+        if await db.scalar(same_clinic):
+            logger.warning("Duplicate clinic creation attempt (registered at the same moment)", extra=log_extra)
+            raise RegistrationConflict(duplicate) from exc
+        logger.exception("Database error while creating clinic", extra=log_extra)
+        raise OperationFailed("Unable to create clinic at this time") from exc
     except SQLAlchemyError as exc:
         await db.rollback()
         logger.exception("Database error while creating clinic", extra=log_extra)

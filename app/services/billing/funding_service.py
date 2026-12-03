@@ -13,10 +13,10 @@ from app.services.billing.money import coerce_amount_decimal, to_amount_minor, t
 
 logger = logging.getLogger(__name__)
 from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_scope
-from app.services.external_operations import request_fingerprint, ExternalOperations, DefinitiveRejection, ReconciliationRequired
+from app.services.external_operations import request_fingerprint, ExternalOperations, DefinitiveRejection, ReconciliationRequired, RequestNotSent
 from app.security.encryption import hash_lookup, encrypt_json_secret, decode_json_secret
 from app.services.billing.money import MAX_MINOR
-from app.services.audit_logs import record_audit
+from app.services.audit_logs import Actor, money, money_log, record_audit, record_event, wallet_label
 
 
 class ToroForgeFundingService:
@@ -50,7 +50,9 @@ class ToroForgeFundingService:
         payer_zipcode: str | None = None,
         payer_phone: str | None = None,
         description: str | None = None,
+        started_by: Actor,
         ) -> dict[str, Any]:
+        """started_by: who asked, for the wallet's audit log (and the DSO's, for a DSO clinic's wallet)."""
         
         request_id = request_id.strip()
                 
@@ -253,9 +255,14 @@ class ToroForgeFundingService:
 
 
         except Exception as exc:
-            confirmed_failure = isinstance(exc, DefinitiveRejection)
+            # Refused, or never sent (nothing reached ToroForge): nothing was started, so it is
+            # failed and a new funding start can go at once. Anything else may have started.
+            not_sent = isinstance(exc, RequestNotSent)
+            confirmed_failure = not_sent or isinstance(exc, DefinitiveRejection)
             payment.status = PaymentTransactionStatus.FAILED if confirmed_failure else PaymentTransactionStatus.PENDING
-            payment.failure_reason = "Provider initialization rejected" if confirmed_failure else "Provider result requires reconciliation"
+            payment.failure_reason = ("ToroForge could not be reached; nothing was started" if not_sent
+                                      else "Provider initialization rejected" if confirmed_failure
+                                      else "Provider result requires reconciliation")
             payment.failed_at = self.utcnow() if confirmed_failure else None
             payment.details = {
                 **(payment.details or {}),
@@ -265,6 +272,13 @@ class ToroForgeFundingService:
 
             pending_ledger.status = LedgerStatus.FAILED if confirmed_failure else LedgerStatus.PENDING
             pending_ledger.failure_reason = payment.failure_reason
+            amount, label = money(payment.amount_minor, payment.currency), await wallet_label(self.db, wallet)
+            record_event(self.db, by=started_by, action="funding_failed" if confirmed_failure else "funding_started",
+                         category="money", status="failed" if confirmed_failure else "success",
+                         summary=(f"Could not start adding {amount} to {label}: {payment.failure_reason}"
+                                  if confirmed_failure else
+                                  f"Started adding {amount} to {label}; ToroForge has not confirmed it yet"),
+                         target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
             pending_ledger.details = {
                 **(pending_ledger.details or {}),
                 "stage": "provider_initialize_failed",
@@ -304,6 +318,11 @@ class ToroForgeFundingService:
         }
 
 
+        label = await wallet_label(self.db, wallet)
+        record_event(self.db, by=started_by, action="funding_started", category="money",
+                     summary=f"Started adding {money(payment.amount_minor, payment.currency)} to {label}",
+                     target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
+
         await self.commit_and_refresh(
             payment,
             pending_ledger,
@@ -340,9 +359,10 @@ class ToroForgeFundingService:
             *,
             wallet_id: UUID,
             payment_transaction_id: UUID,
-            txid: str
+            txid: str,
+            checked_by: Actor,
     ) -> dict[str, Any]:
-        
+        """checked_by: who asked to check the deposit, for the audit log."""
         normalized_txid =  txid.strip()
 
         if not normalized_txid:
@@ -412,6 +432,7 @@ class ToroForgeFundingService:
             )
 
         posted = await self.record_verified_funding_success(
+                by=checked_by,
                 payment_transaction_id=payment_transaction_id,
                 provider_response={
                     **provider_response,
@@ -489,6 +510,7 @@ class ToroForgeFundingService:
             payment_transaction_id: UUID,
             provider_response: dict[str, Any],
             onchain_balance_minor: int | None,
+            by: Actor,
             succeeded_at: datetime | None = None
     ) -> dict[str, Any]:
         
@@ -587,6 +609,10 @@ class ToroForgeFundingService:
 
             wallet.cached_balance_minor = new_balance_minor
             wallet.last_balance_sync_at = succeeded_at
+            label = await wallet_label(self.db, wallet)
+            record_event(self.db, by=by, action="funding_succeeded", category="money",
+                         summary=f"{money(payment.amount_minor, payment.currency)} added to {label}",
+                         target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
 
             await self.commit_and_refresh(
                 payment,
@@ -621,6 +647,7 @@ class ToroForgeFundingService:
             *,
             payment_transaction_id: UUID,
             reason: str,
+            by: Actor,
             provider_response: dict[str, Any] | None = None
     ) -> None:
         
@@ -683,6 +710,12 @@ class ToroForgeFundingService:
                 "provider_response_encrypted": encrypt_json_secret(provider_response or {}),
                 "failure_reason": reason,
             }
+            wallet = await self.db.get(Wallet, payment.wallet_id) if payment.wallet_id else None
+            if wallet is not None:
+                label = await wallet_label(self.db, wallet)
+                record_event(self.db, by=by, action="funding_failed", category="money", status="failed",
+                             summary=f"Adding {money(payment.amount_minor, payment.currency)} to {label} failed: {reason}",
+                             target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
 
 
             await self.commit_and_refresh(

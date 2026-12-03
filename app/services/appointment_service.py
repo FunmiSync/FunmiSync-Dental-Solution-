@@ -1,24 +1,35 @@
-from app.infrastructure.providers.opendental import openDentalApi, OpenDentalAuthError, OpenDentalRequestError
+"""Booking a CRM appointment change in the clinic's dental system, through its PracticeSystem.
+
+This service speaks only the core's words (patient, chair, booking window, note); the
+clinic's adapter (app.integrations.practice) translates them for its vendor.
+"""
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from app.models.entities import Appointments, RegisteredClinics, AppointmentSyncLog
-from app.schemas.api import AppointmentRequest, Appointments_create, Appointments_update, create_commslogs, create_pop_ups
-from datetime import datetime, timezone
-from app.infrastructure.cache.operatory_cache import get_operatory_day_appointments_cached, set_operatory_day_appointments_cached, invalidate_operatory_day_cache
-from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
+from app.models.entities import Appointments, Patients, RegisteredClinics, AppointmentSyncLog
+from app.schemas.api import AppointmentRequest
+from datetime import date, datetime, timezone
+from app.infrastructure.cache.operatory_cache import set_operatory_day_appointments_cached, invalidate_operatory_day_cache
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService
-from app.services.clinic_health import mark_od_auth_failed, mark_od_health_ok
 from dataclasses import dataclass 
 import logging 
 import asyncio
-from typing import Any, Literal
+from typing import Literal
+from app.domain.errors import CredentialsRejected, IncompleteAnswer, RequestRefused, UnexpectedAnswer
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
-from app.services.external_operations import ExternalOperations, OutcomeNeedsPerson, OutcomeNotKnownYet, ReconciliationRequired, stored_request
-from app.services.reconciliation_checks import HAPPENED, NOT_DONE, WAITING, appointment_to_look_for, created_appointment_finding
+from app.integrations.practice.ports import ChairBooking, NewAppointment, PracticeSystem
+from app.domain.operations import OutcomeNeedsPerson, OutcomeNotKnownYet, ReconciliationRequired, RequestNotSent
+from app.services.external_operations import ExternalOperations, stored_request
+from app.services.reconciliation_checks import (
+    HAPPENED, NOT_DONE, WAITING, appointment_to_look_for, created_appointment_finding, look_elsewhere_for_patient,
+)
 from app.security.encryption import hash_lookup
 from uuid import uuid5, NAMESPACE_URL
-from app.infrastructure.providers.payloads import check_time_slot, fmt, opendental_get_operatory_status, opendental_pattern_time_build
+from app.services.booking_rules import (
+    ALREADY_THERE, CHANGED_THERE_LATER, COMPLETED, DATETIME_FORMAT, SEND, Slot, against_the_system, appointment_window,
+    chair_is_free, chairs_for,
+)
+from app.services.clinic_time import system_time_in_utc
 
 logger = logging.getLogger(__name__)
 
@@ -42,17 +53,30 @@ class ClinicProblem(CustomerConfigurationSyncError):
         self.subject = subject
 
 
-# ClinicProblem codes
-OPENDENTAL_CREDENTIALS = "opendental_credentials"   # affects every event: the line pauses
-OPENDENTAL_UNREACHABLE = "opendental_unreachable"   # raised by the worker after an hour of outage
+# ClinicProblem codes. Stored on sync_alerts and shown in notifications, so they name the
+# kind of problem, never a vendor: the message says which system it is.
+PRACTICE_CREDENTIALS = "practice_credentials"
+PRACTICE_UNREACHABLE = "practice_unreachable"   # raised by the worker after an hour of outage
+PRACTICE_REFUSED = "practice_refused"
 CHAIR_MAPPING = "chair_mapping"
 NO_FREE_SLOT = "no_free_slot"
 PATIENT_MATCH = "patient_match"
-OPENDENTAL_REFUSED = "opendental_refused"
+PATIENT_CHANGED = "patient_changed"
+SCHEDULE_INCOMPLETE = "schedule_incomplete"
+CHANGED_IN_PRACTICE = "changed_in_practice"   # staff changed it there after (or with) the CRM change
+VISIT_COMPLETED = "visit_completed"
+APPOINTMENT_GONE = "appointment_gone"         # deleted in the dental system
 
 
-class OpenDentalSyncError(Exception):
-    pass
+class PracticeSyncError(Exception):
+    """The dental system did not answer (timeout, connection): the clinic's line pauses."""
+
+
+class PracticeNotReached(PracticeSyncError, RequestNotSent):
+    """Nothing reached the dental system (no connection): the journal can send it again at once."""
+
+
+OpenDentalSyncError = PracticeSyncError  # its old name, kept for existing imports
 
 
 class InternalSyncError(Exception):
@@ -63,7 +87,7 @@ BookingAction = Literal["created", "updated", "unchanged", "create", "update", "
 
 @dataclass
 class AppointmentBookingResult:
-    apt_num: int | None  # None only when "superseded" reaches a row without an OpenDental number
+    apt_num: int | None  # None only when "superseded" reaches a row without the system's number
     action: BookingAction
 
 
@@ -80,13 +104,26 @@ def _older_than_applied(reserve: Appointments | None, received_at: datetime | No
 
 
 def _note_to_send(reserve: Appointments | None, req: AppointmentRequest) -> str | None:
-    """The CRM's note when it differs from the one last written to OpenDental, else None.
-    OpenDental replaces the whole note with it. An empty note is never sent, so a workflow
-    that leaves the note out cannot wipe the note in OpenDental."""
+    """The CRM's note when it differs from the one last written to the dental system, else
+    None. It replaces the whole note there. An empty note is never sent, so a workflow that
+    leaves the note out cannot wipe the clinic's note."""
     note = (req.Note or "").strip()
     if not note or reserve is None or reserve.note_hash == hash_lookup(note):
         return None
     return note
+
+
+def _last_sent(reserve: Appointments) -> Slot | None:
+    """What we last wrote to the dental system for this appointment, as kept on its row."""
+    try:
+        return Slot(datetime.strptime(reserve.start_time.strip(), DATETIME_FORMAT),
+                    datetime.strptime(reserve.end_time.strip(), DATETIME_FORMAT), reserve.status)
+    except ValueError:
+        return None
+
+
+def _shown(start: datetime, end: datetime, status: str) -> str:
+    return f"{start:%Y-%m-%d %H:%M} to {end:%H:%M}, {status}"
 
 
 def _record_applied_event(reserve: Appointments, received_at: datetime | None) -> None:
@@ -95,15 +132,11 @@ def _record_applied_event(reserve: Appointments, received_at: datetime | None) -
         reserve.last_event_received_at = received_at
 
 class AppointmentService():
-    def __init__(self, db: AsyncSession, clinic: RegisteredClinics, od_client: openDentalApi) : 
-        self.od = od_client
+    def __init__(self, db: AsyncSession, clinic: RegisteredClinics, practice: PracticeSystem) : 
+        self.practice = practice
         self.db = db
         self.clinic = clinic
         self.operations = ExternalOperations(db)
-        # book_into_operatory queries operatories concurrently (asyncio.gather), and each
-        # result commits clinic health. An AsyncSession must not be used by two tasks at
-        # once, so session work in _run_od_call takes turns; the HTTP calls still overlap.
-        self._session_lock = asyncio.Lock()
 
     def operation_key(self, req, action):
         return f"{action}:{self.clinic.id}:{hash_lookup(req.event_id)}"
@@ -119,118 +152,56 @@ class AppointmentService():
         row.status = new_status
         row.status_changed_at = self._utcnow()
 
-    def _format_od_datetime(self, value: datetime) -> str:
-        return value.strftime(fmt)
-    
-    async def _run_od_call(self, od_call, *, operation: str ):
+    async def _call_practice(self, call, *, operation: str):
+        """Await one call to the dental system and turn its failures into the core's outcomes.
+
+        It never touches the session: clinic health is recorded by the worker, once per
+        event, so a call to the dental system never decides when other changes are saved."""
+        name = self.practice.name
+        log_ctx = {"clinic_id": str(self.clinic.id), "clinic_name": self.clinic.clinic_name,
+                   "system": name, "operation": operation}
         try:
-            result = await od_call
+            result = await call
         except CircuitBreakerOpenError:
             raise
-        except OpenDentalRequestError as exc:
-            raise ClinicProblem(OPENDENTAL_REFUSED, "OpenDental refused the request. Check the clinic's chair "
+        except RequestRefused as exc:
+            raise ClinicProblem(PRACTICE_REFUSED, f"{name} refused the request. Check the clinic's chair "
                                 "mapping and the appointment details in the CRM.") from exc
-           
-        except OpenDentalAuthError as exc:
-            async with self._session_lock:
-                mark_od_auth_failed(self.clinic, reason=str(exc))
-                await self.db.commit()
-
-            if self.clinic.dso_id:
-                await invalidate_dso_clinic_list_cache(dso_id=self.clinic.dso_id)
-                
-            logger.warning(
-            "OpenDental auth failed",
-            extra={
-                "clinic_id": str(self.clinic.id),
-                "clinic_name": self.clinic.clinic_name,
-                "operation": operation,
-                "reason": str(exc),
-            },
-            )
-            raise ClinicProblem(OPENDENTAL_CREDENTIALS, "OpenDental rejected the clinic's API keys. "
-                                "Update the OpenDental developer and customer keys.") from exc
-        
-        except (TimeoutError, ConnectionError) as exc:
-            logger.warning(
-            "OpenDental connection failure",
-            extra={
-                "clinic_id": str(self.clinic.id),
-                "clinic_name": self.clinic.clinic_name,
-                "operation": operation,
-                "reason": str(exc),
-            },
-        )
-            raise OpenDentalSyncError("Open Dental is unavailable") from exc
-        
+        except CredentialsRejected as exc:
+            logger.warning("Dental system rejected the clinic's keys", extra={**log_ctx, "reason": str(exc)})
+            raise ClinicProblem(PRACTICE_CREDENTIALS, f"{name} rejected the clinic's API keys. "
+                                f"Update the clinic's {name} keys.") from exc
+        except UnexpectedAnswer as exc:
+            # Our team's to look at (the clinic cannot fix it); never read as "nothing there".
+            logger.error("Dental system answer could not be read", extra={**log_ctx, "reason": str(exc)})
+            raise InternalSyncError(str(exc)) from exc
+        except IncompleteAnswer as exc:
+            # Never book from part of a chair's day: a taken slot would look free.
+            logger.warning("Dental system answer could not be read in full", extra={**log_ctx, "reason": str(exc)})
+            raise ClinicProblem(SCHEDULE_INCOMPLETE, f"{exc}, so FumiSync did not book from part of the day. "
+                                f"Check that chair's appointments in {name}.") from exc
+        except (TimeoutError, ConnectionError) as exc:  # ProviderUnavailable is a ConnectionError
+            logger.warning("Dental system connection failure", extra={**log_ctx, "reason": str(exc)})
+            if isinstance(exc, RequestNotSent):
+                raise PracticeNotReached(f"{name} could not be reached") from exc  # keeps "nothing was sent"
+            raise PracticeSyncError(f"{name} is unavailable") from exc
         except Exception as exc:
-            logger.exception(
-            "Unexpected OpenDental processing error",
-            extra={
-                "clinic_id": str(self.clinic.id),
-                "clinic_name": self.clinic.clinic_name,
-                "operation": operation,
-            },
-        )
+            logger.exception("Unexpected dental system processing error", extra=log_ctx)
             raise InternalSyncError("Internal processing error") from exc
-            
-        async with self._session_lock:
-            mark_od_health_ok(self.clinic)
-            await self.db.commit()
-
-        if self.clinic.dso_id:
-            await invalidate_dso_clinic_list_cache(dso_id=self.clinic.dso_id)
-
-        logger.info(
-        "OpenDental operation succeeded",
-        extra={
-            "clinic_id": str(self.clinic.id),
-            "clinic_name": self.clinic.clinic_name,
-            "operation": operation,
-        },
-        )
+        logger.info("Dental system operation succeeded", extra=log_ctx)
         return result
 
-    
-    async def get_operatory_appointments_cached(
-        self, 
-        *,
-        operatory: int,
-        date_start: str,
-        date_end: str,
-        fresh: bool = False,
-        ) -> list[dict[str, Any]]:
+    async def chair_day(self, chair: int, day: date) -> list[ChairBooking]:
+        """What the chair holds that day, always read fresh from the dental system.
 
-        cached = None if fresh else await get_operatory_day_appointments_cached(
-            clinic_id=self.clinic.id,
-            operatory=operatory,
-            date_start=date_start,
-            date_end=date_end
-            )
-        
-        if cached is not None and not fresh:
-            return cached 
-        
-        appointments = await self._run_od_call(
-            self.od.get_appointments_in_operatory(
-                operatory,
-                date_start,
-                date_end,
-            ), 
-            operation= "get_operatory_appointments"
-        )
-
-
+        The copy kept in Redis is for other readers; booking never trusts it, because a
+        slot taken a moment ago must count."""
+        bookings = await self._call_practice(self.practice.chair_bookings(chair, day), operation="chair_bookings")
         await set_operatory_day_appointments_cached(
-            clinic_id=self.clinic.id,
-            operatory=operatory,
-            date_start=date_start,
-            date_end=date_end,
-            appointments=appointments,
-        )
-        return appointments
-        
-
+            clinic_id=self.clinic.id, operatory=chair, date_start=day.isoformat(), date_end=day.isoformat(),
+            appointments=[{"appointment_id": b.appointment_id, "patient_id": b.patient_id,
+                           "start": b.start.isoformat(), "end": b.end.isoformat()} for b in bookings])
+        return bookings
 
     async def book(self, req: AppointmentRequest, * , sync_log_service: AppointmentSyncLogService | None = None,
         sync_log: AppointmentSyncLog | None = None, received_at: datetime | None = None) -> AppointmentBookingResult | None:
@@ -238,13 +209,17 @@ class AppointmentService():
         overwrites a newer one; None skips that check."""
         if self.clinic.is_disabled:
             raise CustomerConfigurationSyncError("Clinic is disabled")
-        start_dt, end_dt, pattern = self.build_time(req)
-        start_text = self._format_od_datetime(start_dt)
-        end_text = self._format_od_datetime(end_dt)
+        start_dt, end_dt = self.build_time(req)
+        start_text = start_dt.strftime(DATETIME_FORMAT)
+        end_text = end_dt.strftime(DATETIME_FORMAT)
 
         reserve = await self.book_reserve(req, start_text=start_text, end_text=end_text)
+        if reserve and reserve.pat_id != req.pat_id:
+            await self._refuse_if_maybe_booked(reserve)
+            reserve.pat_id = req.pat_id  # it never reached the dental system: it simply takes the new patient
+            await self.db.commit()
         if _older_than_applied(reserve, received_at):
-            # The appointment itself is left alone: OpenDental already shows a newer state.
+            # The appointment itself is left alone: the dental system already shows a newer state.
             # A comm log or pop-up is not state, so it still goes if this appointment never had one.
             if reserve.AptNum:
                 await self.finish_side_effects(reserve, req)
@@ -253,6 +228,9 @@ class AppointmentService():
         if reserve and not reserve.AptNum:
             await self._settle_earlier_create(req)
             adopted = await self._adopt_confirmed_create(req, reserve)
+            if not adopted:
+                # Linked, not created: nothing is sent, so it reads as unchanged.
+                await self._adopt_staff_booking(req, reserve, start_text=start_text, end_text=end_text)
         existing_aptnum = reserve.AptNum if (reserve and reserve.AptNum ) else None
         note = _note_to_send(reserve, req)
 
@@ -266,47 +244,59 @@ class AppointmentService():
             )
 
             if not change:
-                if note is not None:
-                    # Only the note changed. Send just the note: no chair check, so a note
-                    # change is never refused because the chair has since filled up.
-                    await self._run_od_call(self.od.update_appointment_note(Aptnum=existing_aptnum, note=note),
-                                            operation="update_appointment_note")
-                    reserve.note_hash = hash_lookup(note)
-                if sync_log_service and sync_log:
-                    await sync_log_service.mark_operation(sync_log, operation="unchanged" if note is None else "update")
-                _record_applied_event(reserve, received_at)
-                await self.db.commit()
-                await self.finish_side_effects(reserve, req)
-                return AppointmentBookingResult(
-                    apt_num=int(existing_aptnum),
-                    action="created" if adopted else ("unchanged" if note is None else "updated"),
-                )
-            
+                return await self._settle_without_moving(reserve, req, note=note, adopted=adopted, received_at=received_at,
+                                                         sync_log_service=sync_log_service, sync_log=sync_log)
+
         intended_operation: BookingAction = "update" if existing_aptnum else "create"
         if sync_log_service and sync_log:
             await sync_log_service.mark_operation(sync_log, operation=intended_operation)
 
-        operatories = self.get_operatories(req)
+        chairs = self.mapped_chairs(req)
 
-        if not operatories:
+        if not chairs:
             raise ClinicProblem(CHAIR_MAPPING, f"No chair is mapped to CRM calendar {req.calendar_id} for "
                                 f"'{req.status}' appointments. Add it to the clinic's chair mapping.",
                                 subject=f"{req.calendar_id}:{req.status}")
 
-        booking = await self.book_into_operatory( req, operatories = operatories , start_dt = start_dt , end_dt = end_dt, pattern = pattern, AptNum= existing_aptnum, note=note)
+        if reserve and existing_aptnum:
+            # Staff may have changed it there since we last wrote it: read it before writing.
+            there = await self._call_practice(self.practice.appointment(int(existing_aptnum)),
+                                              operation="read_appointment")
+            if there is None:
+                # Deleted there. If staff booked the visit again at the CRM's time, that one is it.
+                if not await self._adopt_staff_booking(req, reserve, start_text=start_text, end_text=end_text):
+                    raise self._gone(reserve, Slot(start_dt, end_dt, req.status))
+                return await self._settle_without_moving(reserve, req, note=_note_to_send(reserve, req), adopted=False,
+                                                         received_at=received_at, sync_log_service=sync_log_service,
+                                                         sync_log=sync_log)
+            wanted = Slot(start_dt, end_dt, req.status)
+            decision = against_the_system(
+                there, wanted=wanted, last_sent=_last_sent(reserve),
+                # Another calendar means other chairs; otherwise staff's choice of chair stands.
+                chairs=chairs if reserve.calendar_id != req.calendar_id else None,
+                crm_changed_at=_as_utc(received_at) if received_at else None,
+                there_changed_at=system_time_in_utc(there.changed_at, there.read_at, self.clinic.clinic_timezone,
+                                                    now=self._utcnow()))
+            if decision == ALREADY_THERE:
+                self._take_change(reserve, req, start_text=start_text, end_text=end_text)
+                return await self._settle_without_moving(reserve, req, note=note, adopted=adopted, received_at=received_at,
+                                                         sync_log_service=sync_log_service, sync_log=sync_log)
+            if decision != SEND:
+                raise self._left_as_it_is(decision, there, wanted, reserve)
+            if there.chair in chairs:
+                chairs = [there.chair] + [chair for chair in chairs if chair != there.chair]  # stay in its chair if free
+
+        booking = await self.book_into_chair(req, chairs=chairs, start_dt=start_dt, end_dt=end_dt,
+                                             apt_num=existing_aptnum, note=note)
 
         if not booking:
             raise ClinicProblem(NO_FREE_SLOT, f"No mapped chair is free on {req.date_str} from {req.start_str} "
-                                f"to {req.end_str}. Free a chair in OpenDental or move the appointment in the CRM.")
+                                f"to {req.end_str}. Free a chair in {self.practice.name} or move the appointment in the CRM.")
         
-        logger.info(f"Appointment is being booked for {booking.apt_num} in {operatories} for clinic {self.clinic.clinic_name}")
+        logger.info(f"Appointment is being booked for {booking.apt_num} in {chairs} for clinic {self.clinic.clinic_name}")
         if reserve:
             reserve.AptNum = booking.apt_num
-            self._apply_status_transition(reserve, req.status)
-            reserve.date = req.date_str   # type: ignore
-            reserve.start_time = start_text   # type: ignore
-            reserve.end_time = end_text    # type: ignore
-            reserve.calendar_id = req.calendar_id
+            self._take_change(reserve, req, start_text=start_text, end_text=end_text)
             _record_applied_event(reserve, received_at)
             sent_note = (req.Note or "").strip() if booking.action == "created" else note
             if sent_note:
@@ -319,9 +309,98 @@ class AppointmentService():
             await self.finish_side_effects(reserve, req)
         return booking
 
+    def _take_change(self, reserve: Appointments, req: AppointmentRequest, *, start_text: str, end_text: str) -> None:
+        """Record on the row that the dental system now holds the CRM change: from here on it is
+        what we last wrote there."""
+        self._apply_status_transition(reserve, req.status)
+        reserve.date = req.date_str
+        reserve.start_time = start_text
+        reserve.end_time = end_text
+        reserve.calendar_id = req.calendar_id
+
+    async def _settle_without_moving(self, reserve: Appointments, req: AppointmentRequest, *, note: str | None,
+                                     adopted: bool, received_at: datetime | None,
+                                     sync_log_service: AppointmentSyncLogService | None,
+                                     sync_log: AppointmentSyncLog | None) -> AppointmentBookingResult:
+        """The dental system already shows the appointment as the CRM has it: nothing to move."""
+        if note is not None:
+            # Only the note differs. Send just the note: no chair check, so a note change is
+            # never refused because the chair has since filled up.
+            await self._call_practice(self.practice.replace_note(reserve.AptNum, note), operation="replace_note")
+            reserve.note_hash = hash_lookup(note)
+        if sync_log_service and sync_log:
+            await sync_log_service.mark_operation(sync_log, operation="unchanged" if note is None else "update")
+        _record_applied_event(reserve, received_at)
+        await self.db.commit()
+        await self.finish_side_effects(reserve, req)
+        return AppointmentBookingResult(apt_num=int(reserve.AptNum),
+                                        action="created" if adopted else ("unchanged" if note is None else "updated"))
+
+    def _left_as_it_is(self, decision: str, there, wanted: Slot, reserve: Appointments) -> ClinicProblem:
+        """Why a CRM change was not sent to an appointment staff changed there. The two systems now
+        disagree; a person brings them back together, and a retry finishes once they do."""
+        name = self.practice.name
+        shows, asks = _shown(there.start, there.end, there.status), _shown(wanted.start, wanted.end, wanted.status)
+        subject = f"appointment:{hash_lookup(reserve.event_id)}"
+        if decision == COMPLETED:
+            return ClinicProblem(VISIT_COMPLETED, f"{name} shows this visit as complete ({shows}), and FumiSync never "
+                                 f"changes a completed visit, so the CRM change ({asks}) was not sent. If the patient "
+                                 f"needs another visit, book a new appointment in the CRM.", subject=subject)
+        when = ("after the CRM change reached FumiSync" if decision == CHANGED_THERE_LATER
+                else "at about the same time as the CRM change, so FumiSync cannot tell which is newer")
+        return ClinicProblem(CHANGED_IN_PRACTICE, f"Staff changed this appointment in {name} {when}. FumiSync left "
+                             f"{name} as it is: it shows {shows}, while the CRM asks for {asks}. Change the CRM to "
+                             f"match {name}, or {name} to match the CRM; FumiSync finishes once they agree.",
+                             subject=subject)
+
+    def _gone(self, reserve: Appointments, wanted: Slot) -> ClinicProblem:
+        name = self.practice.name
+        return ClinicProblem(APPOINTMENT_GONE, f"The appointment FumiSync booked in {name} for "
+                             f"{reserve.start_time[:16]} is no longer there: it was deleted in {name}. FumiSync does not "
+                             f"book it again on its own. If the visit is still on, book it in {name} at the time the "
+                             f"CRM shows ({_shown(wanted.start, wanted.end, wanted.status)}); FumiSync links to it "
+                             f"on its next try.", subject=f"appointment:{hash_lookup(reserve.event_id)}")
+
+    async def _adopt_staff_booking(self, req: AppointmentRequest, reserve: Appointments, *, start_text: str,
+                                   end_text: str) -> bool:
+        """Link the appointment to one staff already booked there for this patient, at the CRM's
+        time and status, rather than book the patient twice. Staff book by hand what the CRM also
+        has, and once the dental system's bookings are copied to the CRM, the CRM sends them back.
+
+        Not one already linked to another CRM appointment. Its note is staff's and is kept."""
+        start_dt, end_dt = datetime.strptime(start_text, DATETIME_FORMAT), datetime.strptime(end_text, DATETIME_FORMAT)
+        bookings = await self._call_practice(self.practice.patient_bookings(req.pat_Num),
+                                             operation="check_patient_bookings")
+        subject = f"appointment:{hash_lookup(req.event_id)}"
+        if bookings is None:
+            raise ClinicProblem(SCHEDULE_INCOMPLETE, f"{self.practice.name} has more appointments for this patient than "
+                                "FumiSync can read, so it did not book: it could not check whether staff already booked "
+                                f"this one. Check the patient's appointments in {self.practice.name}.", subject=subject)
+        same = [b.appointment_id for b in bookings
+                if (b.start, b.end, b.status) == (start_dt, end_dt, req.status)]
+        if not same:
+            return False
+        linked = set(await self.db.scalars(select(Appointments.AptNum).where(
+            Appointments.clinic_id == self.clinic.id, Appointments.AptNum.in_(same),
+            Appointments.event_id != req.event_id)))
+        free = sorted(set(same) - linked)
+        if not free:
+            return False
+        if len(free) > 1:
+            raise ClinicProblem(CHANGED_IN_PRACTICE, f"{self.practice.name} already has {len(free)} appointments for this "
+                                f"patient at {_shown(start_dt, end_dt, req.status)}, so FumiSync cannot tell which one "
+                                f"the CRM appointment is. Cancel the extra ones in {self.practice.name}.", subject=subject)
+        reserve.AptNum = free[0]
+        self._take_change(reserve, req, start_text=start_text, end_text=end_text)
+        note = (req.Note or "").strip()
+        if note:
+            reserve.note_hash = hash_lookup(note)  # staff's own note there is kept
+        await self.db.commit()
+        return True
+
     async def _settle_earlier_create(self, req: AppointmentRequest) -> None:
-        """If an earlier attempt to create this appointment timed out, ask OpenDental's own
-        records what it did before doing anything else: creating again could double-book.
+        """If an earlier attempt to create this appointment timed out, ask the dental system's
+        own records what it did before doing anything else: creating again could double-book.
 
         Found: recorded as created, and the caller reuses its number. Missing after
         OPENDENTAL_NOT_DONE_AFTER: recorded as not done, so it is created afresh. Otherwise
@@ -335,10 +414,16 @@ class AppointmentService():
         if lookup is None:
             raise OutcomeNeedsPerson("An earlier booking attempt timed out before its details were kept")
         chair, day = lookup
-        appointments = await self._run_od_call(self.od.get_appointments_in_operatory(chair, day, day),
-                                               operation="check_earlier_booking")
+        bookings = await self._call_practice(self.practice.chair_bookings(chair, day),
+                                             operation="check_earlier_booking")
         age = self._utcnow() - _as_utc(operation.created_at)
-        finding = created_appointment_finding(appointments or [], request, age)
+        finding = created_appointment_finding(bookings, request, age)
+        if finding.outcome == NOT_DONE:
+            # Not in its slot: staff may have moved it. Only "nowhere else" means not made.
+            finding = await look_elsewhere_for_patient(
+                self.db, self.clinic, finding, request, sent_at=operation.created_at,
+                read_patient_bookings=lambda patient: self._call_practice(
+                    self.practice.patient_bookings(patient), operation="check_patient_bookings"))
         if finding.outcome == HAPPENED:
             await self.operations.settle_from_provider_read(
                 operation, result={"AptNum": int(finding.fields["AptNum"])}, evidence=finding.evidence)
@@ -350,8 +435,8 @@ class AppointmentService():
             raise OutcomeNeedsPerson(finding.evidence)
 
     async def _adopt_confirmed_create(self, req: AppointmentRequest, reserve: Appointments) -> bool:
-        # An earlier attempt created this appointment in OpenDental, and the journal knows
-        # its number (from OpenDental's answer, a person, or the automatic check), but the
+        # An earlier attempt created this appointment in the dental system, and the journal
+        # knows its number (from the system's answer, a person, or the automatic check), but the
         # row never got it. Without this the next attempt books again: our own appointment
         # now fills the slot, so it picks another chair and the journal refuses the request.
         key = self.operation_key(req, "appointment_create")
@@ -384,89 +469,73 @@ class AppointmentService():
             # An earlier attempt to add this note timed out; adding it again could duplicate
             # it. It is listed in tools.stuck_operations for a person. The appointment itself
             # is already right, so the event carries on rather than waiting on a note.
-            logger.warning("Skipped an OpenDental %s whose earlier attempt has an unknown outcome", action,
+            logger.warning("Skipped a %s whose earlier attempt has an unknown outcome", action,
                            extra={"clinic_id": str(self.clinic.id)})
             return False
 
 
-    async def book_into_operatory(
-        self,
-        req: AppointmentRequest,
-        operatories: list[int],
-        start_dt: datetime,
-        end_dt: datetime,
-        pattern: str,
-        AptNum: int | None,
-        note: str | None = None,
-    ) -> AppointmentBookingResult | None:
-        #Create date pattern for date time start and date time end
-        date_start = start_dt.strftime("%Y-%m-%d")
-        date_end = end_dt.strftime("%Y-%m-%d")
-
-        results = await asyncio.gather(
-            *[
-                self.get_operatory_appointments_cached(
-                    operatory= op,
-                    date_start=date_start,
-                    date_end=date_end,
-                    fresh=True,
-                )
-                for op in operatories
-            ]
-        )
-
-
-        for op, existing in zip(operatories, results):
-            if not check_time_slot(existing, start_dt, end_dt, exclude_apt_num=AptNum):
+    async def book_into_chair(self, req: AppointmentRequest, *, chairs: list[int], start_dt: datetime,
+                              end_dt: datetime, apt_num: int | None, note: str | None = None
+                              ) -> AppointmentBookingResult | None:
+        """Book (or move) the appointment into the first mapped chair that is free then."""
+        day = start_dt.date()
+        days = await asyncio.gather(*[self.chair_day(chair, day) for chair in chairs])
+        for chair, bookings in zip(chairs, days):
+            if not chair_is_free(bookings, start_dt, end_dt, ignore_appointment_id=apt_num):
                 continue
+            if apt_num:
+                logger.info(f"Moving appointment {apt_num} to chair {chair}")
+                await self.update_appointment(req, apt_num=apt_num, chair=chair, start_dt=start_dt, end_dt=end_dt,
+                                              note=note)
+                await self._forget_chair_day(chair, day)
+                return AppointmentBookingResult(apt_num=int(apt_num), action="updated")
 
-            if AptNum: 
-                logger.info(f"Updated Appointment for Aptnum {AptNum} in  Op  {op}")
-                await self.update_appointment( 
-                    pattern = pattern, 
-                    req = req ,
-                    op = op,  
-                    start_dt = start_dt,
-                    AptNum= AptNum,
-                    note = note,
-                    )
-                
-                await invalidate_operatory_day_cache(
-                    clinic_id=self.clinic.id,
-                    operatory=op,
-                    date_start=date_start,
-                    date_end=date_end,
-                )
-                
-                return AppointmentBookingResult(apt_num = int(AptNum), action = "updated")
-            
-            logger.info(f"creating  Appointment for Aptnum {AptNum} in  Op  {op}")
-            created = await self.create_appointment(
-                    pattern = pattern,
-                    op = op,
-                    req = req,  
-                    start_dt = start_dt 
-                )
-            
+            logger.info(f"Creating appointment in chair {chair}")
+            created = await self.create_appointment(req, chair=chair, start_dt=start_dt, end_dt=end_dt)
             created_aptnum = created.get("AptNum")
             if created_aptnum is None:
                 return None
-            
-            await invalidate_operatory_day_cache(
-                clinic_id=self.clinic.id,
-                operatory=op,
-                date_start=date_start,
-                date_end=date_end,
-            )
+            await self._forget_chair_day(chair, day)
+            return AppointmentBookingResult(apt_num=int(created_aptnum), action="created")
+        return None
 
-            return AppointmentBookingResult(
-                apt_num=int(created_aptnum),
-                action="created",
-            )
+    async def _forget_chair_day(self, chair: int, day: date) -> None:
+        await invalidate_operatory_day_cache(clinic_id=self.clinic.id, operatory=chair,
+                                             date_start=day.isoformat(), date_end=day.isoformat())
 
-        return None 
-    
+    async def refuse_patient_change(self, appointment_ref: str, contact_ref: str) -> None:
+        """Refuse a CRM change that puts another contact on an appointment that may already be
+        in the dental system. Call it before the contact is matched to a patient, which can add
+        a patient there: a refused change then looks up and sends nothing at all.
 
+        An appointment keeps the patient it was booked for. Reusing it for another contact would
+        leave it silently theirs, or send the new contact's details (a note) to it, and there is
+        no checked way to move an appointment between patients."""
+        if not appointment_ref or not contact_ref:
+            return  # matching the patient refuses these with its own reason
+        row = await self.db.scalar(select(Appointments).filter_by(clinic_id=self.clinic.id, event_id=appointment_ref)
+                                   .limit(1))
+        if row is None:
+            return
+        booked_for = await self.db.scalar(select(Patients.contact_id_hash).where(Patients.id == row.pat_id))
+        if booked_for != hash_lookup(contact_ref):
+            await self._refuse_if_maybe_booked(row)
+
+    async def _refuse_if_maybe_booked(self, row: Appointments) -> None:
+        """Raises ClinicProblem(PATIENT_CHANGED) if this appointment may be in the dental system:
+        it has its number there, or the journal still holds an attempt to create it (an attempt
+        known not to have happened is retired from its key, so it no longer counts)."""
+        if row.AptNum is None:
+            if await self.operations.get(self.operation_key(row, "appointment_create")) is None:
+                return
+        name = self.practice.name
+        raise ClinicProblem(
+            PATIENT_CHANGED,
+            f"The CRM appointment booked in {name} for {row.start_time[:16]} now has a different contact from "
+            f"the patient it was booked for, and FumiSync never moves an appointment from one patient to another. Put the "
+            f"original contact back on the appointment in the CRM, or book a new appointment for the right "
+            f"contact and cancel the old one in {name}.",
+            subject=f"appointment:{hash_lookup(row.event_id)}")
 
     async def book_reserve(self, req: AppointmentRequest, start_text: str, end_text: str) -> Appointments | None:
         if  not req.event_id:
@@ -508,92 +577,54 @@ class AppointmentService():
             await self.db.rollback()
             raise
 
-    async def create_appointment(
-        self,
-        req: AppointmentRequest,
-        pattern: str,
-        op: int,
-        start_dt: datetime,
-    ) -> dict[str, Any]:
-        appointment = Appointments_create(
-            PatNum= req.pat_Num,
-            Pattern = pattern,
-            AptDateTime=self._format_od_datetime(start_dt),
-            Op = str(op),
-            Note = req.Note,
-            AptStatus = req.status
-        )
+    async def create_appointment(self, req: AppointmentRequest, *, chair: int, start_dt: datetime,
+                                 end_dt: datetime) -> dict:
+        """Create it through the journal, so a create that times out is never repeated blindly.
+        The journal keeps the request in the core's words and the system's id as "AptNum"."""
+        appointment = NewAppointment(patient_id=req.pat_Num, chair=chair, start=start_dt, end=end_dt,
+                                     status=req.status, note=req.Note)
+        request = {"patient_id": req.pat_Num, "chair": chair, "start": start_dt.strftime(DATETIME_FORMAT),
+                   "end": end_dt.strftime(DATETIME_FORMAT), "status": req.status, "note": req.Note}
+
         async def create():
-            result = await self._run_od_call(self.od.create_appointments(appointment_data=appointment), operation="create_appointment")
-            if not isinstance(result, dict) or not result.get("AptNum"):
-                raise ValueError("Appointment creation requires reconciliation")
-            return {"AptNum": int(result["AptNum"])}
+            apt_num = await self._call_practice(self.practice.create_appointment(appointment),
+                                                operation="create_appointment")
+            return {"AptNum": int(apt_num)}
         return await self.operations.execute(key=self.operation_key(req, "appointment_create"),
             resource_id=uuid5(NAMESPACE_URL, f"{self.clinic.id}:{req.event_id}"), action="appointment_create",
-            request=appointment.model_dump(mode="json"), call=create)
-    
-    async def update_appointment(
-        self,
-        req: AppointmentRequest,
-        pattern: str,
-        AptNum: int,
-        op: int,
-        start_dt: datetime,
-        note: str | None = None,
-    ) -> dict[str, Any]:
-        appointment = Appointments_update(
-            Pattern= pattern,
-            AptDateTime=self._format_od_datetime(start_dt),
-            Op = str(op),
-            AptStatus= req.status,
-            Note = note,  # None: leave OpenDental's note as it is
-        )
+            request=request, call=create)
 
-        return await self._run_od_call(
-        self.od.update_appointment(Aptnum=AptNum, appointment_data=appointment),
-        operation="update_appointment",
-        )
+    async def update_appointment(self, req: AppointmentRequest, *, apt_num: int, chair: int, start_dt: datetime,
+                                 end_dt: datetime, note: str | None = None) -> None:
+        # A move sets fixed values, so sending it twice does no harm: no journal needed.
+        await self._call_practice(self.practice.move_appointment(apt_num, chair=chair, start=start_dt, end=end_dt,
+                                                                 status=req.status, note=note),
+                                  operation="move_appointment")
 
-    
     async def handle_commslog(self, req : AppointmentRequest):
         if not req.commslog:
             return 
-        
-        logs = create_commslogs(
-            commlogs = req.commslog,
-            PatNum = req.pat_Num 
-        )
+
         async def create():
-            await self._run_od_call(self.od.create_commslog(comms_logs=logs), operation="create_commslog")
+            await self._call_practice(self.practice.add_comm_log(req.pat_Num, req.commslog), operation="add_comm_log")
             return {"created": True}
         await self.operations.execute(key=self.operation_key(req, "commslog"),
             resource_id=uuid5(NAMESPACE_URL, f"{self.clinic.id}:{req.event_id}"), action="commslog",
-            request=logs.model_dump(), call=create)
-    
+            request={"patient_id": req.pat_Num, "text": req.commslog}, call=create)
 
-    
     async def handle_popups(self, req: AppointmentRequest):
         if not req.pop_up:
             return 
-        
-        pops = create_pop_ups(
-            pop_ups = req.pop_up,
-            PatNum = req.pat_Num
-        )
 
         async def create():
-            await self._run_od_call(self.od.create_pops(pops=pops), operation="create_pop_ups")
+            await self._call_practice(self.practice.add_popup(req.pat_Num, req.pop_up), operation="add_popup")
             return {"created": True}
         await self.operations.execute(key=self.operation_key(req, "popup"),
             resource_id=uuid5(NAMESPACE_URL, f"{self.clinic.id}:{req.event_id}"), action="popup",
-            request=pops.model_dump(), call=create)
+            request={"patient_id": req.pat_Num, "text": req.pop_up}, call=create)
 
+    def mapped_chairs(self, req: AppointmentRequest) -> list[int]:
+        return chairs_for(self.clinic, req.status, req.calendar_id)
 
-    def get_operatories(self, req: AppointmentRequest) -> list[int]:
-        return opendental_get_operatory_status(self.clinic, req.status, req.calendar_id) or []
-    
-
-    def build_time(self, req: AppointmentRequest) -> tuple[datetime, datetime, str]:
-        return opendental_pattern_time_build(req.date_str, req.start_str, req.end_str, req.clinic_timezone)
-    
-
+    def build_time(self, req: AppointmentRequest) -> tuple[datetime, datetime]:
+        return appointment_window(req.date_str, req.start_str, req.end_str, req.clinic_timezone)

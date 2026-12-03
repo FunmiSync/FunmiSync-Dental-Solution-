@@ -2,14 +2,15 @@ from __future__ import annotations
 import logging
 import secrets
 import string
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from app.security.encryption import encrypt_secret, decode_secret, decode_json_secret, hash_lookup
 from app.services.external_operations import ExternalOperations, ReconciliationRequired
-from app.services.audit_logs import record_audit
+from app.services.audit_logs import FUMISYNC, Actor, person_by_id, record_audit, record_event, wallet_label, wallet_log
 from app.models.entities import Wallet, WalletStatus, WalletType, RegisteredClinics, Dso, WalletCreationRequest, ScopeType, WalletCreationRequestStatus
 from app.infrastructure.providers.toroforge.exceptions import ToroForgeDuplicateNameError, ToroForgeWalletCreationError, ToroForgeValidationError
 import asyncio 
@@ -21,6 +22,38 @@ from app.infrastructure.database import reload_expired
 
 
 logger = logging.getLogger(__name__)
+
+# A creation request unchanged this long is no longer being worked on: creating a wallet takes
+# seconds, and each ToroForge call times out long before. A retry may then take it over.
+STILL_RUNNING = timedelta(minutes=10)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def scope_wallet_query(wallet_type: WalletType, clinic_id: UUID | None, dso_id: UUID | None):
+    """The one wallet of this type for the clinic or DSO; None for a type that has no scope."""
+    if wallet_type == WalletType.CLINIC:
+        return select(Wallet).where(Wallet.wallet_type == wallet_type, Wallet.clinic_id == clinic_id)
+    if wallet_type == WalletType.DSO_TREASURY:
+        return select(Wallet).where(Wallet.wallet_type == wallet_type, Wallet.dso_id == dso_id)
+    return None
+
+
+async def record_kyc_event(db: AsyncSession, wallet: Wallet, action: str, *, by: Actor,
+                           status: str = "success", reason: str | None = None) -> None:
+    """A KYC row in the wallet's own log: its clinic's, or its DSO's for the DSO's wallet.
+    Here, not in kyc_service, because the "KYC verified" row is saved by update_wallet_password,
+    with the new password; kyc_service writes the others."""
+    label = await wallet_label(db, wallet)
+    summary = {"kyc_started": f"Opened KYC for {label}",
+               "kyc_verified": f"KYC verified for {label}",
+               "kyc_refused": f"Was refused KYC for {label}: {reason}"}[action]
+    record_event(db, by=by, action=action, category="money", summary=summary, status=status,
+                 entity_type="wallet", entity_id=wallet.id, details={"reason": reason} if reason else None,
+                 **wallet_log(wallet))
+
 
 class ToroForgeWalletService:
     def __init__(
@@ -196,48 +229,67 @@ class ToroForgeWalletService:
                 username= normalized_username
             )
             return await self.resolve_existing_wallet_creation_request(request_row=request_row)
-        
+
+        return await self.provision_for_request(request_row)
+
+    async def provision_for_request(self, request_row: WalletCreationRequest) -> ToroForgeProvisionWalletResult:
+        """Create the request's wallet. The request's success is saved in the same commit that
+        makes the wallet active; a failure the code sees marks the request failed."""
+        log_ctx = {
+            "idempotency_key": request_row.idempotency_key,
+            "clinic_id": str(request_row.clinic_id) if request_row.clinic_id else None,
+            "dso_id": str(request_row.dso_id) if request_row.dso_id else None,
+            "wallet_type": request_row.wallet_type.value,
+        }
         try:
-            result = await self.create_and_provision_wallet(
-                    username=normalized_username,
-                    wallet_type=wallet_type,
-                    clinic_id=clinic_id,
-                    dso_id=dso_id
+            return await self.create_and_provision_wallet(
+                username=request_row.username,
+                wallet_type=request_row.wallet_type,
+                clinic_id=request_row.clinic_id,
+                dso_id=request_row.dso_id,
+                request_row=request_row,
             )
-        
         except Exception as exc:
             request_row.status = WalletCreationRequestStatus.FAILED
             request_row.failure_reason = str(exc)
             await self.commit_wallet_creation_request(
-                request_row,
-                action="saving failed wallet creation request",
-                log_ctx={
-                    "idempotency_key": normalized_key,
-                    "clinic_id": str(clinic_id) if clinic_id else None,
-                    "dso_id": str(dso_id) if dso_id else None,
-                    "wallet_type": wallet_type.value,
-                },
-            )
+                request_row, action="saving failed wallet creation request", log_ctx=log_ctx)
             raise
 
-        request_row.status = WalletCreationRequestStatus.SUCCEEDED
-        request_row.wallet_id = result.wallet_id
-        request_row.failure_reason = None
-        await self.commit_wallet_creation_request(
-            request_row,
-            action="saving successful wallet creation request",
-            log_ctx={
-                "idempotency_key": normalized_key,
-                "wallet_id": str(result.wallet_id),
-                "clinic_id": str(clinic_id) if clinic_id else None,
-                "dso_id": str(dso_id) if dso_id else None,
-                "wallet_type": wallet_type.value,
-            }
-        )
+    async def take_over_unfinished_request(self, request_row: WalletCreationRequest) -> ToroForgeProvisionWalletResult:
+        """A retry of a request still "in progress".
 
-        return result 
-    
-    
+        Changed in the last STILL_RUNNING, its attempt may be running now, so it is left alone.
+        Older, the attempt has stopped (its worker was restarted, say) without saying how it
+        ended: this retry claims the request and finishes it. Each ToroForge step is in the
+        journal, so nothing already done is done again: no second key, no second name."""
+        claimed = await self.db.execute(
+            update(WalletCreationRequest)
+            .where(WalletCreationRequest.id == request_row.id,
+                   WalletCreationRequest.status == WalletCreationRequestStatus.IN_PROGRESS,
+                   WalletCreationRequest.updated_at < _now() - STILL_RUNNING)
+            .values(updated_at=_now())  # the claim holds it for another STILL_RUNNING
+            .execution_options(synchronize_session=False))
+        await self.db.commit()
+        if claimed.rowcount != 1:
+            raise ToroForgeValidationError("Wallet creation request is already in progress")
+        await self.db.refresh(request_row)
+
+        # Another request (a later click) may have finished the same wallet meanwhile.
+        query = scope_wallet_query(request_row.wallet_type, request_row.clinic_id, request_row.dso_id)
+        wallet = await self.db.scalar(query.limit(1)) if query is not None else None
+        if (wallet and wallet.status == WalletStatus.ACTIVE and wallet.external_wallet_username == request_row.username
+                and wallet.external_wallet_address and wallet.external_wallet_password_encrypted):
+            request_row.status = WalletCreationRequestStatus.SUCCEEDED
+            request_row.wallet_id = wallet.id
+            request_row.failure_reason = None
+            await self.commit_wallet_creation_request(
+                request_row, action="saving wallet creation request finished by another request",
+                log_ctx={"wallet_id": str(wallet.id)})
+            return await self.resolve_existing_wallet_creation_request(request_row=request_row)
+        return await self.provision_for_request(request_row)
+
+
 
 
 
@@ -248,8 +300,10 @@ class ToroForgeWalletService:
             wallet_type: WalletType,
             clinic_id: UUID | None,
             dso_id: UUID | None,
+            request_row: WalletCreationRequest | None = None,
     ) -> ToroForgeProvisionWalletResult:
-        
+        """request_row: the creation request this attempt works for; marked succeeded in the
+        commit that makes the wallet active."""
         normalized_username = self.normalize_username(username)
         log_ctx = {
             "wallet_type": wallet_type.value,
@@ -263,13 +317,8 @@ class ToroForgeWalletService:
             extra=log_ctx,
         )
 
-        wallet_query = select(Wallet).where(Wallet.wallet_type == wallet_type)
-
-        if wallet_type == WalletType.CLINIC:
-            wallet_query = wallet_query.where(Wallet.clinic_id == clinic_id)
-        elif wallet_type == WalletType.DSO_TREASURY:
-            wallet_query = wallet_query.where(Wallet.dso_id == dso_id)
-        else:
+        wallet_query = scope_wallet_query(wallet_type, clinic_id, dso_id)
+        if wallet_query is None:
             logger.error(
                 "ToroForge wallet provisioning failed: unsupported wallet type",
                 extra=log_ctx,
@@ -285,8 +334,11 @@ class ToroForgeWalletService:
             )
             raise ToroForgeWalletCreationError("Wallet already exists")
         
-        if wallet and wallet.external_wallet_username and wallet.external_wallet_username != normalized_username:
+        if (wallet and wallet.external_wallet_username and wallet.external_wallet_username != normalized_username
+                and await self.name_may_be_registered(wallet)):
             raise ToroForgeWalletCreationError("Wallet has partial external state for another username")
+        # Otherwise the earlier name never reached TNS (taken at the check, refused, or never
+        # sent), so a new username is simply a new attempt.
         if wallet and not wallet.external_wallet_address and not wallet.external_wallet_password_encrypted:
             raise ReconciliationRequired("Legacy pending wallet requires reconciliation before another key is created")
 
@@ -336,7 +388,9 @@ class ToroForgeWalletService:
                 "ToroForge TNS availability check started",
                 extra={**log_ctx, "wallet_id": str(wallet.id)},
             )
-            if not external_address:
+            if not await self.name_may_be_registered(wallet):
+                # Also on a new attempt after a refused name: a taken name answers 409 here,
+                # before anything is written.
                 await self.tns_client.assert_name_available(username=normalized_username)
 
             logger.info(
@@ -487,7 +541,16 @@ class ToroForgeWalletService:
         wallet.external_wallet_password_encrypted = encrypted_password
         wallet.status = WalletStatus.ACTIVE
         wallet.failure_reason = None
+        if request_row is not None:
+            # Saved together. Saved apart, a worker stopping in between would leave a working
+            # wallet whose request answers every retry with "in progress".
+            request_row.status = WalletCreationRequestStatus.SUCCEEDED
+            request_row.wallet_id = wallet.id
+            request_row.failure_reason = None
 
+        record_event(self.db, by=await person_by_id(self.db, request_row.initiated_by_user_id) if request_row else FUMISYNC,
+                     action="wallet_created", category="money", summary=f"Created the wallet {normalized_username}",
+                     target=normalized_username, entity_type="wallet", entity_id=wallet.id, **wallet_log(wallet))
 
         await self.commit_wallet(
             wallet,
@@ -525,7 +588,6 @@ class ToroForgeWalletService:
              wallet_id=wallet.id,
              external_wallet_address= external_wallet_address, # type: ignore
              external_wallet_username= external_wallet_username, # type: ignore
-             generated_password=generated_password,
         )
 
 
@@ -608,9 +670,7 @@ class ToroForgeWalletService:
     ) :
         
         if request_row.status == WalletCreationRequestStatus.IN_PROGRESS:
-            raise ToroForgeValidationError(
-                "Wallet creation request is already in progress"
-            )
+            return await self.take_over_unfinished_request(request_row)
         if request_row.status == WalletCreationRequestStatus.FAILED:
             raise ToroForgeWalletCreationError(
                 request_row.failure_reason
@@ -672,18 +732,28 @@ class ToroForgeWalletService:
 
 
 
+    async def name_may_be_registered(self, wallet: Wallet) -> bool:
+        """Whether this wallet's name may already be registered in TNS: its naming call went
+        through, or its outcome is not known yet. A name taken at the check, refused by
+        ToroForge, or never sent was not registered."""
+        naming = await self.operations.get(f"wallet-tns:{wallet.id}")
+        return naming is not None and naming.state in {"in_flight", "uncertain", "succeeded", "applied"}
+
     async def commit_wallet(
             self,
             wallet: Wallet,
             *,
             action: str,
             log_ctx: dict,
-            duplicate_error_message: str | None = None
+            duplicate_error_message: str | None = None,
+            audit_source: str = "api",
+            audit_details: dict | None = None,
     ) -> None:
         try:
             if isinstance(wallet, Wallet):
                 record_audit(self.db,clinic_id=wallet.clinic_id,entity_type="wallet",entity_id=wallet.id,
-                             action=action,details={"dso_id":str(wallet.dso_id) if wallet.dso_id else None})
+                             action=action,source=audit_source,
+                             details={"dso_id":str(wallet.dso_id) if wallet.dso_id else None,**(audit_details or {})})
             await self.db.commit()
             await self.db.refresh(wallet)
             await invalidate_billing_scope(clinic_id=wallet.clinic_id, dso_id=wallet.dso_id)
@@ -755,39 +825,72 @@ class ToroForgeWalletService:
 
 
     
-    async def update_wallet_password(self, *, wallet_id: UUID) -> dict:
+    async def update_wallet_password(self, *, wallet_id: UUID, source: str, why: dict,
+                                     verified_by: Actor | None = None) -> bool:
+        """Give the wallet a new password. The wallets are custodial: customers never hold the
+        password. FumiSync makes it, keeps it encrypted and uses it for them; it is shown once,
+        for KYC (kyc_service). No route calls this. It runs when KYC is first verified
+        (kyc_service, source "system") and from our team's tool (tools.wallet_password,
+        source "tools"). `source` and `why` go to the wallet's audit log.
+
+        verified_by: the KYC check that saw KYC verified, and who ran it. The wallet is also
+        marked verified, and its log's "KYC verified" row written, in the same save as the new
+        password: a wallet is never verified while it still has the password shown for KYC, nor
+        without its row (a retry would not write it: the wallet would already be verified). If
+        the wallet is verified already, another check has just done all this: nothing is
+        changed and False is returned. Otherwise True, once the new password is saved.
+
+        The journal makes sure only one new password is ever in flight: a second call that
+        finds one whose outcome is unknown finishes it (when ToroForge confirms the new
+        password works) or raises ReconciliationRequired."""
         wallet = await self.db.scalar(select(Wallet).filter(Wallet.id == wallet_id).with_for_update().execution_options(populate_existing=True).limit(1))
+        if wallet and verified_by is not None and wallet.kyc_verified:
+            await self.db.commit()  # ends the row lock
+            return False
         if not wallet or not wallet.external_wallet_address or not wallet.external_wallet_password_encrypted:
             raise ToroForgeValidationError("Wallet has no issued credentials")
         pending = await self.operations.active(wallet.id, "wallet_password_rotation")
         if pending:
-            candidate = (decode_json_secret(pending.secrets_encrypted) or {}).get("new_password")
-            if not candidate:
-                raise ReconciliationRequired("Password rotation requires reconciliation")
-            if pending.state != "succeeded":
-                # Only a read proving the NEW credential works can confirm recovery.
-                # The old password working does not prove a delayed write failed.
-                try:
-                    verified = await self.keystore_client.verify_key(address=wallet.external_wallet_address, password=candidate)
-                except Exception as exc:
-                    raise ReconciliationRequired("Password rotation requires reconciliation") from exc
-                if not verified:
-                    raise ReconciliationRequired("Password rotation requires reconciliation")
-                await self.operations.confirm_from_verified_read(pending.operation_key, {"result": True})
-            result = decode_json_secret((await self.operations.get(pending.operation_key)).result_encrypted)
-            wallet.external_wallet_password_encrypted = encrypt_secret(candidate)
-            await self.operations.mark_applied(pending.operation_key)
-            await self.commit_wallet(wallet, action="recovering confirmed password rotation", log_ctx={"wallet_id": str(wallet.id)})
-            return result
+            key, candidate = await self._confirm_rotation_in_doubt(wallet, pending)
+            action = "recovering confirmed password rotation"
+        else:
+            key, candidate = await self._rotate_password(wallet)
+            action = "saving rotated credentials"
+        wallet.external_wallet_password_encrypted = encrypt_secret(candidate)
+        if verified_by is not None:  # all in the same save as the new password
+            wallet.kyc_verified = True
+            await record_kyc_event(self.db, wallet, "kyc_verified", by=verified_by)
+        await self.operations.mark_applied(key)
+        await self.commit_wallet(wallet, action=action, log_ctx={"wallet_id": str(wallet.id)},
+                                 audit_source=source, audit_details=why)
+        return True
+
+    async def _rotate_password(self, wallet: Wallet) -> tuple[str, str]:
+        """Ask ToroForge to change the password, through the journal. Returns (journal key, new password)."""
         old_password = decode_secret(wallet.external_wallet_password_encrypted)
         candidate = self.generate_wallet_password()
         key = f"wallet-password:{wallet.id}:{uuid4()}"
         async def rotate():
             return await self.keystore_client.update_key_password(address=wallet.external_wallet_address,
                 old_password=old_password, new_password=candidate)
-        result = await self.operations.execute(key=key, resource_id=wallet.id, action="wallet_password_rotation",
+        await self.operations.execute(key=key, resource_id=wallet.id, action="wallet_password_rotation",
             request={"address": wallet.external_wallet_address}, secrets={"new_password": candidate}, call=rotate)
-        wallet.external_wallet_password_encrypted = encrypt_secret(candidate)
-        await self.operations.mark_applied(key)
-        await self.commit_wallet(wallet, action="saving rotated credentials", log_ctx={"wallet_id": str(wallet.id)})
-        return result
+        return key, candidate
+
+    async def _confirm_rotation_in_doubt(self, wallet: Wallet, pending) -> tuple[str, str]:
+        """A change sent earlier whose outcome is unknown. Returns (journal key, new password)
+        once ToroForge shows the new password works; until then, ReconciliationRequired."""
+        candidate = (decode_json_secret(pending.secrets_encrypted) or {}).get("new_password")
+        if not candidate:
+            raise ReconciliationRequired("Password rotation requires reconciliation")
+        if pending.state != "succeeded":
+            # Only a read proving the NEW credential works can confirm recovery.
+            # The old password working does not prove a delayed write failed.
+            try:
+                verified = await self.keystore_client.verify_key(address=wallet.external_wallet_address, password=candidate)
+            except Exception as exc:
+                raise ReconciliationRequired("Password rotation requires reconciliation") from exc
+            if not verified:
+                raise ReconciliationRequired("Password rotation requires reconciliation")
+            await self.operations.confirm_from_verified_read(pending.operation_key, {"result": True})
+        return pending.operation_key, candidate

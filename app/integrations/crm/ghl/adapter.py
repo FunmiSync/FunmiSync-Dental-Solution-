@@ -1,0 +1,47 @@
+"""GoHighLevel as a CrmAdapter: its workflow webhook, in the core's words.
+
+A clinic's GoHighLevel workflow posts one appointment per webhook to its own clinic URL,
+with our secret in the X-Webhook-Secret header and the fields the workflow maps
+(Webhook_requests): event_id is GoHighLevel's appointment id, contact_id its contact id.
+"""
+from typing import Any, Mapping
+
+from app.integrations.crm.ghl.client import GHL
+from app.integrations.crm.ports import AppointmentChange
+from app.integrations.crm.ghl.schemas import Webhook_requests
+from app.security.webhook_secret import WEBHOOK_SECRET_HEADER, verify_webhook_secret_header
+
+
+class GhlCrm:
+    name = "ghl"
+    display_name = "GoHighLevel"
+
+    def check_sender(self, *, headers: Mapping[str, str], body: bytes, clinic: Any) -> None:
+        # Raises HTTPException (403 missing or wrong secret, 500 if the clinic has none).
+        verify_webhook_secret_header(provided_secret=headers.get(WEBHOOK_SECRET_HEADER),
+                                     stored_secret_encrypted=clinic.webhook_secret)
+
+    def read_events(self, body: Any) -> list[dict]:
+        return [Webhook_requests.model_validate(body).model_dump()]
+
+    def to_change(self, event: dict) -> AppointmentChange:
+        return AppointmentChange(
+            appointment_ref=event.get("event_id") or "", contact_ref=event.get("contact_id") or "",
+            first_name=event.get("first_name") or "", last_name=event.get("last_name") or "",
+            birth_date=event.get("BirthDate"), gender=event.get("Gender"), phone=event.get("WirelessPhone"),
+            email=event.get("Email"), address=event.get("Address"),
+            date=event.get("Date") or "", start_time=event.get("start_time") or "", end_time=event.get("end_time") or "",
+            status=event.get("status") or "", calendar_ref=event.get("calendar_id") or "",
+            # The workflow fills "Note"; "Notes" is the older optional field.
+            note=event.get("Note") or event.get("Notes") or "",
+            comm_log=event.get("commslog") or "", popup=event.get("pop_up") or "",
+        )
+
+    async def account_timezone(self, *, api_key: str, account_ref: str) -> str | None:
+        # GET /locations/{id} answers {"location": {..., "timezone": "America/Chicago"}}.
+        # Older locations may carry legacy names such as "US/Central"; the core compares
+        # clocks, not names, so those still match.
+        reply = await GHL(api_key, account_ref, None).get_location()
+        location = reply.get("location") if isinstance(reply, dict) else None
+        timezone = location.get("timezone") if isinstance(location, dict) else None
+        return timezone.strip() if isinstance(timezone, str) and timezone.strip() else None

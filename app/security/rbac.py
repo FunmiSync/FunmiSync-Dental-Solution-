@@ -1,5 +1,5 @@
 from fastapi import status, HTTPException
-from sqlalchemy import select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.entities import RoleAssignment, ScopeType, RoleType, RegisteredClinics
 import logging
@@ -56,14 +56,31 @@ async def require_dso_manage(db: AsyncSession, user_id: UUID, dso_id: UUID):
     return role
 
 
+def on_clinic_team(user_id):
+    """SQL condition: the user is on the team of the clinic in the query (RegisteredClinics) now.
+
+    The one definition of a clinic's team, used to open its pages, to send its alerts and to
+    show them in the bell: everyone with an active role in the clinic, plus the owner of a
+    stand-alone clinic (who registered it). A DSO clinic's owner is the DSO's owner, and
+    neither that nor a DSO role counts here: the DSO runs the business (money, new clinics,
+    switching clinics off, the overview), each clinic's team runs that clinic. user_id is a
+    value or a column (Users.id)."""
+    has_role = exists().where(
+        RoleAssignment.user_id == user_id,
+        RoleAssignment.scope_type == ScopeType.CLINIC,
+        RoleAssignment.clinic_id == RegisteredClinics.id,
+        RoleAssignment.is_active.is_(True),
+    )
+    owns_standalone = and_(RegisteredClinics.dso_id.is_(None), RegisteredClinics.owner_id == user_id)
+    return or_(has_role, owns_standalone)
+
+
 async def require_clinic_access(db: AsyncSession, user_id: UUID, clinic_id: UUID):
     clinic = await _get_clinic(db, clinic_id)
 
-    if clinic.dso_id is None and clinic.owner_id == user_id:
-        return clinic
-
-    # A clinic-level membership unlocks only that clinic, even inside a DSO.
-    if await get_clinic_role(db, user_id, clinic_id):
+    on_team = await db.scalar(select(RegisteredClinics.id).where(
+        RegisteredClinics.id == clinic_id, on_clinic_team(user_id)))
+    if on_team is not None:
         return clinic
 
     logger.warning("No access to this clinic", extra={
@@ -76,9 +93,9 @@ async def require_clinic_access(db: AsyncSession, user_id: UUID, clinic_id: UUID
 async def require_clinic_manage(db: AsyncSession, user_id: UUID, clinic_id: UUID):
     clinic = await _get_clinic(db, clinic_id)
 
-    if clinic.dso_id is not None and clinic.owner_id == user_id:
-        return clinic
-
+    # Only the clinic's own admins and managers, also inside a DSO: owning the DSO or a DSO
+    # role gives no pass (see on_clinic_team). A stand-alone owner manages as the admin
+    # registration made them.
     clinic_role = await get_clinic_role(db, user_id, clinic_id)
     if clinic_role and clinic_role.role in {RoleType.ADMIN, RoleType.MANAGER}:
         return clinic

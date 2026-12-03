@@ -1,5 +1,5 @@
 from app.infrastructure.providers.toroforge.client import ToroForgeClient
-from app.infrastructure.providers.toroforge.exceptions import ToroForgeDuplicateNameError, ToroForgeValidationError
+from app.infrastructure.providers.toroforge.exceptions import DefinitiveRejection, ToroForgeDuplicateNameError, ToroForgeValidationError
 
 class ToroForgeTNSClient:
     def __init__(self, client: ToroForgeClient)-> None:
@@ -49,6 +49,10 @@ class ToroForgeTNSClient:
             ] 
         )
 
+        if data.get("result") is False:
+            # ToroForge answered no (the name was taken in the meantime, or refused): final for
+            # this name. The clinic can try another username.
+            raise DefinitiveRejection(f"ToroForge refused to register the name {username}; choose another username")
         if data.get("result") is not True:
              raise ToroForgeValidationError("ToroForge name registration was not confirmed")
 
