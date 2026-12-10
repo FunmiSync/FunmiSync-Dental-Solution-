@@ -1,19 +1,16 @@
-"""See and resolve outside actions whose outcome is unknown.
+"""See and resolve, by hand, outside actions whose outcome is unknown.
 
-When ToroForge or OpenDental does not answer, the app parks the action and refuses
-to repeat it until someone checks what really happened. Check the provider first,
-then record the answer here. Every resolution is written to the audit log.
+When ToroForge or OpenDental does not answer, the app parks the action and refuses to repeat it
+until what really happened is known. The worker finds that out by itself (owner, 2026-12-09: no
+command to run): every few minutes it asks the provider, read-only, and settles what is clear
+(app.infrastructure.workers.stuck_actions); a treasury transfer is looked up on Toronet from a
+minute after it was sent. What it cannot tell (two transactions alike, a balance that does not add
+up) raises an alert for our team; check the provider, then record the answer here. Every
+resolution is written to the audit log; for a treasury transfer, the DSO is told as well.
 
     .venv/bin/python -m tools.stuck_operations list
-    .venv/bin/python -m tools.stuck_operations auto --dry-run      # what the automatic check would do
-    .venv/bin/python -m tools.stuck_operations auto                # resolve every clear case (Render Cron Job)
     .venv/bin/python -m tools.stuck_operations resolve <id> --happened --set TX_ID=abc123 --by "Funmi" --note "seen in ToroForge"
     .venv/bin/python -m tools.stuck_operations resolve <id> --not-done --by "Funmi" --note "no transaction in ToroForge"
-
-`auto` only reads from ToroForge and OpenDental. It resolves an action when exactly one
-provider record matches it, or when nothing shows after an hour (10 minutes for OpenDental);
-everything else is left for `resolve`. The CRM worker settles timed-out OpenDental bookings
-and patients itself with the same rules, as soon as OpenDental answers again.
 
 Values needed with --happened (read them off the provider):
     wallet_transfer: TX_ID        appointment_create: AptNum     patient_create: PatNum
@@ -26,16 +23,9 @@ import sys
 from uuid import UUID
 
 from app.infrastructure.database import AsyncSessionLocal, engine
-from app.integrations.practice.registry import practice_system_for
-from app.infrastructure.providers.toroforge.client import ToroForgeClient
-from app.infrastructure.providers.toroforge.config import get_toroforge_config
-from app.infrastructure.providers.toroforge.keystore_client import ToroForgeKeyStoreClient
-from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
-from app.infrastructure.providers.toroforge.tns_client import ToroForgeTNSClient
-from app.infrastructure.providers.toroforge.wallet_transfer_client import ToroForgeWalletTransferClient
 from app.services import reconciliation_service as reconciliation
+from app.services.billing import transfer_confirmation
 from app.services.errors import ServiceError
-from app.services.reconciliation_checks import ProviderChecks
 
 
 def format_age(age) -> str:
@@ -63,34 +53,6 @@ async def show_list() -> int:
     return 0
 
 
-async def run_auto(args) -> int:
-    client = ToroForgeClient(config=get_toroforge_config(), breaker=ToroForgeClient.toroforge_breaker)
-    try:
-        async with AsyncSessionLocal() as db:
-            checks = ProviderChecks(
-                db, transfers=ToroForgeWalletTransferClient(client), payments=ToroForgePaymentClient(client),
-                tns=ToroForgeTNSClient(client), keystore=ToroForgeKeyStoreClient(client), practice_for=practice_system_for)
-            results = await reconciliation.auto_resolve(db, checks, dry_run=args.dry_run)
-    finally:
-        await client.aclose()
-
-    if not results:
-        print("Nothing is stuck. Every outside action has a known outcome.")
-        return 0
-    if args.dry_run:
-        print("Dry run: nothing was changed.\n")
-    for result in results:
-        print(f"  {result.item.id}  {result.item.action}  {format_age(result.item.age)} old: {result.outcome.upper()}")
-        print(f"      {result.summary}")
-    counts = {}
-    for result in results:
-        counts[result.outcome] = counts.get(result.outcome, 0) + 1
-    print("\n" + ", ".join(f"{count} {outcome}" for outcome, count in counts.items()))
-    if counts.get("needs a person"):
-        print("Check those at the provider, then: python -m tools.stuck_operations resolve <id> --happened|--not-done --by <name>")
-    return 0
-
-
 async def run_resolve(args) -> int:
     fields = {}
     for pair in args.set or []:
@@ -108,6 +70,8 @@ async def run_resolve(args) -> int:
             await db.rollback()
             print(f"Not resolved: {exc.detail}")
             return 1
+        # A treasury transfer: the DSO hears what became of it, as when the worker settles one.
+        await transfer_confirmation.settled_by_hand(db, args.id)
     print(summary)
     return 0
 
@@ -116,8 +80,6 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="See and resolve outside actions whose outcome is unknown.")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="show every stuck action")
-    auto = commands.add_parser("auto", help="check stuck actions with ToroForge and OpenDental and resolve the clear ones")
-    auto.add_argument("--dry-run", action="store_true", help="report what would be resolved without changing anything")
     resolve = commands.add_parser("resolve", help="record what the provider shows for one action")
     resolve.add_argument("id", type=UUID)
     outcome = resolve.add_mutually_exclusive_group(required=True)
@@ -141,8 +103,6 @@ def main(argv=None) -> int:
         try:
             if args.command == "list":
                 return await show_list()
-            if args.command == "auto":
-                return await run_auto(args)
             return await run_resolve(args)
         finally:
             await engine.dispose()

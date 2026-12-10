@@ -101,6 +101,9 @@ def raise_wallet_transfer_http_error(exc: Exception) -> NoReturn:
     message = str(exc).strip()
     lowered = message.lower()
 
+    if isinstance(exc, Conflict):  # another transfer to this clinic is still being confirmed
+        _http(status.HTTP_409_CONFLICT, exc.detail, exc)
+
     if isinstance(exc, (ToroForgeValidationError, OperationRequestMismatch)):
         if "not found" in lowered or "does not belong" in lowered:
             _http(status.HTTP_404_NOT_FOUND, message or "Wallet transfer resource not found", exc)

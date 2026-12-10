@@ -7,6 +7,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.models.entities import Users
 from app.security.oauth2 import verify_password
+from app.services import signup
 from app.services.auth.login_attempts import (
     MAX_LOGIN_ATTEMPTS,
     clear_attempts_with_key,
@@ -38,6 +39,11 @@ async def authenticate_with_password(db: AsyncSession, *, email: str, password: 
         _require_active(user, log_message="Login rejected: account is deactivated")
         await clear_attempts_with_key(key)
         return user
+
+    if user is None:
+        # A sign-up still waiting for its code, with this password: "finish signing up" (403),
+        # with a new code by email. Not a failed login.
+        await signup.remind_on_login(db, email=email, password=password)
 
     # Counts the failure, then raises 401, or 429 once the limit is reached.
     await handle_failed_login(key)

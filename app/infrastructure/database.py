@@ -106,6 +106,10 @@ async def reload_expired(db: AsyncSession, *entities) -> None:
         if not state.persistent:
             continue
         names = [attribute.key for attribute in state.mapper.column_attrs if attribute.key in state.unloaded]
+        # Rows loaded with it expire too: a clinic's connections (integrations), which hold
+        # which dental system and CRM it uses and their keys.
+        names += [relation.key for relation in state.mapper.relationships
+                  if relation.key in state.unloaded and relation.lazy in ("selectin", "joined")]
         if names:
             await db.refresh(entity, attribute_names=names)
 
@@ -121,8 +125,28 @@ REQUIRED_SCHEMA = (
     "SELECT id FROM user_notifications LIMIT 0",
     "SELECT next_attempt_at, attempts, sent_at FROM alert_emails LIMIT 0",  # f4a100000005
     "SELECT dso_id, shown, summary, actor_name, actor_email FROM audit_logs LIMIT 0",  # f4a100000006
-    "SELECT clinic_id, kind, credentials, previous_webhook_secret, previous_secret_until "
+    "SELECT clinic_id, kind, credentials, webhook_secret, secret_changed_by "
     "FROM clinic_integrations LIMIT 0",  # f4a100000007
+    "SELECT origin, replayed_at FROM inbound_events LIMIT 0",  # f4a100000008
+    "SELECT broken_kind FROM appointments LIMIT 0",  # f4a100000008
+    "SELECT computer_name, first_load_done_at, changes_connected_at, changes_problem, changes_check_at, "
+    "last_change_at, changes_owed_from FROM clinic_integrations LIMIT 0",  # f4a100000008
+    "SELECT full_name FROM users LIMIT 0",  # f4a100000009
+    "SELECT email, full_name, password, expires_at FROM pending_signups LIMIT 0",  # f4a100000009
+    "SELECT purpose, email, code_hash, wrong_tries, sends, window_started_at FROM email_codes LIMIT 0",
+    "SELECT to_email, kind, data, replace_key, expires_at, next_attempt_at FROM outbound_emails LIMIT 0",
+    'SELECT shares_practice_database FROM "Dsos" LIMIT 0',  # f4a100000010
+    "SELECT dso_id, provider, computer_name, sender_clinic_id, changes_connected_at, changes_problem, "
+    "changes_check_at, last_change_at, changes_owed_from FROM dso_practice_feeds LIMIT 0",  # f4a100000010
+    "SELECT clinic_id, url, keys, attempts, next_try_at, created_at FROM practice_sending_cleanups LIMIT 0",  # f4a100000011
+    "SELECT kind, clinic_id, dso_id, message FROM user_notifications LIMIT 0",  # f4a100000012
+    "SELECT clinic_id, stage, test_at, untested_since, problem, read_at, appointments, queued "
+    "FROM clinic_first_loads LIMIT 0",  # f4a100000013
+    "SELECT first_load FROM inbound_events LIMIT 0",  # f4a100000013
+    "SELECT next_check_at, person_told_at FROM wallet_transfers LIMIT 0",  # f4a100000014
+    "SELECT fee_minor FROM payment_transactions LIMIT 0",  # f4a100000015
+    "SELECT changes_resend_from FROM clinic_integrations LIMIT 0",  # f4a100000016
+    "SELECT started_by_user_id, provider_fee_minor FROM payment_transactions LIMIT 0",  # f4a100000017
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or

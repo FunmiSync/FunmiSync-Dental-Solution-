@@ -5,7 +5,7 @@ record_event writes a row of a DSO's or a clinic's own audit log: what they read
 did what (services.audit_log_service reads them). record_audit writes a row for our team only:
 the journal's steps, internal wallet saves.
 
-Who did it is named as they were at the time, by name (their username) and email, or as
+Who did it is named as they were at the time, by full name and email, or as
 FumiSync itself: "FumiSync (automatic)" for what the app does on its own, "FumiSync support"
 for what our team does with the tools (who in our team, and why, is kept for us in details).
 """
@@ -46,7 +46,7 @@ FUMISYNC = Actor("fumisync", "FumiSync (automatic)")
 
 
 def person(user: Users) -> Actor:
-    return Actor("person", user.username, user.email, user.id)
+    return Actor("person", user.full_name, user.email, user.id)
 
 
 # Someone did it, but their account is gone: e.g. a transfer that arrives after its sender left.

@@ -119,7 +119,7 @@ class PerClinicDayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db, self.engine = await local_session()
         self.addAsyncCleanup(close_local_session, self.db, self.engine)
-        owner = Users(id=uuid4(), username="owner", email="owner@example.com", password="unused")
+        owner = Users(id=uuid4(), full_name="owner", email="owner@example.com", password="unused")
         self.dso = Dso(id=uuid4(), name="Coast to Coast", user_id=owner.id)
         self.la = self.clinic("Los Angeles", "America/Los_Angeles", 1)
         self.lagos = self.clinic("Lagos", "Africa/Lagos", 2)
@@ -179,6 +179,10 @@ class PerClinicDayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({item.clinic_timezone for item in lagos}, {"Africa/Lagos"})
         detail = await build_sync_log_detail(self.db, dso_id=self.dso.id, sync_log_id=lagos[0].id)
         self.assertEqual(detail.clinic_timezone, "Africa/Lagos")
+        # Each row names the clinic's own CRM and dental system, loaded by the page's own queries.
+        named = {"crm_to_od": "GoHighLevel -> OpenDental", "od_to_crm": "OpenDental -> GoHighLevel"}
+        for item in (*items, *lagos, detail):
+            self.assertEqual(item.direction_label, named[item.direction])
 
     async def test_a_dso_with_no_clinics_sees_nothing(self):
         summary = await build_dso_summary(self.db, uuid4(), None, date(2026, 11, 30), None)

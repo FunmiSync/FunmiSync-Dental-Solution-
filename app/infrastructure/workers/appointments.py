@@ -8,6 +8,7 @@ Several workers can serve different clinics at once, but never the same clinic: 
 that finds the clinic busy just leaves, because the job holding it reaches its events too.
 """
 import asyncio
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -16,7 +17,11 @@ from app.infrastructure.clinic_lock import ClinicBusyError, clinic_sync_lock
 from app.infrastructure import http_client
 from app.infrastructure.database import worker_session
 from app.infrastructure.queue import async_redis
-from app.services import alert_emails, clinic_line
+from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, signup
+from app.services import reconciliation_service as reconciliation
+from app.services.billing import transfer_confirmation
+
+logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 5  # turns one job takes before going to the back of the queue
 
@@ -36,9 +41,106 @@ async def sweep() -> dict:
     async with worker_session() as db:
         woken = await clinic_line.wake_waiting_clinics(db)
         emails_due = await alert_emails.any_due(db)
-    if emails_due:  # retries that came due, or a ring Redis lost
+        account_emails_due = await account_emails.any_due(db)
+    if account_emails_due:  # retries that came due, or a ring Redis lost
+        await line_queue.ring_account_emails()
+    if emails_due:
         await line_queue.ring_alert_emails()
+    await _look_after_dental_changes()
+    await _ring_first_loads()
+    await _ring_stuck_actions()
+    await _forget_old_account_rows()
     return {"status": "swept", "woken": len(woken)}
+
+
+async def _ring_first_loads() -> None:
+    """New clinics whose keys are due a test (a ring Redis lost, a system that did not answer),
+    and first loads being copied, to see whether they are done (first_load.due). Its trouble never
+    stops the sweep."""
+    try:
+        async with worker_session() as db:
+            clinic_ids = await first_load.due(db)
+        for clinic_id in clinic_ids:
+            await line_queue.ring_first_load(clinic_id)
+    except Exception:
+        logger.exception("Could not ring the clinics' first loads")
+
+
+async def _ring_stuck_actions() -> None:
+    """Outside actions whose outcome is unknown, and transfers closed as not sent still watched:
+    settled from their providers by their own job (workers.stuck_actions), so no command needs
+    running (owner, 2026-12-09). Its trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            stuck = bool(await reconciliation.list_unknown_outcomes(db) or await transfer_confirmation.watched(db))
+        if stuck:
+            await line_queue.ring_stuck_actions()
+    except Exception:
+        logger.exception("Could not look for stuck actions")
+
+
+async def _forget_old_account_rows() -> None:
+    """Sign-ups never finished, codes long dead, emails long sent: removed, so they are not kept
+    for nothing. Its trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            await signup.drop_expired(db)
+            await account_emails.drop_old(db)
+    except Exception:
+        logger.exception("Could not remove old sign-ups, codes and emails")
+
+
+async def _look_after_dental_changes() -> None:
+    """After the lines are rung: what each clinic's dental system sends FumiSync, kept right
+    (practice_changes.look_after_changes). Its trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            done = await practice_changes.look_after_changes(db)
+        if done["stopped"] or done["checked"]:
+            logger.info("Dental-system changes looked after", extra=done)
+    except Exception:
+        logger.exception("Could not look after the dental systems' changes")
+
+
+def stop_practice_changes_job(clinic_id: UUID):
+    """The job line_queue.STOP_CHANGES_JOB names: a clinic was switched off, so its dental system
+    stops sending its changes now (practice_changes.stop_switched_off), not at the next sweep."""
+    return asyncio.run(_run_job(stop_practice_changes(clinic_id)))
+
+
+async def stop_practice_changes(clinic_id: UUID) -> dict:
+    async with worker_session() as db:
+        stopped = await practice_changes.stop_switched_off(db, clinic_id)
+    if stopped is False:
+        logger.warning("A switched-off clinic's dental system could not be told to stop; the sweep tries again",
+                       extra={"clinic_id": str(clinic_id)})
+    return {"status": {None: "nothing to stop", True: "stopped", False: "not stopped"}[stopped]}
+
+
+def resend_practice_changes_job(clinic_id: UUID):
+    """The job line_queue.RESEND_CHANGES_JOB names: a clinic was switched back on within 30 days,
+    so its dental system sends again every change since it was switched off
+    (practice_changes.connect), now, not at the next sweep."""
+    return asyncio.run(_run_job(resend_practice_changes(clinic_id)))
+
+
+async def resend_practice_changes(clinic_id: UUID) -> dict:
+    async with worker_session() as db:
+        outcome = await practice_changes.connect(db, clinic_id)
+    if outcome is None:
+        return {"status": "nothing to do"}
+    return {"status": {True: "sending", False: "problem", None: "tried again later"}[outcome.connected]}
+
+
+def first_load_job(clinic_id: UUID):
+    """The job line_queue.FIRST_LOAD_JOB names: a new clinic's start, a step further (its keys
+    tested, its coming appointments read, or its first load found done)."""
+    return asyncio.run(_run_job(run_first_load(clinic_id)))
+
+
+async def run_first_load(clinic_id: UUID) -> dict:
+    async with worker_session() as db:
+        return {"status": await first_load.run(db, clinic_id)}
 
 
 def alert_emails_job():
@@ -51,6 +153,19 @@ async def send_alert_emails() -> dict:
         result = await alert_emails.send_due(db)
     if result["more_due"]:
         await line_queue.ring_alert_emails()  # behind whatever else is waiting
+    return result
+
+
+def account_emails_job():
+    """The job line_queue.ACCOUNT_EMAIL_JOB names: send the account and team emails that are due."""
+    return asyncio.run(_run_job(send_account_emails()))
+
+
+async def send_account_emails() -> dict:
+    async with worker_session() as db:
+        result = await account_emails.send_due(db)
+    if result["more_due"]:
+        await line_queue.ring_account_emails()
     return result
 
 

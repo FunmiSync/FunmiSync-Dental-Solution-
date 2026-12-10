@@ -3,17 +3,20 @@ from __future__ import annotations
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, status
+from typing import Literal
+
+from fastapi import APIRouter, Depends, Header, Query, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.controllers.billing.dependencies import get_toroforge_funding_service
 from app.controllers.billing.errors import raise_funding_http_error
 from app.infrastructure.database import get_db
 from app.models.entities import Users
-from app.schemas.api import toroforge_wallet_deposit_verify_request, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
+from app.schemas.api import toroforge_funding_fee_out, toroforge_wallet_deposit_verify_request, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
 from app.security.oauth2 import get_current_user
 from app.security.wallet_access import get_wallet_for_access_check, require_wallet_funding_access
 from app.services.audit_logs import person
+from app.services.billing import funding_fees
 from app.services.billing.funding_service import ToroForgeFundingService
 
 logger = logging.getLogger(__name__)
@@ -84,6 +87,26 @@ async def initialize_wallet_funding(
         },
     )
     return result
+
+
+@router.get(
+    "/wallets/{wallet_id}/funding/fee",
+    response_model=toroforge_funding_fee_out,
+)
+async def funding_fee_quote(
+    wallet_id: UUID,
+    amount: str = Query(min_length=1, max_length=32),
+    payment_type: Literal["card", "bank"] = Query(),
+    current_user: Users = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """FumiSync's fee on a top-up of `amount`, to show before it starts (owner, 2026-12-09)."""
+    wallet = await get_wallet_for_access_check(db=db, wallet_id=wallet_id)
+    await require_wallet_funding_access(db=db, user_id=current_user.id, wallet=wallet)
+    try:
+        return funding_fees.quote(amount=amount, payment_type=payment_type, currency=wallet.currency)
+    except Exception as exc:
+        raise_funding_http_error(exc)
 
 
 @router.post(

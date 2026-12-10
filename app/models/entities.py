@@ -1,9 +1,10 @@
-from sqlalchemy import Column, String, Integer, DateTime, Text, func, ForeignKey, UniqueConstraint, Date, BigInteger, Boolean, Enum, text
+from sqlalchemy import Column, String, Integer, DateTime, Text, func, ForeignKey, UniqueConstraint, Date, BigInteger, Boolean, CheckConstraint, Enum, text
 from sqlalchemy import event
-from sqlalchemy.orm import relationship, Mapped, mapped_column, object_session
+from sqlalchemy.orm import column_property, relationship, Mapped, mapped_column, object_session
 from datetime import datetime, date
 from sqlalchemy.ext.declarative import declared_attr
-from sqlalchemy import Index
+from sqlalchemy import Index, select
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import JSON, UUID
 from typing import Any, Optional
 from app.infrastructure.database import Base
@@ -181,7 +182,8 @@ class PaymentTransactionStatus(str, enum.Enum):
 
 class Users(Base, Autoid):
     __tablename__ = "users"
-    username = Column(String, nullable=False)
+    # The person's full name, as emails and team lists show it (schemas.api.full_name_value).
+    full_name = Column(String, nullable=False)
     email = Column(String, nullable=False, unique=True)
     password = Column(String, nullable=False)
     google_sub: Mapped[Optional[str]] = mapped_column(String, nullable=True, unique=True, index=True)
@@ -209,6 +211,10 @@ class Dso(Base, Autoid):
     __tablename__ = "Dsos"
     name: Mapped[str] = mapped_column(String, nullable=False)
     user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    # The DSO's clinics share one dental-system database (owner, 2026-12-08): its changes are sent
+    # once for all of them (dso_practice_feeds) and each goes to its own clinic's CRM.
+    shares_practice_database: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                                           server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     clinics = relationship("RegisteredClinics", back_populates="dso", cascade="all, delete")
     user = relationship("Users", back_populates="dsos")
@@ -272,6 +278,26 @@ class RegisteredClinics(Base, Autoid):
         return next((item for item in self.integrations if item.kind == kind), None)
 
 
+# The DSO whose one dental-system database the clinic shares with the DSO's other clinics; None
+# when its database is its own (Dso.shares_practice_database, owner 2026-12-08). Read from the DSO
+# in the same SELECT as the clinic, never stored twice: switching the DSO's answer changes it for
+# every clinic read after. The OpenDental client paces its calls by database with it.
+# Kept when the clinic is saved (expire_on_flush=False): expired, the next read of it would be a
+# query, which async code cannot make from a plain attribute. Read it with shared_database_of().
+RegisteredClinics.shared_database_of = column_property(
+    select(Dso.id).where(Dso.id == RegisteredClinics.dso_id, Dso.shares_practice_database.is_(True))
+    .correlate_except(Dso).scalar_subquery(), expire_on_flush=False)
+
+
+def shared_database_of(clinic) -> "uuid.UUID | None":
+    """RegisteredClinics.shared_database_of as read with the clinic, never querying: None for a
+    clinic not read from the database (one just made)."""
+    state = sa_inspect(clinic, raiseerr=False)
+    if state is None:  # not a mapped object (a test's stand-in)
+        return getattr(clinic, "shared_database_of", None)
+    return state.dict.get("shared_database_of")
+
+
 class ClinicIntegrations(Base, Autoid):
     """One of a clinic's connections: its dental system (kind "practice") or its CRM ("crm").
 
@@ -280,9 +306,12 @@ class ClinicIntegrations(Base, Autoid):
     name, each encrypted on its own (services.clinic_connections lists the names). Saved keys
     are never sent back: the settings page shows only who changed them and when.
 
-    The webhook secret is the CRM's: its workflow sends it with every webhook. After a
-    rotation the previous one keeps working until previous_secret_until, or until the CRM
-    first sends the new one (services.clinic_settings).
+    The webhook secret is the CRM's: its workflow sends it with every webhook. Only the
+    current one works: a rotation stops the old one at once (services.clinic_settings).
+
+    The dental system's own changes (services.practice_changes) use the practice row only: the
+    computer that sends them, typed by the clinic; when the clinic's first load finished (nothing
+    is sent before, owner 2026-12-08); and what FumiSync last saw of the sending.
     """
     __tablename__ = "clinic_integrations"
     clinic_id: Mapped[uuid.UUID] = mapped_column(
@@ -292,14 +321,26 @@ class ClinicIntegrations(Base, Autoid):
     credentials: Mapped[dict[str, str]] = mapped_column(JSON, nullable=False)
     account_ref: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # GoHighLevel's location id
     webhook_secret: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-    previous_webhook_secret: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-    previous_secret_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     keys_changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     keys_changed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     secret_changed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     secret_changed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    computer_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # sends the dental system's changes
+    first_load_done_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    changes_connected_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    changes_problem: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    changes_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_change_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The dental system owes its changes from this moment: what FumiSync sets up starts here. The
+    # first load's end, then each time the system confirms it sends; cleared by a deliberate stop.
+    changes_owed_from: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Switched back on (owner, 2026-12-09): the dental system sends again every change since this
+    # moment, when the clinic was switched off. What it sent while the clinic was off was turned
+    # away, so whatever sending is there is stopped first and made again from here
+    # (practice_changes.connect). Cleared once the system confirms it.
+    changes_resend_from: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     clinic = relationship("RegisteredClinics", back_populates="integrations")
 
@@ -307,6 +348,76 @@ class ClinicIntegrations(Base, Autoid):
         UniqueConstraint("clinic_id", "kind", name="uq_clinic_integration_kind"),
     )
 
+
+
+class DsoPracticeFeed(Base, Autoid):
+    """A DSO's shared dental-system database, sending its changes once for all its clinics
+    (services.shared_practice_changes; owner, 2026-12-08).
+
+    The computer that sends them is the DSO's, typed once. Each clinic keeps its own keys: the
+    sending is set up with one clinic's (sender_clinic_id), and moved to another's when that
+    clinic is switched off or its keys change. Each change goes to the clinic its clinic number
+    names, once that clinic's first load is finished. The rest mirrors a clinic's own sending
+    (clinic_integrations): its state, and where changes are owed from.
+    """
+    __tablename__ = "dso_practice_feeds"
+    dso_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("Dsos.id", ondelete="CASCADE"), nullable=False)
+    provider: Mapped[str] = mapped_column(String, nullable=False)  # the dental system, e.g. "opendental"
+    computer_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    sender_clinic_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="SET NULL"), nullable=True)
+    changes_connected_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    changes_problem: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    changes_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_change_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    changes_owed_from: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("dso_id", name="uq_dso_practice_feed"),
+    )
+
+
+class PracticeSendingCleanup(Base, Autoid):
+    """What a clinic's old dental-system keys set up, still to be stopped with them
+    (services.practice_cleanups; Codex review, 2026-12-09).
+
+    Written in the same commit as the new keys, and removed once the stop is done: should the
+    dental system be down when the keys change, the old keys are still here to stop it later.
+    Only those keys can: a sending belongs to the key that made it.
+    """
+    __tablename__ = "practice_sending_cleanups"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False, index=True)
+    url: Mapped[str] = mapped_column(Text, nullable=False)  # where the old keys' sending delivers
+    keys: Mapped[str] = mapped_column(Text, nullable=False)  # the old keys, encrypted (encrypt_json_secret)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    next_try_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)  # None: now
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class ClinicFirstLoad(Base, Autoid):
+    """A clinic's start (services.first_load; owner, 2026-12-09): its keys are tested first, then
+    its dental system's appointments of the coming 60 days are copied to its CRM, then the
+    dental system sends its changes.
+
+    Saved with the clinic, in the same commit: should the worker's job be lost, the sweep finds
+    it. stage: testing_keys (test_at: when), keys_wrong (a system said a key is not correct: new
+    keys start it again), loading (read_at: when the appointments were read), done.
+    """
+    __tablename__ = "clinic_first_loads"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False, unique=True)
+    stage: Mapped[str] = mapped_column(String, nullable=False, default="testing_keys", server_default="testing_keys")
+    test_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Since when no test could be made (a system did not answer): the clinic is told after an hour.
+    untested_since: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    problem: Mapped[Optional[str]] = mapped_column(Text, nullable=True)  # what holds it, as told to the clinic
+    read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    appointments: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # read in its days
+    queued: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # of those, joined the clinic's line
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
 class Patients(Base, Autoid):
@@ -349,6 +460,9 @@ class Appointments(Base, Autoid):
     # Keyed hash of the CRM note last written to OpenDental (never the text itself), so a
     # changed note is sent, and an unchanged one is not sent again.
     note_hash: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # Why a Broken appointment broke, as the dental system said: "no_show" or "cancelled"
+    # (app.domain.appointment_status); None when it did not say, or the appointment is not Broken.
+    broken_kind: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     clinic_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
     pat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("patients.id", ondelete="CASCADE"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
@@ -365,6 +479,11 @@ class InboundEvent(Base, Autoid):
     __tablename__ = "inbound_events"
 
     clinic_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True),ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    # Where the change came from: "crm" (a CRM webhook, for the dental system) or "practice"
+    # (the dental system's webhook, for the CRM); the kinds of clinic_connections.
+    origin: Mapped[str] = mapped_column(String, nullable=False, default="crm", server_default="crm")
+    # The clinic's CRM. A CRM event's payload is in this CRM's shape; a dental-system event's
+    # is in the clinic's dental system's (its practice connection's provider).
     crm_type: Mapped[str] = mapped_column(String, nullable=False)
     event_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     contact_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
@@ -392,6 +511,12 @@ class InboundEvent(Base, Autoid):
     # The open problem keeping this event from OpenDental, while it needs attention.
     alert_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("sync_alerts.id", ondelete="SET NULL"), nullable=True)
+    # When our team resent it from the dead queue (tools.sync_line replay). A resent change is
+    # bulk work: its calls to the dental system wait for turns no live change wants.
+    replayed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # One of the clinic's first-load appointments (services.first_load), not a change: the line
+    # takes it after the clinic's live changes, as bulk work, with the CRM's automations off.
+    first_load: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
 
     __table_args__ = (
     Index(
@@ -434,18 +559,30 @@ class SyncAlert(Base, Autoid):
 
 
 class UserNotification(Base, Autoid):
-    """An in-app notification of a sync alert for one team member."""
+    """An in-app notification (the bell) for one person: a clinic's sync alert (alert_id), or a
+    notice (kind, message) about a clinic (clinic_id), e.g. that its DSO switched it off, or about
+    a DSO's own wallet (dso_id, no clinic), e.g. that it was topped up. A notice with dso_id was
+    sent to the DSO's team, one without to the clinic's own (services.notification_service shows
+    each only while its reader is on that team)."""
     __tablename__ = "user_notifications"
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
-    alert_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sync_alerts.id", ondelete="CASCADE"), nullable=False)
+    alert_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sync_alerts.id", ondelete="CASCADE"), nullable=True)
+    kind: Mapped[str] = mapped_column(String, nullable=False, default="sync_alert", server_default="sync_alert")
+    clinic_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=True, index=True)
+    dso_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("Dsos.id", ondelete="CASCADE"), nullable=True, index=True)
+    message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("user_id", "alert_id", name="uq_user_notification_alert"),
+        CheckConstraint("alert_id IS NOT NULL OR ((clinic_id IS NOT NULL OR dso_id IS NOT NULL) "
+                        "AND message IS NOT NULL)", name="ck_user_notification_about"),
         Index("ix_user_notifications_user_created", "user_id", "created_at"),
     )
 
@@ -472,6 +609,69 @@ class AlertEmail(Base, Autoid):
         Index("ix_alert_emails_due", "next_attempt_at", postgresql_where=text("next_attempt_at IS NOT NULL")),
     )
 
+
+
+class PendingSignup(Base, Autoid):
+    """A sign-up waiting for its email code (owner, 2026-12-08: no code, no account). It becomes
+    a user only when the code is entered (services.signup); until then it is nobody. After a day
+    it no longer counts, so the email is free again for whoever proves it is theirs (a Google
+    sign-up does at once)."""
+    __tablename__ = "pending_signups"
+
+    email: Mapped[str] = mapped_column(String, nullable=False, unique=True)
+    full_name: Mapped[str] = mapped_column(String, nullable=False)
+    password: Mapped[str] = mapped_column(String, nullable=False)  # its bcrypt hash, as users.password
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
+class EmailCode(Base, Autoid):
+    """The 6-digit code last emailed to an address for one purpose ("signup", "password_reset"),
+    and how many went out this hour: one row per address and purpose (services.email_codes).
+    Only a keyed hash of the code is kept, and only until it is used or dies."""
+    __tablename__ = "email_codes"
+
+    purpose: Mapped[str] = mapped_column(String, nullable=False)
+    email: Mapped[str] = mapped_column(String, nullable=False)
+    code_hash: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # None once used or dead
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    wrong_tries: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Emails sent in the hour that began at window_started_at, and when the last one went.
+    sends: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    window_started_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (UniqueConstraint("purpose", "email", name="uq_email_code_purpose_email"),)
+
+
+class OutboundEmail(Base, Autoid):
+    """One email to one person about their account or team (a sign-up code, an invite, a new
+    clinic): an outbox row, saved with what it is about and sent by the worker
+    (services.account_emails), never by the API."""
+    __tablename__ = "outbound_emails"
+
+    to_email: Mapped[str] = mapped_column(String, nullable=False)
+    kind: Mapped[str] = mapped_column(String, nullable=False)  # which message (app.emails.messages)
+    # What fills the message in, encrypted: it can hold a code or an invite link. Emptied once
+    # the email is sent, replaced or dropped.
+    data: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # A newer email to the same person with the same key replaces this one while it waits.
+    replace_key: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # Not sent by then (a code that no longer works, an invite that ran out): dropped.
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # When it is next tried; None once it is sent, replaced, dropped or given up.
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+
+    __table_args__ = (
+        Index("ix_outbound_emails_due", "next_attempt_at", postgresql_where=text("next_attempt_at IS NOT NULL")),
+        Index("ix_outbound_emails_waiting", "to_email", "replace_key",
+              postgresql_where=text("next_attempt_at IS NOT NULL")),
+    )
 
 
 class Audit_logs(Base, Autoid):
@@ -985,6 +1185,12 @@ class WalletTransfer(Base, Autoid):
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
+    # A transfer ToroForge never answered (owner, 2026-12-09): when the worker next asks ToroForge
+    # whether the money moved, and when our team (and the DSO) were told it needs a person
+    # (services.billing.transfer_confirmation). Empty for a transfer ToroForge answered.
+    next_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    person_told_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
 
 
 
@@ -1004,6 +1210,19 @@ class PaymentTransaction(Base, Autoid):
     purpose: Mapped[str] = mapped_column(String, nullable=False, index=True)
 
     amount_minor: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    # FumiSync's fee, paid by the customer on top of amount_minor (owner, 2026-12-09;
+    # services.billing.funding_fees). 0 for a top-up with no fee, and for every one before.
+    fee_minor: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
+
+    # Who started it: they get its receipt by email (services.billing.funding_receipts). None for
+    # top-ups started before receipts (f4a100000017), and once that person's account is deleted.
+    started_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+
+    # ToroForge's processing fee, as its payment record reports it (TX_Fee), paid by the customer on
+    # its payment page. The receipt adds it to show the total paid. None when ToroForge reported none.
+    provider_fee_minor: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
 
     currency: Mapped[str] = mapped_column(String, nullable=False, default="USD", server_default="USD")
 

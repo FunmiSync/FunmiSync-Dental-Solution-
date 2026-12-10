@@ -4,19 +4,16 @@ Each connection keeps its provider's private values in credentials, by name, eac
 on its own. The names are listed here, per provider: a new provider adds its names, the
 table stays as it is. Nothing here calls a provider.
 
-The CRM's connection also keeps the webhook secret. After a rotation the previous secret
-works for PREVIOUS_SECRET_WORKS (or until the CRM first sends the new one), so the clinic
-has time to paste the new one into its CRM workflow.
+The CRM's connection also keeps the webhook secret: only the current one works, so a
+rotation stops the old one at once (services.clinic_settings.rotate_webhook_secret).
 """
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta
 from uuid import UUID
 
 from app.models.entities import ClinicIntegrations, RegisteredClinics
 from app.security.encryption import decode_secret, encrypt_secret
-from app.services.clinic_health import as_utc
 
 PRACTICE = "practice"
 CRM = "crm"
@@ -29,7 +26,10 @@ CREDENTIAL_NAMES = {
     "ghl": ("api_key", "calendar_id"),
 }
 
-PREVIOUS_SECRET_WORKS = timedelta(hours=24)
+# The dental system of a clinic registered before clinics chose theirs: the code before
+# clinic_integrations connected to OpenDental only. A clinic it registered after that table's
+# migration has no connection yet (connection_for); every other clinic's is the one it chose.
+OLD_CLINICS_DENTAL_SYSTEM = "opendental"
 
 
 def encrypted(values: dict[str, str]) -> dict[str, str]:
@@ -60,11 +60,12 @@ def new_webhook_secret() -> str:
     return secrets.token_urlsafe(32)
 
 
-def new_connections(*, crm_type: str, developer_key: str, customer_key: str, crm_api_key: str,
+def new_connections(*, crm_type: str, emr_type: str, developer_key: str, customer_key: str, crm_api_key: str,
                     location_id: str, calendar_id: str, by: UUID | None) -> list[ClinicIntegrations]:
-    """A new clinic's two connections, with its first webhook secret."""
+    """A new clinic's two connections, to the dental system and the CRM it chose, with its
+    first webhook secret."""
     return [
-        ClinicIntegrations(kind=PRACTICE, provider="opendental",
+        ClinicIntegrations(kind=PRACTICE, provider=emr_type.strip().lower(),
                            credentials=encrypted({"developer_key": developer_key, "customer_key": customer_key}),
                            keys_changed_by=by),
         ClinicIntegrations(kind=CRM, provider=crm_type.strip().lower(),
@@ -80,33 +81,7 @@ def connection_for(clinic: RegisteredClinics, kind: str) -> ClinicIntegrations:
     connections from the settings page."""
     connection = clinic.connection(kind)
     if connection is None:
-        provider = "opendental" if kind == PRACTICE else (clinic.crm_type or "").strip().lower()
+        provider = OLD_CLINICS_DENTAL_SYSTEM if kind == PRACTICE else (clinic.crm_type or "").strip().lower()
         connection = ClinicIntegrations(kind=kind, provider=provider, credentials={})
         clinic.integrations.append(connection)
     return connection
-
-
-def webhook_secrets_now(connection: ClinicIntegrations | None, now: datetime) -> list[str | None]:
-    """The secrets a webhook may carry now: the current one first (None if it cannot be read),
-    then the previous one while it still works."""
-    if connection is None or not connection.webhook_secret:
-        return []
-    current = _readable(connection.webhook_secret)
-    previous = None
-    if connection.previous_webhook_secret and previous_secret_works(connection, now):
-        previous = _readable(connection.previous_webhook_secret)
-    return [current] + ([previous] if previous else [])
-
-
-def previous_secret_works(connection: ClinicIntegrations, now: datetime) -> bool:
-    until = connection.previous_secret_until
-    if until is None or not connection.previous_webhook_secret:
-        return False
-    return now < as_utc(until)
-
-
-def _readable(value: str) -> str | None:
-    try:
-        return decode_secret(value)
-    except Exception:
-        return None

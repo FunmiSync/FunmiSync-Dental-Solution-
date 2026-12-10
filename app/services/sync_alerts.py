@@ -120,6 +120,21 @@ async def resolve_codes(db, clinic: RegisteredClinics, codes) -> None:
         await resolve_alert(db, clinic, alert)
 
 
+async def resolve_code_while(db, clinic: RegisteredClinics, code: str, still_true) -> bool:
+    """Close the clinic's open alert of this kind only if still_true (an SQL condition) holds:
+    checked and closed in one statement, so nothing can change in between. Commits when it
+    closes one, and says whether it did. For tell_team's alerts, which email nobody: no alert
+    email is cancelled here."""
+    closed = await db.execute(update(SyncAlert).where(
+        SyncAlert.clinic_id == clinic.id, SyncAlert.code == code, SyncAlert.resolved_at.is_(None), still_true)
+        .values(resolved_at=_now()))
+    if not closed.rowcount:
+        return False
+    await db.commit()
+    await _changed(clinic)
+    return True
+
+
 async def open_clinic_alerts(db, clinic_ids) -> dict:
     """For the DSO clinic list: {clinic_id: (number of open clinic alerts, oldest message)}."""
     if not clinic_ids:
@@ -145,6 +160,23 @@ async def _open_alert(db, clinic_id, code, subject) -> SyncAlert | None:
     return await db.scalar(select(SyncAlert).where(
         SyncAlert.clinic_id == clinic_id, SyncAlert.code == code, SyncAlert.subject_key == subject,
         SyncAlert.resolved_at.is_(None)).limit(1).execution_options(populate_existing=True))
+
+
+async def tell_team(db, clinic: RegisteredClinics, *, code: str, message: str) -> SyncAlert:
+    """A clinic alert for something a team member just did that the rest must act on (a new
+    webhook secret to paste into the CRM): every team member is notified in the app; nobody is
+    emailed, as the person who did it already knows. An open alert of this kind is closed
+    first, as it is about something now out of date, so each one reaches everyone again.
+
+    Added to the caller's transaction; the caller commits, so the alert is saved with the
+    change it is about, or not at all."""
+    await db.execute(update(SyncAlert).where(
+        SyncAlert.clinic_id == clinic.id, SyncAlert.code == code, SyncAlert.resolved_at.is_(None))
+        .values(resolved_at=_now()))
+    alert = SyncAlert(id=uuid4(), clinic_id=clinic.id, audience=CLINIC, code=code, message=message)
+    db.add(alert)
+    await _notify_team(db, clinic, alert)
+    return alert
 
 
 async def clinic_team(db, clinic: RegisteredClinics) -> list[Users]:

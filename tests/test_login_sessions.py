@@ -30,7 +30,7 @@ class LogoutTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db, self.engine = await local_session()
         self.addAsyncCleanup(close_local_session, self.db, self.engine)
-        self.user = Users(id=uuid4(), username="Tola", email="tola@example.com", password="x", is_active=True,
+        self.user = Users(id=uuid4(), full_name="Tola", email="tola@example.com", password="x", is_active=True,
                           token_version=1, refresh_jti="jti")
         self.db.add(self.user)
         await self.db.commit()

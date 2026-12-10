@@ -96,10 +96,13 @@ class AppointmentSyncLogService:
         return bool(await self.db.scalar(select(exists().where(AppointmentSyncLog.change_key == change_key))))
 
     async def _latest_log(self, data: SyncLogInput) -> AppointmentSyncLog | None:
-        # Only asked when this change was seen before (a resend, or the same change again).
+        # Only asked when this change was seen before (a resend, or the same change again). A
+        # dental-system change may not have a CRM appointment yet: its appointment is its AptNum.
+        same_appointment = (AppointmentSyncLog.apt_num == data.apt_num if data.direction == SyncDirection.OD_TO_CRM
+                            else AppointmentSyncLog.event_id == data.event_id)
         return await self.db.scalar(
             select(AppointmentSyncLog)
-            .where(AppointmentSyncLog.clinic_id == data.clinic_id, AppointmentSyncLog.event_id == data.event_id,
+            .where(AppointmentSyncLog.clinic_id == data.clinic_id, same_appointment,
                    AppointmentSyncLog.direction == data.direction)
             .order_by(AppointmentSyncLog.started_at.desc(), AppointmentSyncLog.id.desc()).limit(1))
 
@@ -215,7 +218,7 @@ class AppointmentSyncLogService:
     
 
 
-    async def mark_success(self, sync_log: AppointmentSyncLog, *, reason: str ="Sync completed successfully", appointment_id : Optional[uuid.UUID]= None,  operation: str, pat_id: Optional[uuid.UUID]= None, apt_num: Optional[int]= None) -> AppointmentSyncLog:
+    async def mark_success(self, sync_log: AppointmentSyncLog, *, reason: str ="Sync completed successfully", appointment_id : Optional[uuid.UUID]= None,  operation: str, pat_id: Optional[uuid.UUID]= None, apt_num: Optional[int]= None, billable: bool = True) -> AppointmentSyncLog:
         if await self._keeps_success(sync_log):
             return sync_log  # the first success is the one counted (a resend finds nothing to change)
         sync_log.sync_status = SyncStatus.PROCESSED
@@ -226,8 +229,8 @@ class AppointmentSyncLogService:
         sync_log.pat_id = pat_id or sync_log.pat_id
         sync_log.apt_num = apt_num or sync_log.apt_num
         sync_log.failure_source = SyncFailureSource.NONE
-        sync_log.counts_toward_usage = True
-        sync_log.is_billable = True
+        sync_log.counts_toward_usage = billable
+        sync_log.is_billable = billable
         
         await self.db.commit()
         await self.db.refresh(sync_log)

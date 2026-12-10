@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, cast
 from uuid import UUID
 
 from sqlalchemy import select
@@ -22,8 +22,10 @@ from app.domain.errors import IncompleteAnswer
 from app.infrastructure.providers.toroforge.exceptions import ToroForgeValidationError
 from app.models.entities import (
     Appointments, ExternalOperation, Patients, PaymentTransaction, RegisteredClinics, Wallet, WalletTransfer,
+    WalletTransferStatus,
 )
 from app.security.encryption import decode_json_secret
+from app.services.billing.funding_fees import amounts_toroforge_may_report
 from app.services.billing.money import coerce_amount_decimal, to_amount_minor
 from app.services.billing_service import money_amount_string
 from app.services.clinic_time import zone
@@ -258,6 +260,10 @@ class ProviderChecks:
         return await self.transfer_on_toronet(item, transfer)
 
     async def transfer_on_toronet(self, item, transfer: WalletTransfer | None) -> Finding:
+        """Did the money move? The treasury's own history on Toronet says (owner, 2026-12-09): one
+        line from the treasury to this clinic, of this amount, since it was sent, whose id no other
+        transfer of ours holds. Its TX_ID is then reused. "Not sent" takes two proofs: no such line
+        after an hour, and the treasury's balance on Toronet still holding the money."""
         sender = await self.db.get(Wallet, transfer.from_wallet_id) if transfer else None
         receiver = await self.db.get(Wallet, transfer.to_wallet_id) if transfer else None
         if not (sender and receiver and sender.external_wallet_address and receiver.external_wallet_address):
@@ -266,6 +272,55 @@ class ProviderChecks:
         since = as_utc(transfer.created_at) - CLOCK_SKEW
 
         records = await self.transfers.get_dollar_transactions(address=sender_address, count=TRANSFER_HISTORY_SIZE)
+        seen = await self.seen_on_toronet(records, transfer, sender_address, receiver_address)
+        if isinstance(seen, Finding):
+            return seen
+        to_receiver, matches = seen
+
+        amount = money(transfer.amount_minor, transfer.currency)
+        if len(matches) == 1:
+            return Finding(HAPPENED, f"Toronet shows {amount} from {sender_address} to {receiver_address}: {matches[0]}",
+                           {"TX_ID": matches[0]})
+        if matches:
+            return Finding(UNCLEAR, f"Toronet shows {len(matches)} transfers of {amount} to this clinic; a person must pick one")
+        if to_receiver:
+            return Finding(UNCLEAR, "Toronet shows a transfer to this clinic with a different amount or an already used id")
+        if not history_reaches_back(records, since):
+            return Finding(UNCLEAR, "The treasury has too many recent transactions to be sure; a person must check")
+        evidence = f"No transfer from {sender_address} to {receiver_address} on Toronet since {since:%Y-%m-%d %H:%M} UTC"
+        if item.age < NOT_DONE_AFTER:
+            return Finding(WAITING, f"{evidence} so far; it is closed as not sent once it is an hour old and the "
+                                    "treasury's balance shows the money is still there")
+        return await self.treasury_still_holds(transfer, sender, records, evidence)
+
+    async def late_arrival(self, transfer: WalletTransfer) -> Finding:
+        """A transfer closed as not sent, still watched for a day: does Toronet show it made after
+        all? HAPPENED with its TX_ID for one line nobody else holds; UNCLEAR for several; NOT_DONE
+        while there is none."""
+        sender = await self.db.get(Wallet, transfer.from_wallet_id)
+        receiver = await self.db.get(Wallet, transfer.to_wallet_id)
+        if not (sender and receiver and sender.external_wallet_address and receiver.external_wallet_address):
+            return Finding(UNCLEAR, "The transfer or its wallet addresses are missing")
+        sender_address, receiver_address = sender.external_wallet_address, receiver.external_wallet_address
+        records = await self.transfers.get_dollar_transactions(address=sender_address, count=TRANSFER_HISTORY_SIZE)
+        seen = await self.seen_on_toronet(records, transfer, sender_address, receiver_address)
+        if isinstance(seen, Finding):
+            return seen
+        matches = seen[1]
+        amount = money(transfer.amount_minor, transfer.currency)
+        if len(matches) == 1:
+            return Finding(HAPPENED, f"Toronet now shows {amount} from {sender_address} to {receiver_address}: "
+                                     f"{matches[0]}", {"TX_ID": matches[0]})
+        if matches:
+            return Finding(UNCLEAR, f"Toronet now shows {len(matches)} transfers of {amount} to this clinic")
+        return Finding(NOT_DONE, "Still no such transfer on Toronet")
+
+    async def seen_on_toronet(self, records: list[dict], transfer: WalletTransfer, sender_address: str,
+                              receiver_address: str):
+        """(the lines from the treasury to this receiver since the transfer was sent, the ids of those
+        of its amount that no other transfer of ours holds), or an unclear Finding when a line to
+        this receiver has no readable time."""
+        since = as_utc(transfer.created_at) - CLOCK_SKEW
         to_receiver = []
         for record in records:
             if not (same_address(record.get("EV_From"), sender_address) and same_address(record.get("EV_To"), receiver_address)):
@@ -278,23 +333,43 @@ class ProviderChecks:
 
         hashes = [str(record.get("EV_Hash") or "").strip() for record in to_receiver]
         claimed = set((await self.db.scalars(select(WalletTransfer.external_transaction_id).where(
+            WalletTransfer.id != transfer.id,
             WalletTransfer.external_transaction_id.in_([value for value in hashes if value])))).all())
         matches = [value for record, value in zip(to_receiver, hashes)
                    if value and value not in claimed
                    and amount_minor_or_none(record.get("EV_Value"), transfer.currency) == transfer.amount_minor]
+        return to_receiver, matches
 
-        amount = money(transfer.amount_minor, transfer.currency)
-        if len(matches) == 1:
-            return Finding(HAPPENED, f"Toronet shows {amount} from {sender_address} to {receiver_address}: {matches[0]}",
-                           {"TX_ID": matches[0]})
-        if matches:
-            return Finding(UNCLEAR, f"Toronet shows {len(matches)} transfers of {amount} to this clinic; a person must pick one")
-        if to_receiver:
-            return Finding(UNCLEAR, "Toronet shows a transfer to this clinic with a different amount or an already used id")
-        if not history_reaches_back(records, since):
-            return Finding(UNCLEAR, "The treasury has too many recent transactions to be sure; a person must check")
-        return not_done_or_wait(item.age, f"No transfer from {sender_address} to {receiver_address} on Toronet "
-                                          f"since {since:%Y-%m-%d %H:%M} UTC")
+    async def treasury_still_holds(self, transfer: WalletTransfer, sender: Wallet, records: list[dict],
+                                   evidence: str) -> Finding:
+        """The second proof of "not sent": Toronet's balance for the treasury is what our records
+        say it holds with this transfer not made. Our balance only changes when a transfer or a
+        deposit is confirmed, so the treasury's other transfers still waiting are taken out when
+        Toronet shows them made. Anything else is for a person: we never guess about money."""
+        sender_address = cast(str, sender.external_wallet_address)
+        balance = amount_minor_or_none(await self.transfers.get_dollar_balance(address=sender_address),
+                                       transfer.currency)
+        if balance is None:
+            return Finding(UNCLEAR, f"{evidence}, and ToroForge gave no readable balance for the treasury")
+        others = (await self.db.scalars(select(WalletTransfer).where(
+            WalletTransfer.from_wallet_id == sender.id, WalletTransfer.id != transfer.id,
+            WalletTransfer.status == WalletTransferStatus.PENDING))).all()
+        moved = 0
+        for other in others:
+            receiver = await self.db.get(Wallet, other.to_wallet_id)
+            seen = (await self.seen_on_toronet(records, other, sender_address, receiver.external_wallet_address)
+                    if receiver is not None and receiver.external_wallet_address else None)
+            if (seen is None or isinstance(seen, Finding) or len(seen[1]) > 1
+                    or not history_reaches_back(records, as_utc(other.created_at) - CLOCK_SKEW)):
+                return Finding(UNCLEAR, f"{evidence}, and another transfer from the treasury is still being confirmed: "
+                                        "a person must check its balance")
+            moved += other.amount_minor if seen[1] else 0
+        expected = sender.cached_balance_minor - moved
+        if balance == expected:
+            return Finding(NOT_DONE, f"{evidence}, and Toronet shows the treasury still holds it: "
+                                     f"{money(balance, transfer.currency)}, as our records expect")
+        return Finding(UNCLEAR, f"{evidence}, but Toronet shows the treasury holds {money(balance, transfer.currency)}, "
+                                f"not the {money(expected, transfer.currency)} our records expect: a person must check")
 
     async def funding_start(self, item, payment: PaymentTransaction | None) -> Finding:
         wallet = await self.db.get(Wallet, payment.wallet_id) if payment else None
@@ -311,7 +386,7 @@ class ProviderChecks:
         same = [record for record in records
                 if same_address(record.get("TX_Address"), address)
                 and str(record.get("TX_Currency") or "").strip().upper() == currency
-                and amount_minor_or_none(record.get("TX_Amount"), currency) == payment.amount_minor
+                and amount_minor_or_none(record.get("TX_Amount"), currency) in amounts_toroforge_may_report(payment)
                 and str(record.get("TX_ID") or "").strip()]
         txids = [str(record["TX_ID"]).strip() for record in same]
         linked = set((await self.db.scalars(select(PaymentTransaction.external_payment_id).where(

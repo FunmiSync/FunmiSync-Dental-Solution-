@@ -9,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.infrastructure.providers.toroforge.exceptions import ToroForgeError, ToroForgeValidationError
 from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
 from app.models.entities import LedgerDirection, LedgerEntryType, LedgerStatus, PaymentProvider, PaymentTransaction, PaymentTransactionStatus, Wallet, WalletLedgerEntry, WalletStatus
+from app.infrastructure import line_queue
+from app.services.billing import funding_receipts
+from app.services.billing.funding_fees import amounts_toroforge_may_report, funding_fee
 from app.services.billing.money import coerce_amount_decimal, to_amount_minor, to_provider_amount_string, extract_address_balance_minor
 
 logger = logging.getLogger(__name__)
@@ -92,6 +95,10 @@ class ToroForgeFundingService:
         if normalized_currency != wallet.currency.strip().upper() or normalized_currency not in {"USD", "NGN"}:
             raise ToroForgeValidationError("Funding currency must match the wallet and support verification")
 
+        # FumiSync's fee, paid on top; ToroForge collects it with the payment (funding_fees).
+        fee = funding_fee(payment_type=normalized_payment_type, amount_minor=amount_minor,
+                          currency=normalized_currency)
+
         
         idempotency_key = f"funding:{wallet_id}:{hash_lookup(request_id)}"
         ledger_idempotency_key = f"funding-ledger:{wallet_id}:{hash_lookup(request_id)}"
@@ -146,6 +153,7 @@ class ToroForgeFundingService:
                 "status": existing_payment.status.value,
                 "external_payment_id": existing_payment.external_payment_id,
                 "provider_response": self.extract_provider_response(existing_details),
+                **self.amounts(existing_payment),
             }
 
         unresolved = await self.db.scalar(select(PaymentTransaction).filter(
@@ -165,6 +173,8 @@ class ToroForgeFundingService:
             provider= PaymentProvider.TOROFORGE,
             purpose="wallet_funding",
             amount_minor = amount_minor,
+            fee_minor = fee.fee_minor,
+            started_by_user_id = started_by.user_id,  # who gets the receipt (funding_receipts)
             currency = normalized_currency,
             external_payment_id = None,
             status = PaymentTransactionStatus.PENDING,
@@ -177,6 +187,7 @@ class ToroForgeFundingService:
                 "wallet_address": wallet.external_wallet_address,
                 "payment_type": normalized_payment_type,
                 "provider_amount": provider_amount,
+                "commission_rate": fee.commission_rate,
             },
             succeeded_at = None,
             failed_at = None
@@ -242,6 +253,7 @@ class ToroForgeFundingService:
                 success_url=success_url,
                 cancel_url=cancel_url,
                 payment_type=normalized_payment_type,
+                commission_rate=fee.commission_rate,
                 payer_name=payer_name,
                 payer_address=payer_address,
                 payer_city=payer_city,
@@ -319,8 +331,9 @@ class ToroForgeFundingService:
 
 
         label = await wallet_label(self.db, wallet)
+        plus_fee = f", plus a {money(fee.fee_minor, payment.currency)} fee" if fee.fee_minor else ""
         record_event(self.db, by=started_by, action="funding_started", category="money",
-                     summary=f"Started adding {money(payment.amount_minor, payment.currency)} to {label}",
+                     summary=f"Started adding {money(payment.amount_minor, payment.currency)} to {label}{plus_fee}",
                      target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
 
         await self.commit_and_refresh(
@@ -350,7 +363,7 @@ class ToroForgeFundingService:
             "status": payment.status.value,
             "external_payment_id": external_payment_id,
             "provider_response": provider_response,
-            "amount_minor": amount_minor
+            **self.amounts(payment),
         }
 
 
@@ -478,7 +491,7 @@ class ToroForgeFundingService:
                 amount = self.extract_record_amount_minor(record=record, currency=expected_currency)
             except ToroForgeValidationError:
                 continue
-            if amount != payment.amount_minor:
+            if amount not in amounts_toroforge_may_report(payment):
                 continue
             return record
         return None
@@ -590,6 +603,8 @@ class ToroForgeFundingService:
             payment.failure_reason = None
             payment.failed_at = None
             payment.succeeded_at = succeeded_at
+            # ToroForge's processing fee, paid on its payment page: the receipt's total includes it.
+            payment.provider_fee_minor = funding_receipts.reported_fee_minor(record, payment.currency)
             payment.details = {
                 **(payment.details or {}),
                 "stage": "provider_verified_success",
@@ -613,6 +628,8 @@ class ToroForgeFundingService:
             record_event(self.db, by=by, action="funding_succeeded", category="money",
                          summary=f"{money(payment.amount_minor, payment.currency)} added to {label}",
                          target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
+            # The payer's receipt and the team's notices, saved with the money (never stopping it).
+            receipt_queued = await funding_receipts.tell(self.db, payment=payment, wallet=wallet)
 
             await self.commit_and_refresh(
                 payment,
@@ -621,6 +638,8 @@ class ToroForgeFundingService:
                 action="posting verified funding credit",
                 log_ctx=log_ctx,
             )
+            if receipt_queued:
+                await line_queue.ring_account_emails()
 
             logger.info(
                 "ToroForge funding success reconciliation completed",
@@ -792,6 +811,11 @@ class ToroForgeFundingService:
             raise ToroForgeError(f"Database error while {action}") from exc
         
     
+
+    def amounts(self, payment: PaymentTransaction) -> dict[str, int]:
+        """The top-up and our fee on top. No total: ToroForge adds its own fee at checkout."""
+        return {"amount_minor": payment.amount_minor, "fee_minor": payment.fee_minor or 0}
+
 
     def build_funding_idempotency_key(
             self,

@@ -4,6 +4,7 @@ built for its page only, and the sync-log totals in one query.
 In-memory SQLite and an in-memory stand-in for Redis; no PostgreSQL, Redis or provider access.
 """
 import asyncio
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 import unittest
 from unittest.mock import patch
@@ -121,6 +122,101 @@ class Builds:
         if self.fail_first and self.runs == 1:
             raise RuntimeError("the database went away")
         return {"value": self.value, "run": self.runs}
+
+
+class BillingAndTeamPagesTests(unittest.IsolatedAsyncioTestCase):
+    """Codex review #5, 2026-12-09: these pages cached with a plain read and write, so a page built
+    before a change (a wallet created, a member added) was put back after its invalidation and
+    shown for five minutes. They are versioned now, like the dashboards above."""
+
+    def setUp(self):
+        self.redis = FakeRedis()
+        patcher = patch.object(versioned, "async_redis", self.redis)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def raced(self, read, builder_path, invalidate, before, after):
+        """Codex's case: a page starts building, the change is saved and invalidated meanwhile,
+        then the slow build finishes. The next read must show the change."""
+        values = iter([before, after])
+        gate = asyncio.Event()
+
+        async def build(*_args, **_kwargs):
+            value = next(values)
+            if value is before:
+                await gate.wait()
+            return SimpleNamespace(model_dump=lambda mode: value)
+        with patch(builder_path, build):
+            slow = asyncio.create_task(read())
+            await asyncio.sleep(0.01)
+            await invalidate()
+            gate.set()
+            await slow
+            return await read()
+
+    async def test_a_team_page_built_before_a_member_joined_is_not_shown_after(self):
+        from app.infrastructure.cache import team_member_cache
+        from app.services import team_member_service
+        clinic, dso = uuid4(), uuid4()
+        two = {"generated_at": NOW.isoformat(), "active_count": 2, "items": []}
+        three = {**two, "active_count": 3}
+        page = await self.raced(lambda: team_member_service.build_clinic_team_members_cached(None, clinic_id=clinic),
+                                "app.services.team_member_service._build_team_members",
+                                lambda: team_member_cache.invalidate_clinic_team_members_cache(clinic_id=clinic),
+                                two, three)
+        self.assertEqual(page.active_count, 3)
+        page = await self.raced(lambda: team_member_service.build_dso_team_members_cached(None, dso_id=dso),
+                                "app.services.team_member_service._build_team_members",
+                                lambda: team_member_cache.invalidate_dso_team_members_cache(dso_id=dso),
+                                two, three)
+        self.assertEqual(page.active_count, 3)
+
+    async def test_a_billing_page_built_before_a_wallet_was_made_is_not_shown_after(self):
+        from app.infrastructure.cache import toroforge_billing_cache
+        from app.services import billing_service
+        clinic, dso = uuid4(), uuid4()
+        with patch.object(billing_service, "toroforge_clinic_billing_out", lambda **page: page), \
+                patch.object(billing_service, "toroforge_dso_billing_out", lambda **page: page):
+            page = await self.raced(
+                lambda: billing_service.build_clinic_billing_command_center_cached(None, clinic_id=clinic),
+                "app.services.billing_service._build_clinic_billing_command_center",
+                lambda: toroforge_billing_cache.invalidate_billing_scope(clinic_id=clinic, dso_id=dso),
+                {"has_wallet": False}, {"has_wallet": True})
+            self.assertTrue(page["has_wallet"])
+            page = await self.raced(
+                lambda: billing_service.build_dso_billing_command_center_cached(None, dso_id=dso),
+                "app.services.billing_service._build_dso_billing_command_center",
+                lambda: toroforge_billing_cache.invalidate_billing_scope(clinic_id=None, dso_id=dso),
+                {"has_wallet": False}, {"has_wallet": True})
+            self.assertTrue(page["has_wallet"])
+
+    async def test_each_billing_page_is_rebuilt_by_its_own_invalidation(self):
+        # The wallet and transfer services invalidate one page at a time.
+        from app.infrastructure.cache import toroforge_billing_cache
+        from app.services import billing_service
+        clinic, dso = uuid4(), uuid4()
+        with patch.object(billing_service, "toroforge_clinic_billing_out", lambda **page: page), \
+                patch.object(billing_service, "toroforge_dso_billing_out", lambda **page: page):
+            page = await self.raced(
+                lambda: billing_service.build_clinic_billing_command_center_cached(None, clinic_id=clinic),
+                "app.services.billing_service._build_clinic_billing_command_center",
+                lambda: toroforge_billing_cache.invalidate_clinic_billing_cache(clinic_id=clinic),
+                {"has_wallet": False}, {"has_wallet": True})
+            self.assertTrue(page["has_wallet"])
+            page = await self.raced(
+                lambda: billing_service.build_dso_billing_command_center_cached(None, dso_id=dso),
+                "app.services.billing_service._build_dso_billing_command_center",
+                lambda: toroforge_billing_cache.invalidate_dso_billing_cache(dso_id=dso),
+                {"has_wallet": False}, {"has_wallet": True})
+            self.assertTrue(page["has_wallet"])
+
+    async def test_a_clinics_change_reaches_its_dsos_billing_page_and_no_other(self):
+        from app.infrastructure.cache import toroforge_billing_cache
+        clinic, dso, other = uuid4(), uuid4(), uuid4()
+        await toroforge_billing_cache.invalidate_billing_scope(clinic_id=clinic, dso_id=dso)
+        self.assertEqual(set(self.redis.values), {f"cache_version:billing:clinic:{clinic}",
+                                                  f"cache_version:billing:dso:{dso}"})
+        self.assertNotIn(f"cache_version:billing:dso:{other}", self.redis.values)
 
 
 class VersionedCacheTests(unittest.IsolatedAsyncioTestCase):
@@ -243,7 +339,7 @@ class PageTestCase(unittest.IsolatedAsyncioTestCase):
             patcher = patch.object(module, "datetime", frozen_clock(NOW))
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.user = Users(id=uuid4(), username="owner", email="owner@example.com", password="unused")
+        self.user = Users(id=uuid4(), full_name="owner", email="owner@example.com", password="unused")
         self.dso = Dso(id=uuid4(), name="Coast to Coast", user_id=self.user.id)
         self.db.add_all([self.user, self.dso])
         await self.db.commit()

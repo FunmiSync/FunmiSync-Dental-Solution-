@@ -7,12 +7,18 @@ from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.exc import  SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.entities import AppointmentSyncLog, RegisteredClinics, SyncStatus, RoleAssignment, ScopeType, RoleType
-from app.schemas.api import dso_clinic_actions_out, dso_clinic_disabled_out, dso_clinic_summary_Out, dso_clinic_list_out, dso_clinic_row_out
+from app.schemas.api import (
+    dso_clinic_actions_out, dso_clinic_disabled_out, dso_clinic_enabled_out, dso_clinic_summary_Out, dso_clinic_list_out,
+    dso_clinic_row_out,
+)
 from app.infrastructure.cache.dso_clinic_page_cache import DSO_CLINIC_LIST_TTL_SECONDS, dso_clinic_list_cache_Key, dso_clinic_list_scope, invalidate_dso_clinic_list_cache
 from app.infrastructure.cache.versioned import cached
 from app.security.rbac import get_dso_role
+from app.integrations.practice.registry import practice_system_name
 from app.services.clinic_health import unreachable_too_long
 from app.services.clinic_connections import CRM, PRACTICE, is_complete
+from app.infrastructure import line_queue
+from app.services import clinic_notices, clinic_switch_on, practice_changes, shared_practice_changes
 from app.services.clinic_time import format_local, on_local_days
 from app.services.sync_alerts import open_clinic_alerts
 import logging
@@ -65,11 +71,12 @@ def clinic_attention_reason(clinic: RegisteredClinics, now: datetime,
         return "Clinic settings are incomplete"
 
     if clinic.od_health_status == "auth_failed":
-        return clinic.od_health_reason or "OpenDental credentials failed"
+        return clinic.od_health_reason or f"{practice_system_name(clinic)} credentials failed"
 
     if unreachable_too_long(clinic, now):
-        # The clinic's CRM changes are kept and sent once OpenDental answers again.
-        return f"OpenDental has not answered since {format_local(clinic.od_health_changed_at, clinic.clinic_timezone)}"
+        # The clinic's CRM changes are kept and sent once its dental system answers again.
+        since = format_local(clinic.od_health_changed_at, clinic.clinic_timezone)
+        return f"{practice_system_name(clinic)} has not answered since {since}"
 
     if clinic.crm_health_status == "auth_failed":
         return clinic.crm_health_reason or "CRM credentials failed"
@@ -102,7 +109,8 @@ def build_row_actions(
     return dso_clinic_actions_out(
         can_view= has_clinic_access,
         can_edit= has_clinic_manage,
-        can_disable= is_dso_admin_or_manager
+        can_disable= is_dso_admin_or_manager,
+        can_enable= is_dso_admin_or_manager,  # owner, 2026-12-09: whoever may switch it off
     )
 
 
@@ -252,7 +260,10 @@ async def disable_dso_clinic(
     disabled_by:UUID
 )-> dso_clinic_disabled_out:
 
-    clinic = await db.scalar(select(RegisteredClinics).where(RegisteredClinics.id == clinic_id, RegisteredClinics.dso_id == dso_id).limit(1))
+    # Locked: a second click, or a retry after a timeout, waits and then finds it already off,
+    # so nobody is told twice.
+    clinic = await db.scalar(select(RegisteredClinics).where(RegisteredClinics.id == clinic_id, RegisteredClinics.dso_id == dso_id)
+                             .limit(1).with_for_update())
 
     if clinic is None:
         logger.warning(
@@ -267,18 +278,28 @@ async def disable_dso_clinic(
     now = datetime.now(timezone.utc)
 
     if not clinic.is_disabled:
+        # Where the DSO's shared sending goes, if it uses this clinic's keys: read before anything changes.
+        sending = await shared_practice_changes.sending_after_switch_off(db, clinic)
         clinic.is_disabled = True
         clinic.disabled_at = now 
         clinic.disabled_by = disabled_by
+        await practice_changes.stop_soon(db, clinic)  # the sweep stops its dental system's sending, should the job be lost
+        await shared_practice_changes.stop_soon(db, clinic)  # or moves its DSO's, if set up with its keys
 
         try:
+            by = await person_by_id(db, disabled_by)
             # In both logs: the DSO's log shows who switched its clinics off.
-            record_event(db, by=await person_by_id(db, disabled_by), action="clinic_disabled", category="organization",
+            record_event(db, by=by, action="clinic_disabled", category="organization",
                          summary=f"Switched off the clinic {clinic.clinic_name}", target=clinic.clinic_name,
                          clinic_id=clinic.id, dso_id=dso_id, entity_type="clinic", entity_id=clinic.id)
+            # The DSO's owner is emailed; both teams get a notice in the bell (owner, 2026-12-09).
+            await clinic_notices.clinic_switched_off(db, clinic, by=by, at=now, sending=sending)
             await db.commit()
             await db.refresh(clinic)
             await invalidate_dso_clinic_list_cache(dso_id=dso_id)
+            # Nothing it sends is taken from now on; its dental system is told to stop sending at once.
+            await line_queue.ring_stop_practice_changes(clinic.id)
+            await line_queue.ring_account_emails()
             logger.info(
                 "Clinic disabled successfully",
                 extra={
@@ -328,3 +349,41 @@ async def disable_dso_clinic(
         status="disabled",
         disabled_at=clinic.disabled_at or now,
     )
+
+
+async def enable_dso_clinic(db: AsyncSession, *, dso_id: UUID, clinic_id: UUID, enabled_by: UUID) -> dso_clinic_enabled_out:
+    """Switch the DSO's clinic back on (owner, 2026-12-09): its appointments sync again, from where
+    they stopped or like a new clinic's (clinic_switch_on), and the people told of the switch-off
+    are told. Locked as the switch-off is: a second click, or a retry after a timeout, finds it on
+    and tells nobody again."""
+    clinic = await db.scalar(select(RegisteredClinics).where(RegisteredClinics.id == clinic_id,
+                                                             RegisteredClinics.dso_id == dso_id)
+                             .limit(1).with_for_update())
+    if clinic is None:
+        raise NotFound("Clinic not found in this DSO")
+    if not clinic.is_disabled:
+        await db.commit()
+        return dso_clinic_enabled_out(id=clinic.id, clinic_name=clinic.clinic_name, status="active",
+                                      sync="already_on", message=f"{clinic.clinic_name} is already on.")
+    now = datetime.now(timezone.utc)
+    log = {"dso_id": str(dso_id), "clinic_id": str(clinic_id), "enabled_by": str(enabled_by)}
+    try:
+        switched_on = await clinic_switch_on.switch_on(db, clinic, now=now)
+        clinic.is_disabled = False  # disabled_at is kept: the last time it was switched off (clinic_line)
+        by = await person_by_id(db, enabled_by)
+        record_event(db, by=by, action="clinic_enabled", category="organization",
+                     summary=f"Switched the clinic {clinic.clinic_name} back on", target=clinic.clinic_name,
+                     clinic_id=clinic.id, dso_id=dso_id, entity_type="clinic", entity_id=clinic.id)
+        await clinic_notices.clinic_switched_on(db, clinic, by=by, at=now, switched_on=switched_on)
+        await db.commit()
+    except SQLAlchemyError:
+        await db.rollback()
+        logger.exception("Failed to switch the clinic back on", extra=log)
+        raise OperationFailed("Unable to switch the clinic back on at this time")
+    await invalidate_dso_clinic_list_cache(dso_id=dso_id)
+    await clinic_switch_on.ring(clinic.id, switched_on.how)
+    await line_queue.ring_account_emails()
+    logger.info("Clinic switched back on", extra={**log, "sync": switched_on.how})
+    happens, crm_note = clinic_notices.what_happens(clinic, switched_on)
+    return dso_clinic_enabled_out(id=clinic.id, clinic_name=clinic.clinic_name, status="active",
+                                  sync=switched_on.how, message=f"{happens} {crm_note}")

@@ -23,11 +23,12 @@ from app.infrastructure import line_queue
 from app.infrastructure.database import reload_expired
 from app.integrations.crm.ports import AppointmentChange
 from app.integrations.crm.registry import crm_adapter_for
-from app.models.entities import AppointmentSyncLog, InboundEvent, RegisteredClinics, SyncDirection
+from app.models.entities import AppointmentSyncLog, ClinicIntegrations, InboundEvent, RegisteredClinics, SyncDirection
 from app.security.encryption import decode_secret, encrypt_json_secret, encrypt_secret
 from app.security.webhook_secret import WEBHOOK_SECRET_HEADER
-from app.services.audit_logs import FUMISYNC, person, record_event
-from app.services.clinic_connections import CRM, webhook_secrets_now
+from app.services import sync_alerts
+from app.services.audit_logs import person, record_event
+from app.services.clinic_connections import CRM
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService, SyncLogInput
 from app.services.clinic_health import mark_webhook_auth_failed, reset_webhook_failure_after_success
 from app.services.errors import Conflict, NotFound, OperationFailed, PermissionDenied
@@ -35,6 +36,9 @@ from app.services.errors import Conflict, NotFound, OperationFailed, PermissionD
 logger = logging.getLogger(__name__)
 
 DUPLICATE_WINDOW_SECONDS = 300  # a resend of the latest change this soon after a copy is a duplicate
+# The team's notice, after a rotation, to paste the new webhook secret into the CRM; open until
+# the CRM sends it (services.clinic_settings.rotate_webhook_secret, secret_accepted).
+WEBHOOK_SECRET_CHANGED = "webhook_secret_changed"
 
 
 async def get_webhook_clinic(db: AsyncSession, *, clinic_id: UUID, crm_type: str) -> RegisteredClinics:
@@ -64,28 +68,27 @@ async def record_webhook_auth_failure(db: AsyncSession, clinic: RegisteredClinic
         await invalidate_dso_clinic_list_cache(dso_id=clinic.dso_id)
 
 
-def webhook_secrets(clinic: RegisteredClinics) -> list[str | None]:
-    """The secrets a webhook for this clinic may carry now, current first."""
-    return webhook_secrets_now(clinic.connection(CRM), datetime.now(timezone.utc))
-
-
-async def note_secret_used(db: AsyncSession, clinic: RegisteredClinics, used: int) -> None:
-    """The webhook carried the current secret (used 0): if the previous one still works after
-    a rotation, it stops now, because the CRM is sending the new one."""
+def stored_webhook_secret(clinic: RegisteredClinics) -> str | None:
+    """The clinic's webhook secret as saved (encrypted); None when it has none. Only this one
+    works: a rotation stops the old one at once."""
     connection = clinic.connection(CRM)
-    if used != 0 or connection is None or not connection.previous_webhook_secret:
-        return
-    connection.previous_webhook_secret = None
-    connection.previous_secret_until = None
-    record_event(db, by=FUMISYNC, action="webhook_secret_previous_stopped", category="settings",
-                 summary="The old webhook secret stopped working: the CRM is sending the new one",
-                 clinic_id=clinic.id, entity_type="clinic", entity_id=clinic.id)
+    return connection.webhook_secret if connection is not None else None
+
+
+async def secret_accepted(db: AsyncSession, clinic: RegisteredClinics, checked_against: str | None) -> None:
+    """A webhook got in with checked_against: the clinic's secret as saved (encrypted) when the
+    webhook arrived. If that is still the clinic's secret, the CRM has the newest one, so the
+    team's notice to paste it closes. Checked in the statement that closes it: a webhook let in
+    just before a rotation must not close the notice about the newer secret, which the CRM does
+    not have yet (Codex, 2026-12-06). A failure here never refuses the webhook (the next one
+    tries again)."""
     try:
-        await db.commit()
+        await sync_alerts.resolve_code_while(db, clinic, WEBHOOK_SECRET_CHANGED, exists().where(
+            ClinicIntegrations.clinic_id == clinic.id, ClinicIntegrations.kind == CRM,
+            ClinicIntegrations.webhook_secret == checked_against))
     except SQLAlchemyError:
-        # The next webhook with the new secret tries again; this one is still accepted.
         await db.rollback()
-        logger.exception("Could not stop the previous webhook secret", extra={"clinic_id": str(clinic.id)})
+        logger.exception("Could not close the webhook secret notice", extra={"clinic_id": str(clinic.id)})
         await reload_expired(db, clinic)
 
 
@@ -134,8 +137,8 @@ async def show_webhook_config(db, clinic: RegisteredClinics, *, viewer) -> dict:
 
 
 def webhook_config_for(clinic: RegisteredClinics) -> dict:
-    connection = clinic.connection(CRM)
-    header_value = decode_secret(connection.webhook_secret) if connection is not None else None
+    stored = stored_webhook_secret(clinic)
+    header_value = decode_secret(stored) if stored else None
     if header_value is None:
         logger.error("Webhook secret could not be decoded", extra={"clinic_id": str(clinic.id)})
         raise OperationFailed("Webhook secret could not be decoded")
@@ -177,7 +180,7 @@ async def _accept(db: AsyncSession, clinic: RegisteredClinics, *, crm_type: str,
             payload=payload,
         )
         sync_log = await logs.find_sync_log(sync_input)
-        if sync_log is not None and await _copy_came_lately(db, clinic, sync_log):
+        if sync_log is not None and await copy_came_lately(db, clinic, sync_log):
             raise Conflict("Duplicate Webhook")
         if sync_log is None:
             sync_log = logs.build_sync_log(sync_input, change_key=await logs.free_change_key(sync_input))
@@ -197,7 +200,7 @@ async def _accept(db: AsyncSession, clinic: RegisteredClinics, *, crm_type: str,
     raise AssertionError("unreachable")
 
 
-async def _copy_came_lately(db: AsyncSession, clinic: RegisteredClinics, sync_log: AppointmentSyncLog) -> bool:
+async def copy_came_lately(db: AsyncSession, clinic: RegisteredClinics, sync_log: AppointmentSyncLog) -> bool:
     """A copy of this change (the appointment's latest) was saved in the duplicate window.
     Reads only the clinic's last few minutes of events (ix_inbound_events_clinic_received_at)."""
     since = datetime.now(timezone.utc) - timedelta(seconds=DUPLICATE_WINDOW_SECONDS)

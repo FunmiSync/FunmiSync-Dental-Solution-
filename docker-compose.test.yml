@@ -1,0 +1,46 @@
+# Throwaway PostgreSQL, a transaction pooler in front of it, and Redis, for the tests that need the
+# real things (tests/test_real_services.py). Local only: nothing here is Supabase or Render, and
+# the password is for this container alone.
+#
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   FUMISYNC_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:55432/fumisync_test \
+#   FUMISYNC_TEST_POOLER_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:56432/fumisync_test \
+#   FUMISYNC_TEST_REDIS_URL=redis://127.0.0.1:56379/0 \
+#   .venv/bin/python -m unittest discover -s tests -p test_real_services.py
+#   docker compose -f docker-compose.test.yml down
+name: fumisync-test
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: fumisync-test
+      POSTGRES_DB: fumisync_test
+    ports: ["127.0.0.1:55432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d fumisync_test"]
+      interval: 1s
+      retries: 30
+
+  # As Supabase's pooler on port 6543: a server connection is lent for one transaction only.
+  pooler:
+    image: edoburu/pgbouncer:latest
+    environment:
+      DB_HOST: postgres
+      DB_USER: postgres
+      DB_PASSWORD: fumisync-test
+      DB_NAME: fumisync_test
+      POOL_MODE: transaction
+      AUTH_TYPE: scram-sha-256
+    ports: ["127.0.0.1:56432:5432"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    ports: ["127.0.0.1:56379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      retries: 30

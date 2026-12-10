@@ -36,6 +36,10 @@ GHL_ERRORS = ProviderErrors(name="GoHighLevel", unavailable=GhlUnavailableError,
                             refused_hint="check the location and calendar settings")
 
 
+# Contacts asked for in one search; more than one match already means a person must choose.
+CONTACT_PAGE = 20
+
+
 @lru_cache(maxsize=1024)
 def location_breaker(location_id: str) -> CircuitBreaker:
     """One per GoHighLevel location, so one clinic's outage never blocks the others."""
@@ -71,9 +75,25 @@ class GHL():
         Asked while someone waits on the settings page: tried once, short timeout."""
         return await self._request("GET", f"/calendars/{calendar_id}", read_tries=1, timeout=5.0)
 
-    async def search_contact_by_phone(self, phone: str, ): 
-        return await self._request("GET", "/contacts", params={"phone": phone, "locationId": self.location_id})
-    
+    async def search_contacts(self, *, last_name: str, phone: str):
+        """Contacts with this last name and primary phone (E.164): POST /contacts/search answers
+        {"contacts": [...], "total": n}. Both filters must match. One page of CONTACT_PAGE is
+        asked for; a person rarely has more than one contact, so more means "ambiguous"."""
+        body = {"locationId": self.location_id, "pageLimit": CONTACT_PAGE, "filters": [
+            {"field": "lastNameLowerCase", "operator": "eq", "value": last_name.strip().lower()},
+            {"field": "phone", "operator": "eq", "value": phone},
+        ]}
+        return await self._request("POST", "/contacts/search", json=body)
+
+    async def get_appointment(self, event_id: str):
+        """One appointment: {"event": {"id", "calendarId", "contactId", "appointmentStatus",
+        "startTime", "endTime", "dateAdded", "dateUpdated", "deleted", ...}}."""
+        return await self._request("GET", f"/calendars/events/appointments/{event_id}")
+
+    async def get_contact_appointments(self, contact_id: str):
+        """Every appointment of one contact: {"events": [...]}, each shaped as get_appointment's."""
+        return await self._request("GET", f"/contacts/{contact_id}/appointments")
+
     async def create_contact(self, contact_data: create_contact_ghl ):
         endpoint = f"/contacts"
         body = create_contacts(contact_data, location_id=self.location_id)

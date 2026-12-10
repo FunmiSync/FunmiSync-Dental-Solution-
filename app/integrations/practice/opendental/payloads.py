@@ -4,15 +4,19 @@ from app.schemas.api import patient_model
 
 
 def patient_payload(patient: patient_model  ):
-    return{
-        "LName": patient. LName,
-        "FName":  patient.FName,
+    """A new patient. Only LName and FName are required; a detail the patient doesn't have (no
+    email, say, or a blank gender) is left out, so OpenDental keeps its own default ("Unknown"
+    for gender) rather than being sent null or "", which it may refuse."""
+    body = {
+        "LName": patient.LName,
+        "FName": patient.FName,
         "Gender": patient.Gender,
-        "Birthdate" : patient.Birthdate,
+        "Birthdate": patient.Birthdate,
         "Address": patient.Address,
-       "WirelessPhone": patient.WirelessPhone,
-       "Email": patient.Email
+        "WirelessPhone": patient.WirelessPhone,
+        "Email": patient.Email,
     }
+    return {field: value for field, value in body.items() if value is not None and str(value).strip()}
 
 def appointment_payload (appointment :  Appointments_create):
     return{

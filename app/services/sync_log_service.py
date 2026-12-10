@@ -15,6 +15,8 @@ from app.infrastructure.cache.versioned import cached
 import logging
 from app.security.search_index import name_search_token
 from app.services.clinic_time import on_local_days
+from app.integrations.crm.registry import crm_name
+from app.integrations.practice.registry import practice_system_name
 
 logger = logging.getLogger(__name__)
 
@@ -61,12 +63,10 @@ def _status_value(value: object) -> SyncStatusValue:
     raise ValueError(f"Unsupported sync status: {value}")
 
 
-def direction_label(direction: SyncDirectionValue) -> str:
-    mapping = {
-        "crm_to_od": "CRM -> OpenDental",
-        "od_to_crm": "OpenDental -> CRM",
-    }
-    return mapping[direction]
+def direction_label(direction: SyncDirectionValue, clinic: RegisteredClinics) -> str:
+    """Which way the change went, in the clinic's own systems, e.g. "GoHighLevel -> OpenDental"."""
+    crm, system = crm_name(clinic.crm_type), practice_system_name(clinic)
+    return {"crm_to_od": f"{crm} -> {system}", "od_to_crm": f"{system} -> {crm}"}[direction]
 
 
 def status_label(status: SyncStatusValue) -> str:
@@ -162,7 +162,8 @@ def base_scope_query(dso_id: UUID):
     return (
         select(AppointmentSyncLog, RegisteredClinics)
         .join(RegisteredClinics, AppointmentSyncLog.clinic_id == RegisteredClinics.id)
-        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name, RegisteredClinics.clinic_timezone))
+        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name, RegisteredClinics.clinic_timezone,
+                           RegisteredClinics.crm_type))
         .filter(RegisteredClinics.dso_id == dso_id)
     )
 
@@ -170,7 +171,8 @@ def clinic_scope_query(clinic_id: UUID):
     return (
         select(AppointmentSyncLog, RegisteredClinics)
         .join(RegisteredClinics, AppointmentSyncLog.clinic_id == RegisteredClinics.id)
-        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name, RegisteredClinics.clinic_timezone))
+        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name, RegisteredClinics.clinic_timezone,
+                           RegisteredClinics.crm_type))
         .filter(RegisteredClinics.id == clinic_id)
     )
 
@@ -189,7 +191,7 @@ def serialize_key(log: AppointmentSyncLog, clinic: RegisteredClinics) -> sync_lo
         record_label=record_label(log),
         what_happened=what_happened(log),
         direction=raw_direction,
-        direction_label=direction_label(raw_direction),
+        direction_label=direction_label(raw_direction, clinic),
         status=raw_status,
         status_label=status_label(raw_status),
         reason=log.reason,

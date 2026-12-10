@@ -49,7 +49,7 @@ def plan(db):
     # A clinic's keys and webhook secrets (clinic_integrations since f4a100000007): each
     # credential is encrypted on its own, inside the credentials object.
     for row in db.query(ClinicIntegrations).yield_per(200):
-        updates = fields(row, ["webhook_secret", "previous_webhook_secret"])
+        updates = fields(row, ["webhook_secret"])
         credentials = dict(row.credentials or {})
         for name, stored in credentials.items():
             value, encrypted = plaintext(stored)

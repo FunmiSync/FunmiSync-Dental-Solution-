@@ -3,6 +3,7 @@ import json
 from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from app.domain.errors import CredentialsRejected, RequestRefused
 from app.models.entities import ExternalOperation
 from app.security.encryption import hash_lookup, encrypt_json_secret, decode_json_secret
 # The journal's outcomes are the core's own (app.domain.operations), not any provider's;
@@ -55,6 +56,11 @@ class ExternalOperations:
           the next attempt sends it straight away.
         - refused (DefinitiveRejection): the provider said no. The same request is never
           sent again (AlreadyRefused); a new attempt with different details is.
+        - turned down by a CRM or dental system (RequestRefused: a calendar it does not know, a
+          field it will not take; CredentialsRejected: the clinic's key). It answered, so it did
+          not act: the key is freed, as for one not sent, and the next attempt asks again once
+          the clinic has set the cause right (Codex review #5, 2026-12-09). Unknown before, so a
+          booking refused once waited for a check that could only find nothing.
         - anything else: unknown. Nothing is sent until someone, or a read of the
           provider's records, settles whether it happened (ReconciliationRequired)."""
         pending = [*self.db.new, *self.db.deleted, *(row for row in self.db.dirty if self.db.is_modified(row))]
@@ -129,6 +135,10 @@ class ExternalOperations:
                     # Nothing left our server: free the key; the row stays as evidence.
                     self.retire(operation, failure_code=f"not_sent:{type(exc).__name__}")
                     outcome = "not_sent"
+                elif isinstance(exc, (RequestRefused, CredentialsRejected)) and not isinstance(exc, DefinitiveRejection):
+                    # The system answered no: it did not act. Free the key, as above.
+                    self.retire(operation, failure_code=f"refused:{type(exc).__name__}")
+                    outcome = "refused"
                 else:
                     operation.state = "failed" if isinstance(exc, DefinitiveRejection) else "uncertain"
                     operation.failure_code = type(exc).__name__

@@ -8,7 +8,8 @@ and turns each event into an AppointmentChange. Events are stored as the CRM sen
 turn comes, so events queued before a change of code are still understood.
 """
 from dataclasses import dataclass
-from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
+from datetime import datetime
+from typing import Any, Mapping, Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -31,10 +32,81 @@ class AppointmentChange:
     note: str              # the appointment's note ("" when there is none)
     comm_log: str
     popup: str
+    broken_kind: str | None = None  # NO_SHOW or CANCELLED for a BROKEN one, when the CRM's word says
 
     @property
     def patient_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()
+
+
+@dataclass(frozen=True)
+class CrmContact:
+    """A person the CRM already has."""
+    contact_ref: str
+    first_name: str
+    last_name: str
+
+
+@dataclass(frozen=True)
+class NewContact:
+    """A person to add to the CRM, from the dental system's patient."""
+    first_name: str
+    last_name: str
+    phone: str              # E.164 (app.domain.phone)
+    email: str | None
+    birth_date: str | None  # YYYY-MM-DD
+
+
+@dataclass(frozen=True)
+class CrmBooking:
+    """What the core writes to a CRM appointment. start and end are exact moments with their
+    offset (clinic_time.clinic_moment), so the CRM shows the dental system's 08:00 as 08:00."""
+    calendar_ref: str
+    start: datetime
+    end: datetime
+    status: str                     # app.domain.appointment_status
+    broken_kind: str | None = None  # NO_SHOW or CANCELLED for a BROKEN one, when known
+
+
+@dataclass(frozen=True)
+class CrmAppointment:
+    """A CRM appointment as the CRM shows it now. start, end and changed_at are exact moments
+    (with their offset); status is in the core's words, "" when the CRM's word has none."""
+    appointment_ref: str
+    contact_ref: str | None
+    calendar_ref: str
+    start: datetime
+    end: datetime
+    status: str
+    broken_kind: str | None
+    changed_at: datetime | None   # when anyone last changed it; None when the CRM does not say
+    deleted: bool = False
+    added_at: datetime | None = None  # when it was added to the CRM; None when the CRM does not say
+
+
+@runtime_checkable
+class CrmAccount(Protocol):
+    """One clinic's CRM account, with its keys: what the core reads and writes there when it
+    copies the dental system's changes to the CRM. Failures are raised as app.domain.errors."""
+
+    async def find_contacts(self, *, last_name: str, phone: str) -> list[CrmContact]:
+        """Contacts with this last name (any case) and this phone (E.164)."""
+
+    async def create_contact(self, contact: NewContact) -> str:
+        """Add the person; returns the CRM's contact id."""
+
+    async def appointment(self, appointment_ref: str) -> CrmAppointment | None:
+        """The appointment as the CRM shows it now; None when the CRM no longer has it."""
+
+    async def contact_appointments(self, contact_ref: str) -> list[CrmAppointment]:
+        """Every appointment the contact has."""
+
+    async def create_appointment(self, contact_ref: str, booking: CrmBooking, *, notify: bool) -> str:
+        """Book it; returns the CRM's appointment id. notify: let the CRM's automations
+        (reminders, confirmations) run for it."""
+
+    async def update_appointment(self, appointment_ref: str, booking: CrmBooking, *, notify: bool) -> None:
+        """Set the appointment's calendar, time and status."""
 
 
 @runtime_checkable
@@ -42,10 +114,10 @@ class CrmAdapter(Protocol):
     name: str           # as it appears in the webhook URL, e.g. "ghl"
     display_name: str   # how the CRM is named to people, e.g. "GoHighLevel"
 
-    def check_sender(self, *, headers: Mapping[str, str], body: bytes, secrets: Sequence[str | None]) -> int:
-        """Which of the clinic's webhook secrets proves the request comes from its CRM account:
-        0 the current one, 1 the previous one (still working after a rotation). Raise unless
-        one does. secrets: readable, current first; the core decides which still work."""
+    def check_sender(self, *, headers: Mapping[str, str], body: bytes, stored_secret: str | None) -> None:
+        """Raise unless the request really comes from this clinic's CRM account. stored_secret:
+        the clinic's webhook secret as saved (encrypted); None when it has none. Only the
+        current secret works: a rotation stops the old one at once."""
 
     def read_events(self, body: Any) -> list[dict]:
         """The webhook's events, validated, each in the CRM's own shape. Raises
@@ -63,3 +135,8 @@ class CrmAdapter(Protocol):
         """The timezone the clinic's CRM account keeps appointment times in, or None when its
         reply does not say. Raises app.domain.errors (or CircuitBreakerOpenError) when the
         CRM cannot be asked."""
+
+    def account(self, *, api_key: str, account_ref: str, timezone: str) -> CrmAccount:
+        """The clinic's account, to read and write in. timezone: the clinic's, which the CRM
+        account keeps too (the clinic's line checks it), for any time the CRM sends without
+        an offset. No I/O happens here."""

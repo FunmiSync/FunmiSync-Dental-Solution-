@@ -9,13 +9,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
-from app.integrations.crm.registry import crm_adapter_for
-from app.models.entities import Dso, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
-from app.schemas.api import chair_map_value, cliniccreate
+from app.config import settings
+from app.infrastructure import line_queue
+from app.integrations.crm.registry import crm_adapter_for, crm_name
+from app.integrations.practice.registry import practice_system_name, sends_changes, system_name
+from app.models.entities import Dso, DsoPracticeFeed, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
+from app.schemas.api import chair_map_value, cliniccreate, full_name_value
 from app.security.oauth2 import hashpassword
-from app.services.audit_logs import person_by_id, record_audit, record_event
-from app.services import crm_clock
-from app.services.clinic_connections import new_connections
+from app.services.audit_logs import Actor, person_by_id, record_event
+from app.services import account_emails, crm_clock, first_load, signup
+from app.services.clinic_connections import PRACTICE, new_connections
 from app.services.clinic_time import same_clock
 from app.services.errors import InvalidRequest, NotFound, OperationFailed
 
@@ -27,37 +30,15 @@ class RegistrationConflict(InvalidRequest):
 
 
 # ---------------------------------------------------------------- users
+# Signing up with an email and password: services.signup (no code, no account).
 
-async def create_user(db: AsyncSession, *, username: str, email: str, password: str) -> Users:
-    email = email.strip().lower()
+async def create_google_user(db: AsyncSession, *, full_name: str | None, google_user: dict) -> Users:
+    """Google has checked the email is this person's, so the account is created at once. The name
+    is the one typed, or else Google's; a sign-up waiting for a code for this email is dropped."""
     try:
-        return await _insert_user(db, username=username, email=email, password=password)
-    except SQLAlchemyError as exc:
-        logger.error("User registration failed (%s)", type(exc).__name__)
-        raise OperationFailed("Unable to register user") from exc
-
-
-async def _insert_user(db: AsyncSession, *, username: str, email: str, password: str) -> Users:
-    if await db.scalar(select(Users.id).where(Users.email == email).limit(1)):
-        raise RegistrationConflict("User with this email already exist")
-    # bcrypt is ~0.25 s of CPU; keep it off the event loop.
-    user = Users(username=username, email=email, password=await run_in_threadpool(hashpassword, password))
-    try:
-        db.add(user)
-        await db.flush()
-        record_audit(db, entity_type="user", entity_id=user.id, action="register")
-        await db.commit()
-        await db.refresh(user)
-        return user
-    except IntegrityError as exc:
-        await db.rollback()
-        raise RegistrationConflict("User with this email already exist") from exc
-    except Exception:
-        await db.rollback()
-        raise
-
-
-async def create_google_user(db: AsyncSession, *, username: str, google_user: dict) -> Users:
+        full_name = full_name or full_name_value(google_user.get("name") or "")
+    except ValueError as exc:
+        raise InvalidRequest("Enter your full name to sign up with Google.") from exc
     if await db.scalar(select(Users.id).where(Users.google_sub == google_user["sub"]).limit(1)):
         logger.warning("Google registration rejected: Google account already exists", extra={"email": google_user["email"]})
         raise RegistrationConflict("Google account already registered. Use login with Google.")
@@ -67,7 +48,7 @@ async def create_google_user(db: AsyncSession, *, username: str, google_user: di
         raise RegistrationConflict("Email already exists. Sign in normally ")
 
     user = Users(
-        username=username,
+        full_name=full_name,
         email=google_user["email"],
         # Google users sign in with Google only; this password can never be typed.
         password=await run_in_threadpool(hashpassword, secrets.token_urlsafe(48)),
@@ -75,9 +56,13 @@ async def create_google_user(db: AsyncSession, *, username: str, google_user: di
         auth_provider="google",
     )
     try:
+        await signup.forget_pending(db, email=google_user["email"])
         db.add(user)
         await db.commit()
         await db.refresh(user)
+    except IntegrityError as exc:
+        await db.rollback()
+        raise RegistrationConflict("Email already exists. Sign in normally ") from exc
     except SQLAlchemyError as exc:
         await db.rollback()
         logger.exception("Google user registration failed during database write", extra={"email": google_user["email"]})
@@ -89,25 +74,39 @@ async def create_google_user(db: AsyncSession, *, username: str, google_user: di
 
 # ----------------------------------------------------------------- DSOs
 
-async def create_dso(db: AsyncSession, *, user_id: UUID, name: str) -> Dso:
+async def create_dso(db: AsyncSession, *, user_id: UUID, name: str, shares_practice_database: bool = False,
+                     emr_type: str | None = None, computer_name: str | None = None) -> Dso:
+    """shares_practice_database: the DSO's clinics share one dental-system database, of emr_type
+    (owner, 2026-12-08). Its one sending (dso_practice_feeds) is created with it; computer_name
+    may also be typed later, on the DSO's settings. Nothing is sent before a clinic's first load."""
+    if shares_practice_database and not sends_changes(emr_type or ""):
+        raise InvalidRequest(f"FumiSync cannot be sent the changes of {emr_type!r} yet. Choose another dental "
+                             "system, or register the DSO's clinics as not sharing one database.")
     try:
-        return await _insert_dso(db, user_id=user_id, name=name)
+        return await _insert_dso(db, user_id=user_id, name=name,
+                                 shared=(emr_type, computer_name) if shares_practice_database else None)
     except SQLAlchemyError as exc:
         logger.error("DSO registration failed (%s)", type(exc).__name__)
         raise OperationFailed("Unable to register DSO") from exc
 
 
-async def _insert_dso(db: AsyncSession, *, user_id: UUID, name: str) -> Dso:
+async def _insert_dso(db: AsyncSession, *, user_id: UUID, name: str,
+                      shared: tuple[str, str | None] | None = None) -> Dso:
     if await db.scalar(select(Dso.id).where(Dso.user_id == user_id).limit(1)):
         raise RegistrationConflict("This Dso already exist")
     try:
-        dso = Dso(name=name, user_id=user_id)
+        dso = Dso(name=name, user_id=user_id, shares_practice_database=shared is not None)
         db.add(dso)
         await db.flush()
         db.add(RoleAssignment(user_id=user_id, scope_type=ScopeType.DSO, dso_id=dso.id,
                               role=RoleType.ADMIN, created_by=user_id))
+        summary = f"Created the DSO {name}"
+        if shared is not None:
+            provider, computer = shared
+            db.add(DsoPracticeFeed(dso_id=dso.id, provider=provider, computer_name=computer))
+            summary += f", whose clinics share one {system_name(provider)} database"
         record_event(db, by=await person_by_id(db, user_id), action="dso_created", category="organization",
-                     summary=f"Created the DSO {name}", target=name, dso_id=dso.id, entity_type="dso", entity_id=dso.id)
+                     summary=summary, target=name, dso_id=dso.id, entity_type="dso", entity_id=dso.id)
         await db.commit()
         await db.refresh(dso)
         return dso
@@ -155,6 +154,7 @@ async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate,
 
 async def register_dso_clinic(db: AsyncSession, *, dso: Dso, payload: cliniccreate, actor_user_id: UUID, request_id: str | None = None) -> RegisteredClinics:
     await check_timezone_matches_crm(payload, request_id=request_id)
+    await _fits_shared_database(db, dso_id=dso.id, payload=payload)
     same_clinic = select(RegisteredClinics.id).where(
         RegisteredClinics.dso_id == dso.id,
         RegisteredClinics.clinic_number == payload.clinic_number,
@@ -175,6 +175,29 @@ async def register_dso_clinic(db: AsyncSession, *, dso: Dso, payload: cliniccrea
     logger.info("DSO clinic created",
                 extra={"user_id": actor_user_id, "clinic_name": clinic.clinic_name, "dso_id": dso.id, "owner_id": dso.user_id})
     return clinic
+
+
+async def _fits_shared_database(db: AsyncSession, *, dso_id: UUID, payload: cliniccreate) -> None:
+    """A clinic of a DSO sharing one dental-system database (shared_practice_changes) is on that
+    system, and has its number there: each change the database sends names its clinic by it.
+    Its computer is the DSO's. The DSO is read locked until the clinic is saved, so its owner
+    cannot switch the sharing on meanwhile with this clinic left unchecked."""
+    dso = await db.scalar(select(Dso).where(Dso.id == dso_id).with_for_update()
+                          .execution_options(populate_existing=True))
+    if dso is None or not dso.shares_practice_database:
+        return
+    feed = await db.scalar(select(DsoPracticeFeed).where(DsoPracticeFeed.dso_id == dso_id).limit(1))
+    if feed is None:
+        return
+    system = system_name(feed.provider)
+    if payload.emr_type.strip().lower() != feed.provider:
+        raise InvalidRequest(f"This DSO's clinics share one {system} database: register the clinic with {system}.")
+    if payload.clinic_number < 1:
+        raise InvalidRequest(f"Enter the clinic's number in {system}: each change {system} sends names its clinic "
+                             "by that number.")
+    if payload.computer_name:
+        raise InvalidRequest(f"This DSO's clinics share one {system} database: the computer that sends its changes "
+                             "is set on the DSO's settings, not for each clinic.")
 
 
 async def check_timezone_matches_crm(payload: cliniccreate, *, request_id: str | None = None) -> None:
@@ -211,7 +234,9 @@ def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
                 dso_id: UUID | None = None) -> RegisteredClinics:
     # Provider credentials and the webhook secret are stored encrypted only, on the clinic's
     # two connections (clinic_connections). Whoever registers it is who last set its keys.
-    return RegisteredClinics(
+    # The computer that sends its dental system's changes, if typed: used once its first load
+    # is finished (practice_changes).
+    clinic = RegisteredClinics(
         crm_type=payload.crm_type,
         clinic_name=payload.clinic_name,
         clinic_number=payload.clinic_number,
@@ -220,10 +245,12 @@ def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
         owner_id=owner_id,
         dso_id=dso_id,
         integrations=new_connections(
-            crm_type=payload.crm_type, developer_key=payload.od_developer_key,
+            crm_type=payload.crm_type, emr_type=payload.emr_type, developer_key=payload.od_developer_key,
             customer_key=payload.od_customer_key, crm_api_key=payload.crm_api_key,
             location_id=payload.location_id, calendar_id=payload.calendar_id, by=registered_by),
     )
+    clinic.connection(PRACTICE).computer_name = payload.computer_name
+    return clinic
 
 
 async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *, admin_user_id: UUID,
@@ -243,13 +270,17 @@ async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *
             is_active=True,
         ))
         # In the clinic's log, and in its DSO's: the DSO's log shows who created its clinics.
-        record_event(db, by=await person_by_id(db, admin_user_id), action="clinic_created", category="organization",
+        admin = await person_by_id(db, admin_user_id)
+        record_event(db, by=admin, action="clinic_created", category="organization",
                      summary=f"{'Created' if clinic.dso_id else 'Registered'} the clinic {clinic.clinic_name}",
                      target=clinic.clinic_name, clinic_id=clinic.id, dso_id=clinic.dso_id, entity_type="clinic",
                      entity_id=clinic.id)
+        await _email_clinic_registered(db, clinic, admin)
+        # Its start, saved with it: the worker tests its keys first, then copies its coming
+        # appointments (services.first_load). Registration never waits on either system for it.
+        first_load.start(db, clinic)
         await db.commit()
         await db.refresh(clinic)
-        return clinic
     except IntegrityError as exc:
         await db.rollback()
         if await db.scalar(same_clinic):
@@ -261,3 +292,17 @@ async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *
         await db.rollback()
         logger.exception("Database error while creating clinic", extra=log_extra)
         raise OperationFailed("Unable to create clinic at this time") from exc
+    await line_queue.ring_account_emails()
+    await line_queue.ring_first_load(clinic.id)
+    return clinic
+
+
+async def _email_clinic_registered(db: AsyncSession, clinic: RegisteredClinics, admin: Actor) -> None:
+    """The "clinic is registered" email, saved with the clinic: to who registered it, and to the
+    DSO's owner when it is a DSO's clinic and someone else registered it."""
+    owner = await person_by_id(db, clinic.owner_id) if clinic.owner_id != admin.user_id else admin
+    recipients = {person.email: person for person in (admin, owner) if person.email}
+    details = {"clinic": clinic.clinic_name, "practice_system": practice_system_name(clinic),
+               "crm": crm_name(clinic.crm_type), "link": f"{settings.frontend_base_url}/clinic/{clinic.id}/settings"}
+    for email, person in recipients.items():
+        await account_emails.queue(db, to=email, kind="clinic_registered", data={"name": person.name, **details})

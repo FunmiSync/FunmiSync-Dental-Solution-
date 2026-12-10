@@ -13,7 +13,8 @@ cannot read raises UnexpectedAnswer.
 """
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol, runtime_checkable
+from collections.abc import Mapping
+from typing import Any, Protocol, runtime_checkable
 
 from app.schemas.api import patient_model
 
@@ -55,6 +56,87 @@ class PracticeAppointment:
     completed: bool    # the visit took place: the core never changes it
     changed_at: datetime | None
     read_at: datetime | None
+    clinic_number: int | None = None  # the system's clinic, when one database holds several
+
+
+@dataclass(frozen=True)
+class PatientDetails:
+    """A patient's details as the dental system keeps them: what a new CRM contact is made of."""
+    patient_id: int
+    first_name: str
+    last_name: str
+    birth_date: str   # YYYY-MM-DD, "" when the system has none
+    mobile_phone: str  # as staff typed it, "" when there is none
+    email: str        # "" when there is none
+
+
+@dataclass(frozen=True)
+class PracticeChange:
+    """One appointment the dental system says changed, read from its webhook (PracticeEvents).
+
+    Times are the clinic's wall-clock times, as in PracticeAppointment; changed_at is on the
+    system's own clock. status is in the core's words (app.domain.appointment_status), None for a
+    row the core does not sync (a planned appointment, a patient note). A deleted appointment
+    carries only its id (and its clinic, when the system says)."""
+    appointment_id: int
+    patient_id: int | None = None
+    chair: int | None = None      # None: in no chair
+    start: datetime | None = None
+    end: datetime | None = None
+    status: str | None = None
+    clinic_number: int | None = None  # the system's clinic, when one database holds several
+    changed_at: datetime | None = None
+    deleted: bool = False
+
+
+@runtime_checkable
+class PracticeEvents(Protocol):
+    """A dental system's webhook: who may send it, and what it says, in the core's words."""
+    name: str  # as in the webhook URL and the clinic's practice connection, e.g. "opendental"
+
+    def is_sender(self, *, headers: Mapping[str, str], keys: Mapping[str, str | None]) -> bool:
+        """Whether the request really comes from the clinic's own system. keys: the clinic's
+        saved keys, readable (named as in clinic_connections.CREDENTIAL_NAMES)."""
+
+    def read_events(self, *, headers: Mapping[str, str], body: Any) -> list[dict]:
+        """The webhook's changes, one per appointment, each kept as the system sent it (the
+        line reads it again with to_change). A row that is not an appointment the core can read
+        is left out, not refused: refusing would make the system send the whole batch again."""
+
+    def to_change(self, event: dict) -> PracticeChange:
+        """One stored event in the core's words."""
+
+    def as_change(self, saved: PracticeChange, now: PracticeAppointment | None) -> PracticeChange:
+        """The saved change's appointment as the system shows it now (PracticeSystem.appointment),
+        in the same words as to_change: deleted when the system no longer has it."""
+
+
+@dataclass(frozen=True)
+class FeedState:
+    """What the dental system says about sending a clinic's changes to FumiSync's webhook."""
+    connected: bool               # it sends every change FumiSync needs, from the computer asked for
+    problem: str | None = None    # its own report that sending failed, in its words; None: none
+    # Every change made before this moment (a wall-clock time on the system's own clock) has
+    # reached FumiSync, by the system's own record of its deliveries. None when it cannot say so
+    # for everything it sends: one just set up has delivered nothing yet. Being set up is not
+    # having delivered (Codex review, 2026-12-08): a sending that keeps failing is still connected.
+    delivered_until: datetime | None = None
+
+
+@runtime_checkable
+class PracticeFeed(Protocol):
+    """A dental system that sends its changes to a webhook once told where (OpenDental: its API
+    subscriptions). Each call leaves alone whatever other programs asked it to send."""
+
+    async def connect_feed(self, *, url: str, computer: str, start: datetime | None = None) -> FeedState:
+        """Make it send every appointment change to url, from that computer: add what is missing,
+        correct what differs, remove copies. Safe to call again at any time. What it adds sends
+        every change made since start (a wall-clock time on the system's own clock), or from now
+        when start is None; what already sends keeps its own place, and reports how far it has
+        delivered (FeedState.delivered_until)."""
+
+    async def disconnect_feed(self, *, url: str) -> int:
+        """Stop everything it sends to url; how many it stopped."""
 
 
 @dataclass(frozen=True)
@@ -71,6 +153,10 @@ class NewAppointment:
 class PracticeSystem(Protocol):
     name: str  # how the system is named to clinic staff, e.g. "OpenDental"
 
+    @classmethod
+    def for_clinic(cls, clinic: Any, keys: Mapping[str, str | None]) -> "PracticeSystem":
+        """The clinic's system, with these keys (named as in clinic_connections.CREDENTIAL_NAMES)."""
+
     async def find_patients(self, *, last_name: str, birth_date: str) -> list[PracticePatient]:
         """Patients with this last name and birth date (the system may match loosely). Raises
         IncompleteAnswer when they cannot all be read: a second identical patient left unseen
@@ -78,6 +164,14 @@ class PracticeSystem(Protocol):
 
     async def create_patient(self, patient: patient_model) -> int:
         """Add the patient; returns the system's patient id."""
+
+    async def patient(self, patient_id: int) -> PatientDetails | None:
+        """The patient's details; None when the system has no such patient."""
+
+    async def broken_kind(self, appointment_id: int, patient_id: int, *, broken_on: date | None) -> str | None:
+        """Why a Broken appointment broke, as the system records it: NO_SHOW or CANCELLED
+        (app.domain.appointment_status); None when it does not say. broken_on: the day it was
+        broken, on the system's clock, when known."""
 
     async def chair_bookings(self, chair: int, day: date) -> list[ChairBooking]:
         """Everything booked in this chair on this day. Raises IncompleteAnswer when it
@@ -105,6 +199,12 @@ class PracticeSystem(Protocol):
 
     async def add_popup(self, patient_id: int, text: str) -> None:
         """Add a pop-up note staff see when they open the patient."""
+
+    async def scheduled_events(self, first_day: date, last_day: date) -> list[dict]:
+        """Every appointment dated from first_day to last_day (both included, on the clinic's
+        calendar), as the events its webhook sends (PracticeEvents.to_change reads them): the
+        clinic's first load (services.first_load). Raises IncompleteAnswer when they cannot all
+        be read."""
 
     async def check_keys(self) -> None:
         """Ask the system something harmless (no patient data) with these keys. Raises

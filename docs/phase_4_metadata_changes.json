@@ -53,7 +53,7 @@
     ]
   },
   "inbound_events": {
-    "ddl": "\nCREATE TABLE inbound_events (\n\tclinic_id UUID NOT NULL, \n\tcrm_type VARCHAR NOT NULL, \n\tevent_id VARCHAR, \n\tcontact_id VARCHAR, \n\tjob_id VARCHAR, \n\tprocessing_status VARCHAR DEFAULT 'received' NOT NULL, \n\tattempt_count INTEGER DEFAULT '0' NOT NULL, \n\tfailure_reason VARCHAR, \n\tpayload TEXT NOT NULL, \n\treceived_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tprocessed_at TIMESTAMP WITH TIME ZONE, \n\tsync_log_id UUID, \n\tnext_attempt_at TIMESTAMP WITH TIME ZONE, \n\talert_id UUID, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE inbound_events (\n\tclinic_id UUID NOT NULL, \n\torigin VARCHAR DEFAULT 'crm' NOT NULL, \n\tcrm_type VARCHAR NOT NULL, \n\tevent_id VARCHAR, \n\tcontact_id VARCHAR, \n\tjob_id VARCHAR, \n\tprocessing_status VARCHAR DEFAULT 'received' NOT NULL, \n\tattempt_count INTEGER DEFAULT '0' NOT NULL, \n\tfailure_reason VARCHAR, \n\tpayload TEXT NOT NULL, \n\treceived_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tprocessed_at TIMESTAMP WITH TIME ZONE, \n\tsync_log_id UUID, \n\tnext_attempt_at TIMESTAMP WITH TIME ZONE, \n\talert_id UUID, \n\treplayed_at TIMESTAMP WITH TIME ZONE, \n\tfirst_load BOOLEAN DEFAULT 'false' NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_inbound_events_clinic_received_at ON inbound_events (clinic_id, received_at)",
       "CREATE INDEX ix_inbound_events_waiting ON inbound_events (clinic_id, received_at) WHERE processing_status IN ('queued', 'waiting', 'retrying', 'needs_attention', 'processing')",
@@ -61,7 +61,7 @@
     ]
   },
   "appointments": {
-    "ddl": "\nCREATE TABLE appointments (\n\t\"AptNum\" INTEGER, \n\tevent_id VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tprevious_status VARCHAR, \n\tstatus_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tstart_time VARCHAR NOT NULL, \n\tend_time VARCHAR NOT NULL, \n\tdate VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\tcommslog_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tpopups_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tlast_event_received_at TIMESTAMP WITH TIME ZONE, \n\tnote_hash VARCHAR, \n\tclinic_id UUID NOT NULL, \n\tpat_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT \"uq_clinic_AptNum\" UNIQUE (clinic_id, \"AptNum\"), \n\tCONSTRAINT uq_clinic_eventid UNIQUE (clinic_id, event_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(pat_id) REFERENCES patients (id) ON DELETE CASCADE\n)\n\n",
+    "ddl": "\nCREATE TABLE appointments (\n\t\"AptNum\" INTEGER, \n\tevent_id VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tprevious_status VARCHAR, \n\tstatus_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tstart_time VARCHAR NOT NULL, \n\tend_time VARCHAR NOT NULL, \n\tdate VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\tcommslog_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tpopups_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tlast_event_received_at TIMESTAMP WITH TIME ZONE, \n\tnote_hash VARCHAR, \n\tbroken_kind VARCHAR, \n\tclinic_id UUID NOT NULL, \n\tpat_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT \"uq_clinic_AptNum\" UNIQUE (clinic_id, \"AptNum\"), \n\tCONSTRAINT uq_clinic_eventid UNIQUE (clinic_id, event_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(pat_id) REFERENCES patients (id) ON DELETE CASCADE\n)\n\n",
     "indexes": [
       "CREATE UNIQUE INDEX ix_appointments_id ON appointments (id)"
     ]
@@ -74,8 +74,10 @@
     ]
   },
   "user_notifications": {
-    "ddl": "\nCREATE TABLE user_notifications (\n\tuser_id UUID NOT NULL, \n\talert_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_user_notification_alert UNIQUE (user_id, alert_id), \n\tFOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE, \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE CASCADE\n)\n\n",
+    "ddl": "\nCREATE TABLE user_notifications (\n\tuser_id UUID NOT NULL, \n\talert_id UUID, \n\tkind VARCHAR DEFAULT 'sync_alert' NOT NULL, \n\tclinic_id UUID, \n\tdso_id UUID, \n\tmessage TEXT, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_user_notification_alert UNIQUE (user_id, alert_id), \n\tCONSTRAINT ck_user_notification_about CHECK (alert_id IS NOT NULL OR ((clinic_id IS NOT NULL OR dso_id IS NOT NULL) AND message IS NOT NULL)), \n\tFOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE, \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE CASCADE, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE\n)\n\n",
     "indexes": [
+      "CREATE INDEX ix_user_notifications_clinic_id ON user_notifications (clinic_id)",
+      "CREATE INDEX ix_user_notifications_dso_id ON user_notifications (dso_id)",
       "CREATE INDEX ix_user_notifications_user_created ON user_notifications (user_id, created_at)",
       "CREATE UNIQUE INDEX ix_user_notifications_id ON user_notifications (id)"
     ]
@@ -96,9 +98,93 @@
     ]
   },
   "clinic_integrations": {
-    "ddl": "\nCREATE TABLE clinic_integrations (\n\tclinic_id UUID NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tprovider VARCHAR NOT NULL, \n\tcredentials JSON NOT NULL, \n\taccount_ref VARCHAR, \n\twebhook_secret VARCHAR, \n\tprevious_webhook_secret VARCHAR, \n\tprevious_secret_until TIMESTAMP WITH TIME ZONE, \n\tkeys_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tkeys_changed_by UUID, \n\tsecret_changed_at TIMESTAMP WITH TIME ZONE, \n\tsecret_changed_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_integration_kind UNIQUE (clinic_id, kind), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(keys_changed_by) REFERENCES users (id) ON DELETE SET NULL, \n\tFOREIGN KEY(secret_changed_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE clinic_integrations (\n\tclinic_id UUID NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tprovider VARCHAR NOT NULL, \n\tcredentials JSON NOT NULL, \n\taccount_ref VARCHAR, \n\twebhook_secret VARCHAR, \n\tkeys_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tkeys_changed_by UUID, \n\tsecret_changed_at TIMESTAMP WITH TIME ZONE, \n\tsecret_changed_by UUID, \n\tcomputer_name VARCHAR, \n\tfirst_load_done_at TIMESTAMP WITH TIME ZONE, \n\tchanges_connected_at TIMESTAMP WITH TIME ZONE, \n\tchanges_problem VARCHAR, \n\tchanges_check_at TIMESTAMP WITH TIME ZONE, \n\tlast_change_at TIMESTAMP WITH TIME ZONE, \n\tchanges_owed_from TIMESTAMP WITH TIME ZONE, \n\tchanges_resend_from TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_integration_kind UNIQUE (clinic_id, kind), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(keys_changed_by) REFERENCES users (id) ON DELETE SET NULL, \n\tFOREIGN KEY(secret_changed_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE UNIQUE INDEX ix_clinic_integrations_id ON clinic_integrations (id)"
+    ]
+  },
+  "users": {
+    "ddl": "\nCREATE TABLE users (\n\tfull_name VARCHAR NOT NULL, \n\temail VARCHAR NOT NULL, \n\tpassword VARCHAR NOT NULL, \n\tgoogle_sub VARCHAR, \n\tauth_provider VARCHAR DEFAULT 'local' NOT NULL, \n\ttoken_version INTEGER NOT NULL, \n\trefresh_jti VARCHAR, \n\tis_active BOOLEAN DEFAULT 'true' NOT NULL, \n\tdeactivated_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tUNIQUE (email)\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_users_is_active ON users (is_active)",
+      "CREATE UNIQUE INDEX ix_users_google_sub ON users (google_sub)",
+      "CREATE UNIQUE INDEX ix_users_id ON users (id)"
+    ]
+  },
+  "pending_signups": {
+    "ddl": "\nCREATE TABLE pending_signups (\n\temail VARCHAR NOT NULL, \n\tfull_name VARCHAR NOT NULL, \n\tpassword VARCHAR NOT NULL, \n\texpires_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tUNIQUE (email)\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_pending_signups_id ON pending_signups (id)"
+    ]
+  },
+  "email_codes": {
+    "ddl": "\nCREATE TABLE email_codes (\n\tpurpose VARCHAR NOT NULL, \n\temail VARCHAR NOT NULL, \n\tcode_hash VARCHAR, \n\texpires_at TIMESTAMP WITH TIME ZONE, \n\twrong_tries INTEGER DEFAULT '0' NOT NULL, \n\tsends INTEGER DEFAULT '0' NOT NULL, \n\twindow_started_at TIMESTAMP WITH TIME ZONE, \n\tlast_sent_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_email_code_purpose_email UNIQUE (purpose, email)\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_email_codes_id ON email_codes (id)"
+    ]
+  },
+  "outbound_emails": {
+    "ddl": "\nCREATE TABLE outbound_emails (\n\tto_email VARCHAR NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tdata TEXT, \n\treplace_key VARCHAR, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\texpires_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tnext_attempt_at TIMESTAMP WITH TIME ZONE, \n\tattempts INTEGER DEFAULT '0' NOT NULL, \n\tsent_at TIMESTAMP WITH TIME ZONE, \n\tlast_error VARCHAR, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id)\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_outbound_emails_due ON outbound_emails (next_attempt_at) WHERE next_attempt_at IS NOT NULL",
+      "CREATE INDEX ix_outbound_emails_waiting ON outbound_emails (to_email, replace_key) WHERE next_attempt_at IS NOT NULL",
+      "CREATE UNIQUE INDEX ix_outbound_emails_id ON outbound_emails (id)"
+    ]
+  },
+  "Dsos": {
+    "ddl": "\nCREATE TABLE \"Dsos\" (\n\tname VARCHAR NOT NULL, \n\tuser_id UUID NOT NULL, \n\tshares_practice_database BOOLEAN DEFAULT 'false' NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_dso_user_id UNIQUE (user_id), \n\tFOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX \"ix_Dsos_id\" ON \"Dsos\" (id)"
+    ]
+  },
+  "dso_practice_feeds": {
+    "ddl": "\nCREATE TABLE dso_practice_feeds (\n\tdso_id UUID NOT NULL, \n\tprovider VARCHAR NOT NULL, \n\tcomputer_name VARCHAR, \n\tsender_clinic_id UUID, \n\tchanges_connected_at TIMESTAMP WITH TIME ZONE, \n\tchanges_problem VARCHAR, \n\tchanges_check_at TIMESTAMP WITH TIME ZONE, \n\tlast_change_at TIMESTAMP WITH TIME ZONE, \n\tchanges_owed_from TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_dso_practice_feed UNIQUE (dso_id), \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(sender_clinic_id) REFERENCES registered_clinics (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_dso_practice_feeds_id ON dso_practice_feeds (id)"
+    ]
+  },
+  "practice_sending_cleanups": {
+    "ddl": "\nCREATE TABLE practice_sending_cleanups (\n\tclinic_id UUID NOT NULL, \n\turl TEXT NOT NULL, \n\tkeys TEXT NOT NULL, \n\tattempts INTEGER DEFAULT '0' NOT NULL, \n\tnext_try_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_practice_sending_cleanups_clinic_id ON practice_sending_cleanups (clinic_id)",
+      "CREATE UNIQUE INDEX ix_practice_sending_cleanups_id ON practice_sending_cleanups (id)"
+    ]
+  },
+  "clinic_first_loads": {
+    "ddl": "\nCREATE TABLE clinic_first_loads (\n\tclinic_id UUID NOT NULL, \n\tstage VARCHAR DEFAULT 'testing_keys' NOT NULL, \n\ttest_at TIMESTAMP WITH TIME ZONE, \n\tuntested_since TIMESTAMP WITH TIME ZONE, \n\tproblem TEXT, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tappointments INTEGER, \n\tqueued INTEGER, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tUNIQUE (clinic_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_clinic_first_loads_id ON clinic_first_loads (id)"
+    ]
+  },
+  "wallet_transfers": {
+    "ddl": "\nCREATE TABLE wallet_transfers (\n\tfrom_wallet_id UUID NOT NULL, \n\tto_wallet_id UUID NOT NULL, \n\tinitiated_by_user_id UUID, \n\tamount_minor BIGINT NOT NULL, \n\tcurrency VARCHAR DEFAULT 'USD' NOT NULL, \n\tstatus wallet_transfer_status_enum DEFAULT 'PENDING' NOT NULL, \n\texternal_transaction_id VARCHAR, \n\tidempotency_key VARCHAR NOT NULL, \n\tcompleted_at TIMESTAMP WITH TIME ZONE, \n\tfailure_reason VARCHAR, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tnext_check_at TIMESTAMP WITH TIME ZONE, \n\tperson_told_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(from_wallet_id) REFERENCES wallets (id) ON DELETE CASCADE, \n\tFOREIGN KEY(to_wallet_id) REFERENCES wallets (id) ON DELETE CASCADE, \n\tFOREIGN KEY(initiated_by_user_id) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_wallet_transfers_external_transaction_id ON wallet_transfers (external_transaction_id)",
+      "CREATE INDEX ix_wallet_transfers_from_wallet_id ON wallet_transfers (from_wallet_id)",
+      "CREATE INDEX ix_wallet_transfers_initiated_by_user_id ON wallet_transfers (initiated_by_user_id)",
+      "CREATE INDEX ix_wallet_transfers_next_check_at ON wallet_transfers (next_check_at)",
+      "CREATE INDEX ix_wallet_transfers_status ON wallet_transfers (status)",
+      "CREATE INDEX ix_wallet_transfers_to_wallet_id ON wallet_transfers (to_wallet_id)",
+      "CREATE UNIQUE INDEX ix_wallet_transfers_id ON wallet_transfers (id)",
+      "CREATE UNIQUE INDEX ix_wallet_transfers_idempotency_key ON wallet_transfers (idempotency_key)"
+    ]
+  },
+  "payment_transactions": {
+    "ddl": "\nCREATE TABLE payment_transactions (\n\tdso_id UUID, \n\tclinic_id UUID, \n\twallet_id UUID, \n\tsubscription_id UUID, \n\tprovider payment_transaction_provider_enum NOT NULL, \n\tpurpose VARCHAR NOT NULL, \n\tamount_minor BIGINT NOT NULL, \n\tfee_minor BIGINT DEFAULT '0' NOT NULL, \n\tstarted_by_user_id UUID, \n\tprovider_fee_minor BIGINT, \n\tcurrency VARCHAR DEFAULT 'USD' NOT NULL, \n\texternal_payment_id VARCHAR, \n\tstatus payment_transaction_status_enum DEFAULT 'PENDING' NOT NULL, \n\tidempotency_key VARCHAR NOT NULL, \n\tfailure_reason VARCHAR, \n\tdetails JSON, \n\tsucceeded_at TIMESTAMP WITH TIME ZONE, \n\tfailed_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE SET NULL, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE SET NULL, \n\tFOREIGN KEY(wallet_id) REFERENCES wallets (id) ON DELETE SET NULL, \n\tFOREIGN KEY(subscription_id) REFERENCES billing_subscriptions (id) ON DELETE SET NULL, \n\tFOREIGN KEY(started_by_user_id) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_payment_transactions_clinic_created ON payment_transactions (clinic_id, created_at)",
+      "CREATE INDEX ix_payment_transactions_clinic_id ON payment_transactions (clinic_id)",
+      "CREATE INDEX ix_payment_transactions_dso_created ON payment_transactions (dso_id, created_at)",
+      "CREATE INDEX ix_payment_transactions_dso_id ON payment_transactions (dso_id)",
+      "CREATE INDEX ix_payment_transactions_provider ON payment_transactions (provider)",
+      "CREATE INDEX ix_payment_transactions_purpose ON payment_transactions (purpose)",
+      "CREATE INDEX ix_payment_transactions_status ON payment_transactions (status)",
+      "CREATE INDEX ix_payment_transactions_subscription_id ON payment_transactions (subscription_id)",
+      "CREATE INDEX ix_payment_transactions_wallet_created ON payment_transactions (wallet_id, created_at)",
+      "CREATE INDEX ix_payment_transactions_wallet_id ON payment_transactions (wallet_id)",
+      "CREATE UNIQUE INDEX ix_payment_transactions_external_payment_id ON payment_transactions (external_payment_id)",
+      "CREATE UNIQUE INDEX ix_payment_transactions_id ON payment_transactions (id)",
+      "CREATE UNIQUE INDEX ix_payment_transactions_idempotency_key ON payment_transactions (idempotency_key)"
     ]
   }
 }

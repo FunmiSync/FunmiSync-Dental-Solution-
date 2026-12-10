@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.controllers.billing.dependencies import get_toroforge_wallet_transfer_service
@@ -33,6 +33,7 @@ async def transfer_from_dso_to_clinic(
     clinic_id: UUID,
     payload: toroforge_wallet_transfer_request,
     request: Request,
+    response: Response,
     current_user: Users = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
     idempotency_key: str = Header(..., alias="Idempotency-Key"),
@@ -74,4 +75,7 @@ async def transfer_from_dso_to_clinic(
             "status": result.get("status"),
         },
     )
+    if result.get("status") == "pending":
+        # ToroForge has not confirmed it yet: accepted, being confirmed (owner, 2026-12-09).
+        response.status_code = status.HTTP_202_ACCEPTED
     return result

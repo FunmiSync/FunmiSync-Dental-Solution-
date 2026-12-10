@@ -1,5 +1,5 @@
 """Matching a CRM contact to one patient in the clinic's dental system, or adding them."""
-from app.domain.errors import IncompleteAnswer, RequestRefused
+from app.domain.errors import IncompleteAnswer, ProviderBusy, RequestRefused
 from app.integrations.practice.ports import PracticeSystem
 from app.services.external_operations import ExternalOperations, OutcomeNeedsPerson, OutcomeNotKnownYet, stored_request
 from app.services.reconciliation_checks import (
@@ -132,6 +132,8 @@ class PatientService():
             return await self.practice.find_patients(last_name=last_name, birth_date=birth_date) or []
         except IncompleteAnswer:
             return None
+        except ProviderBusy:
+            raise  # it only asked FumiSync to wait its turn: no failure to log
         except Exception:
             log.error("The dental system failed to search for the patient",
                       extra={"clinic": self.clinic_id, "contact_ref": fingerprint_value(contact_id)})

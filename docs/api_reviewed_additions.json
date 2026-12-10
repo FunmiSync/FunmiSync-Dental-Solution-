@@ -1595,7 +1595,7 @@
     }
   },
   "clinic_settings": {
-    "_reviewed": "2026-12-03: new routes only, existing routes unchanged (the clinic settings page). GET /clinics/{clinic_id}/settings: the clinic's whole team; can_edit says whether the viewer may change it. Saved keys are never returned: keys_saved, keys_changed_at and keys_changed_by (name, email) only; the CRM's location_id and calendar_id are shown. Changes, for the clinic's admins and managers: PUT dental-keys and PUT crm-connection (api_key, location_id and calendar_id together; checked with the provider first; 400 when it refuses them; checked=false when it could not answer and they were saved anyway), PUT chair-map and PATCH (clinic_name, clinic_timezone; 204), POST webhook-secret (the new secret, shown once; the old one works until old_secret_works_until, null with stop_old_now) and DELETE webhook-secret/old. A switched-off clinic: 403.",
+    "_reviewed": "2026-12-03: new routes only, existing routes unchanged (the clinic settings page). GET /clinics/{clinic_id}/settings: the clinic's whole team; can_edit says whether the viewer may change it. Saved keys are never returned: keys_saved, keys_changed_at and keys_changed_by (name, email) only; the CRM's location_id and calendar_id are shown. Changes, for the clinic's admins and managers: PUT dental-keys and PUT crm-connection (api_key, location_id and calendar_id together; checked with the provider first; 400 when it refuses them; checked=false when it could not answer and they were saved anyway), PUT chair-map and PATCH (clinic_name, clinic_timezone; 204), POST webhook-secret (the new secret; the old one works until old_secret_works_until, null with stop_old_now) and DELETE webhook-secret/old. A switched-off clinic: 403. 2026-12-06: GET /webhook/{clinic_id}/webhook-config, which shows the current secret, is open to the clinic's whole team (it was admins and managers only); its answer is unchanged, and no DSO role opens it. 2026-12-06 (the owner's decision): a new webhook secret stops the old one at once. POST webhook-secret takes no body (stop_old_now is gone) and answers webhook_url, header_name, header_value and message (old_secret_works_until is gone); DELETE webhook-secret/old is gone; crm_settings_out loses old_webhook_secret_works_until. The clinic's whole team is told in the app (notification problem webhook_secret_changed) until the CRM sends the new secret.",
     "contract_routes": [
       {
         "method": "GET",
@@ -1713,29 +1713,6 @@
         "path": "/clinics/{clinic_id}/settings/webhook-secret",
         "options": {
           "response_model": "webhook_secret_rotated_out"
-        },
-        "parameters": [
-          {
-            "name": "clinic_id",
-            "type": "UUID"
-          },
-          {
-            "name": "payload",
-            "type": "webhook_secret_rotate_in"
-          },
-          {
-            "name": "current_user",
-            "type": "Users",
-            "default": "Depends(get_current_user)",
-            "dependency": "get_current_user"
-          }
-        ]
-      },
-      {
-        "method": "DELETE",
-        "path": "/clinics/{clinic_id}/settings/webhook-secret/old",
-        "options": {
-          "response_model": "webhook_secret_stopped_out"
         },
         "parameters": [
           {
@@ -1884,11 +1861,6 @@
             "type": "Optional[settings_changed_by_out]",
             "required": false,
             "default": null
-          },
-          "old_webhook_secret_works_until": {
-            "type": "Optional[datetime]",
-            "required": false,
-            "default": null
           }
         }
       },
@@ -1972,37 +1944,13 @@
           }
         }
       },
-      "webhook_secret_rotate_in": {
-        "bases": [
-          "BaseModel"
-        ],
-        "fields": {
-          "stop_old_now": {
-            "type": "bool",
-            "required": false,
-            "default": false
-          }
-        }
-      },
       "webhook_secret_rotated_out": {
         "bases": [
           "webhook_config_out"
         ],
         "fields": {
-          "old_secret_works_until": {
-            "type": "Optional[datetime]",
-            "required": false,
-            "default": null
-          }
-        }
-      },
-      "webhook_secret_stopped_out": {
-        "bases": [
-          "BaseModel"
-        ],
-        "fields": {
-          "stopped": {
-            "type": "bool",
+          "message": {
+            "type": "str",
             "required": true
           }
         }
@@ -2279,7 +2227,7 @@
             "Clinic Settings"
           ],
           "summary": "Rotate Webhook Secret",
-          "description": "A new secret, shown once: paste it into the CRM workflow. The old one keeps working for\n24 hours, or until the CRM sends the new one; stop_old_now ends it at once.",
+          "description": "A new secret: paste it into the CRM workflow now. The old one stops at once, and the\nclinic's whole team is told in the app until the CRM sends the new one.",
           "operationId": "rotate_webhook_secret_clinics__clinic_id__settings_webhook_secret_post",
           "security": [
             {
@@ -2298,16 +2246,6 @@
               }
             }
           ],
-          "requestBody": {
-            "required": true,
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/webhook_secret_rotate_in"
-                }
-              }
-            }
-          },
           "responses": {
             "200": {
               "description": "Successful Response",
@@ -2315,54 +2253,6 @@
                 "application/json": {
                   "schema": {
                     "$ref": "#/components/schemas/webhook_secret_rotated_out"
-                  }
-                }
-              }
-            },
-            "422": {
-              "description": "Validation Error",
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/HTTPValidationError"
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-      "/clinics/{clinic_id}/settings/webhook-secret/old": {
-        "delete": {
-          "tags": [
-            "Clinic Settings"
-          ],
-          "summary": "Stop Old Webhook Secret",
-          "operationId": "stop_old_webhook_secret_clinics__clinic_id__settings_webhook_secret_old_delete",
-          "security": [
-            {
-              "OAuth2PasswordBearer": []
-            }
-          ],
-          "parameters": [
-            {
-              "name": "clinic_id",
-              "in": "path",
-              "required": true,
-              "schema": {
-                "type": "string",
-                "format": "uuid",
-                "title": "Clinic Id"
-              }
-            }
-          ],
-          "responses": {
-            "200": {
-              "description": "Successful Response",
-              "content": {
-                "application/json": {
-                  "schema": {
-                    "$ref": "#/components/schemas/webhook_secret_stopped_out"
                   }
                 }
               }
@@ -2585,18 +2475,6 @@
                 "type": "null"
               }
             ]
-          },
-          "old_webhook_secret_works_until": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date-time"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Old Webhook Secret Works Until"
           }
         },
         "type": "object",
@@ -2718,17 +2596,6 @@
         ],
         "title": "settings_changed_by_out"
       },
-      "webhook_secret_rotate_in": {
-        "properties": {
-          "stop_old_now": {
-            "type": "boolean",
-            "title": "Stop Old Now",
-            "default": false
-          }
-        },
-        "type": "object",
-        "title": "webhook_secret_rotate_in"
-      },
       "webhook_secret_rotated_out": {
         "properties": {
           "webhook_url": {
@@ -2743,7 +2610,526 @@
             "type": "string",
             "title": "Header Value"
           },
-          "old_secret_works_until": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "webhook_url",
+          "header_name",
+          "header_value",
+          "message"
+        ],
+        "title": "webhook_secret_rotated_out"
+      }
+    }
+  },
+  "emr_choice": {
+    "_reviewed": "2026-12-06 (the owner's decision): the clinic registration form (cliniccreate, POST /clinics/ and POST /clinics/dso/{dso_id}) gains the required emr_type, the clinic's dental system, as it has crm_type. The form already asked for it; until now the field was not in the schema, so Pydantic dropped it and every clinic was saved as OpenDental. It is saved on the clinic's practice connection; the frontend offers only the systems FumiSync syncs. No other route changes.",
+    "contract_schemas": {
+      "cliniccreate": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "crm_type": {
+            "type": "str",
+            "required": true
+          },
+          "emr_type": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_number": {
+            "type": "int",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "od_developer_key": {
+            "type": "str",
+            "required": true
+          },
+          "od_customer_key": {
+            "type": "str",
+            "required": true
+          },
+          "crm_api_key": {
+            "type": "str",
+            "required": true
+          },
+          "location_id": {
+            "type": "str",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "str",
+            "required": true
+          },
+          "operatory_calendar_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": true,
+            "default": "Field()"
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "cliniccreate": {
+        "properties": {
+          "crm_type": {
+            "type": "string",
+            "title": "Crm Type"
+          },
+          "emr_type": {
+            "type": "string",
+            "title": "Emr Type"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_number": {
+            "type": "integer",
+            "title": "Clinic Number"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "od_developer_key": {
+            "type": "string",
+            "title": "Od Developer Key"
+          },
+          "od_customer_key": {
+            "type": "string",
+            "title": "Od Customer Key"
+          },
+          "crm_api_key": {
+            "type": "string",
+            "title": "Crm Api Key"
+          },
+          "location_id": {
+            "type": "string",
+            "title": "Location Id"
+          },
+          "calendar_id": {
+            "type": "string",
+            "title": "Calendar Id"
+          },
+          "operatory_calendar_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Operatory Calendar Map"
+          }
+        },
+        "type": "object",
+        "required": [
+          "crm_type",
+          "emr_type",
+          "clinic_name",
+          "clinic_number",
+          "clinic_timezone",
+          "od_developer_key",
+          "od_customer_key",
+          "crm_api_key",
+          "location_id",
+          "calendar_id",
+          "operatory_calendar_map"
+        ],
+        "title": "cliniccreate"
+      }
+    }
+  },
+  "practice_webhook": {
+    "_reviewed": "2026-12-08: one new route only, existing routes unchanged (OpenDental -> GoHighLevel, the owner's 'build'). POST /webhook/practice/{emr_type}/{clinic_id}: the clinic's dental system sends its changed appointment rows. The sender is checked before the body is read (OpenDental: the clinic's customer key in the Authorization header; 403 otherwise, 404 for an unknown clinic, 403 when emr_type is not the clinic's dental system or the clinic is switched off). 200 answers received and queued counts; a non-2xx answer makes the dental system send the batch again.",
+    "contract_routes": [
+      {
+        "method": "POST",
+        "path": "/webhook/practice/{emr_type}/{clinic_id}",
+        "options": {
+          "status_code": 200,
+          "response_model": "practice_webhook_response"
+        },
+        "parameters": [
+          {
+            "name": "emr_type",
+            "type": "str"
+          },
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "practice_webhook_response": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "status": {
+            "type": "int",
+            "required": true
+          },
+          "received": {
+            "type": "int",
+            "required": true
+          },
+          "queued": {
+            "type": "int",
+            "required": true
+          },
+          "clinic": {
+            "type": "UUID",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/webhook/practice/{emr_type}/{clinic_id}": {
+        "post": {
+          "tags": [
+            "Dental System Webhooks"
+          ],
+          "summary": "Practice Webhook",
+          "operationId": "practice_webhook_webhook_practice__emr_type___clinic_id__post",
+          "parameters": [
+            {
+              "name": "emr_type",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Emr Type"
+              }
+            },
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/practice_webhook_response"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          },
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "The dental system's own webhook payload, read by its adapter."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "practice_webhook_response": {
+        "properties": {
+          "status": {
+            "type": "integer",
+            "title": "Status"
+          },
+          "received": {
+            "type": "integer",
+            "title": "Received"
+          },
+          "queued": {
+            "type": "integer",
+            "title": "Queued"
+          },
+          "clinic": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "received",
+          "queued",
+          "clinic"
+        ],
+        "title": "practice_webhook_response",
+        "description": "What the dental system's webhook is told: how many changes it sent, and how many joined the\nclinic's line (the rest cannot change anything in the CRM)."
+      }
+    }
+  },
+  "practice_changes": {
+    "_reviewed": "2026-12-08: OpenDental -> GoHighLevel part 2 (the owner's 'build'). New: PUT /clinics/{clinic_id}/settings/dental-computer (admins and managers; the computer that sends the dental system's changes; FumiSync makes the dental system's subscriptions once the clinic's first load is finished, owner 2026-12-08), and the same dental-system webhook with a word added to its address (not in the OpenAPI document: OpenDental's own example posts to the URL with one added). Changed, additively: the settings page's dental_system gains a required 'changes' object (status, message, computer name, since when connected, last change); existing fields unchanged. The frontend shows it and the computer-name box.",
+    "contract_routes": [
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/dental-computer",
+        "options": {
+          "response_model": "dental_computer_saved_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "dental_computer_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/webhook/practice/{emr_type}/{clinic_id}/{suffix:path}",
+        "options": {
+          "status_code": 200,
+          "response_model": "practice_webhook_response"
+        },
+        "parameters": [
+          {
+            "name": "emr_type",
+            "type": "str"
+          },
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "suffix",
+            "type": "str"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "dental_changes_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "status": {
+            "type": "Literal['no_computer', 'waiting_for_first_load', 'connecting', 'connected', 'problem']",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "connected_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "last_change_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dental_computer_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dental_computer_saved_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "connected": {
+            "type": "bool",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "dental_system_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "provider": {
+            "type": "str",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "keys_saved": {
+            "type": "bool",
+            "required": true
+          },
+          "keys_changed_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "keys_changed_by": {
+            "type": "Optional[settings_changed_by_out]",
+            "required": false,
+            "default": null
+          },
+          "changes": {
+            "type": "dental_changes_out",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/clinics/{clinic_id}/settings/dental-computer": {
+        "put": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Change Dental Computer",
+          "description": "The computer that sends the dental system's changes to FumiSync. FumiSync tells the\nsystem to send them once the clinic's first load is finished; saving again asks again.",
+          "operationId": "change_dental_computer_clinics__clinic_id__settings_dental_computer_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/dental_computer_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/dental_computer_saved_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "dental_changes_out": {
+        "properties": {
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_computer",
+              "waiting_for_first_load",
+              "connecting",
+              "connected",
+              "problem"
+            ],
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "connected_at": {
             "anyOf": [
               {
                 "type": "string",
@@ -2753,29 +3139,4278 @@
                 "type": "null"
               }
             ],
-            "title": "Old Secret Works Until"
+            "title": "Connected At"
+          },
+          "last_change_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Change At"
           }
         },
         "type": "object",
         "required": [
-          "webhook_url",
-          "header_name",
-          "header_value"
+          "status",
+          "message"
         ],
-        "title": "webhook_secret_rotated_out"
+        "title": "dental_changes_out",
+        "description": "The dental system's own changes, sent to FumiSync (services.practice_changes)."
       },
-      "webhook_secret_stopped_out": {
+      "dental_computer_in": {
         "properties": {
-          "stopped": {
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          }
+        },
+        "type": "object",
+        "title": "dental_computer_in",
+        "description": "The computer that sends the dental system's changes (OpenDental: the server running its\nAPI Service). Kept in capitals, as Windows gives it. None or \"\": remove it."
+      },
+      "dental_computer_saved_out": {
+        "properties": {
+          "connected": {
             "type": "boolean",
-            "title": "Stopped"
+            "title": "Connected"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
           }
         },
         "type": "object",
         "required": [
-          "stopped"
+          "connected",
+          "message"
         ],
-        "title": "webhook_secret_stopped_out"
+        "title": "dental_computer_saved_out"
+      },
+      "dental_system_settings_out": {
+        "properties": {
+          "provider": {
+            "type": "string",
+            "title": "Provider"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "keys_saved": {
+            "type": "boolean",
+            "title": "Keys Saved"
+          },
+          "keys_changed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keys Changed At"
+          },
+          "keys_changed_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/settings_changed_by_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "changes": {
+            "$ref": "#/components/schemas/dental_changes_out"
+          }
+        },
+        "type": "object",
+        "required": [
+          "provider",
+          "name",
+          "keys_saved",
+          "changes"
+        ],
+        "title": "dental_system_settings_out"
+      }
+    }
+  },
+  "account_emails": {
+    "_reviewed": "2026-12-08: email codes (owner: no code, no account). POST /register answers 202 with signup_started_out (a 6-digit code is emailed; no account yet) instead of 201 userout, which is removed; POST /register/verify creates the account and logs in (loginresponse); POST /register/resend-code; POST /password/forgot and /password/reset. username becomes full_name in usercreate, google_register_request (now optional: Google's name) and my_workspaces_out. The frontend must send full_name, show the code screen after /register, and treat 403 from /login as 'finish signing up'.",
+    "contract_routes": [
+      {
+        "method": "POST",
+        "path": "/password/forgot",
+        "options": {
+          "status_code": "status.HTTP_202_ACCEPTED",
+          "response_model": "message_out"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "email_request"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/password/reset",
+        "options": {
+          "status_code": "status.HTTP_200_OK",
+          "response_model": "message_out"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "password_reset_request"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/register/resend-code",
+        "options": {
+          "status_code": "status.HTTP_202_ACCEPTED",
+          "response_model": "signup_started_out"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "email_request"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/register/verify",
+        "options": {
+          "status_code": "status.HTTP_201_CREATED",
+          "response_model": "loginresponse"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "signup_verify_request"
+          }
+        ]
+      }
+    ],
+    "changed_routes": [
+      {
+        "method": "POST",
+        "path": "/register",
+        "options": {
+          "status_code": "status.HTTP_202_ACCEPTED",
+          "response_model": "signup_started_out"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "usercreate"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/register/google",
+        "options": {
+          "status_code": "status.HTTP_201_CREATED",
+          "response_model": "loginresponse"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "google_register_request"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "signup_started_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "email": {
+            "type": "EmailStr",
+            "required": true
+          },
+          "code_expires_in": {
+            "type": "int",
+            "required": true
+          },
+          "resend_after": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "signup_verify_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "email": {
+            "type": "EmailStr",
+            "required": true
+          },
+          "code": {
+            "type": "str",
+            "required": true
+          },
+          "password": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "email_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "email": {
+            "type": "EmailStr",
+            "required": true
+          }
+        }
+      },
+      "password_reset_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "email": {
+            "type": "EmailStr",
+            "required": true
+          },
+          "code": {
+            "type": "str",
+            "required": true
+          },
+          "new_password": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "message_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "message": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "usercreate": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "full_name": {
+            "type": "str",
+            "required": true
+          },
+          "email": {
+            "type": "EmailStr",
+            "required": true
+          },
+          "password": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "google_register_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "full_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "credential": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "my_workspaces_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "user_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "workspace_count": {
+            "type": "int",
+            "required": true
+          },
+          "workspaces": {
+            "type": "List[workspace_item]",
+            "required": true
+          },
+          "default_workspace": {
+            "type": "Optional[workspace_ref]",
+            "required": false,
+            "default": null
+          },
+          "full_name": {
+            "type": "str",
+            "required": true
+          }
+        }
+      }
+    },
+    "removed_schemas": [
+      "userout"
+    ],
+    "openapi_paths": {
+      "/password/forgot": {
+        "post": {
+          "tags": [
+            "Auth"
+          ],
+          "summary": "Forgot Password",
+          "description": "The same answer whatever the email: whether an account uses it stays private.",
+          "operationId": "forgot_password_password_forgot_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/email_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "202": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/message_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/password/reset": {
+        "post": {
+          "tags": [
+            "Auth"
+          ],
+          "summary": "Reset Password",
+          "operationId": "reset_password_password_reset_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/password_reset_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/message_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/register": {
+        "post": {
+          "tags": [
+            "Registration"
+          ],
+          "summary": "Registration",
+          "description": "No account yet: a 6-digit code is emailed, and the account is created when it is entered\n(/register/verify).",
+          "operationId": "registration_register_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/usercreate"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "202": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/signup_started_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/register/google": {
+        "post": {
+          "tags": [
+            "Registration"
+          ],
+          "summary": "Register With Google",
+          "operationId": "register_with_google_register_google_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/google_register_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/loginresponse"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/register/resend-code": {
+        "post": {
+          "tags": [
+            "Registration"
+          ],
+          "summary": "Resend Registration Code",
+          "operationId": "resend_registration_code_register_resend_code_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/email_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "202": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/signup_started_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/register/verify": {
+        "post": {
+          "tags": [
+            "Registration"
+          ],
+          "summary": "Verify Registration",
+          "description": "The right code creates the account and logs the person in.",
+          "operationId": "verify_registration_register_verify_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/signup_verify_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/loginresponse"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "signup_started_out": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          },
+          "code_expires_in": {
+            "type": "integer",
+            "title": "Code Expires In"
+          },
+          "resend_after": {
+            "type": "integer",
+            "title": "Resend After"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "email",
+          "code_expires_in",
+          "resend_after"
+        ],
+        "title": "signup_started_out",
+        "description": "The sign-up waits for its code: no account exists until the code is entered."
+      },
+      "signup_verify_request": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "password": {
+            "type": "string",
+            "title": "Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "code",
+          "password"
+        ],
+        "title": "signup_verify_request"
+      },
+      "email_request": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "title": "email_request"
+      },
+      "password_reset_request": {
+        "properties": {
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "new_password": {
+            "type": "string",
+            "title": "New Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email",
+          "code",
+          "new_password"
+        ],
+        "title": "password_reset_request"
+      },
+      "message_out": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message"
+        ],
+        "title": "message_out"
+      },
+      "usercreate": {
+        "properties": {
+          "full_name": {
+            "type": "string",
+            "title": "Full Name"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          },
+          "password": {
+            "type": "string",
+            "title": "Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "full_name",
+          "email",
+          "password"
+        ],
+        "title": "usercreate"
+      },
+      "google_register_request": {
+        "properties": {
+          "full_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Full Name"
+          },
+          "credential": {
+            "type": "string",
+            "title": "Credential"
+          }
+        },
+        "type": "object",
+        "required": [
+          "credential"
+        ],
+        "title": "google_register_request"
+      },
+      "my_workspaces_out": {
+        "properties": {
+          "user_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "User Id"
+          },
+          "workspace_count": {
+            "type": "integer",
+            "title": "Workspace Count"
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/workspace_item"
+            },
+            "type": "array",
+            "title": "Workspaces"
+          },
+          "default_workspace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/workspace_ref"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "full_name": {
+            "type": "string",
+            "title": "Full Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "user_id",
+          "workspace_count",
+          "workspaces",
+          "full_name"
+        ],
+        "title": "my_workspaces_out"
+      }
+    },
+    "openapi_removed_schemas": [
+      "userout"
+    ]
+  },
+  "shared_practice_database": {
+    "_reviewed": "2026-12-08: a DSO whose clinics share one dental-system database (owner). New routes only: the shared database's webhook, and the DSO's dental-system settings. registerdso and cliniccreate gain optional fields (shares_practice_database, emr_type, computer_name), dsoout and dental_changes_out gain shares_practice_database / shared (default false): existing requests and readers are unchanged.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/dsos/{dso_id}/settings/dental-system",
+        "options": {
+          "response_model": "dso_dental_system_out"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/dsos/{dso_id}/settings/dental-system",
+        "options": {
+          "response_model": "dso_dental_system_saved_out"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "dso_dental_system_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/webhook/practice/{emr_type}/dso/{dso_id}",
+        "options": {
+          "status_code": 200,
+          "response_model": "shared_practice_webhook_response"
+        },
+        "parameters": [
+          {
+            "name": "emr_type",
+            "type": "str"
+          },
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/webhook/practice/{emr_type}/dso/{dso_id}/{suffix:path}",
+        "options": {
+          "status_code": 200,
+          "response_model": "shared_practice_webhook_response"
+        },
+        "parameters": [
+          {
+            "name": "emr_type",
+            "type": "str"
+          },
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "suffix",
+            "type": "str"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "shared_practice_webhook_response": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "status": {
+            "type": "int",
+            "required": true
+          },
+          "received": {
+            "type": "int",
+            "required": true
+          },
+          "queued": {
+            "type": "int",
+            "required": true
+          },
+          "ignored": {
+            "type": "int",
+            "required": true
+          },
+          "dso": {
+            "type": "UUID",
+            "required": true
+          }
+        }
+      },
+      "registerdso": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "shares_practice_database": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          },
+          "emr_type": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dsoout": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "shares_practice_database": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "cliniccreate": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "crm_type": {
+            "type": "str",
+            "required": true
+          },
+          "emr_type": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_number": {
+            "type": "int",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "od_developer_key": {
+            "type": "str",
+            "required": true
+          },
+          "od_customer_key": {
+            "type": "str",
+            "required": true
+          },
+          "crm_api_key": {
+            "type": "str",
+            "required": true
+          },
+          "location_id": {
+            "type": "str",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "str",
+            "required": true
+          },
+          "operatory_calendar_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": true,
+            "default": "Field()"
+          },
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dental_changes_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "status": {
+            "type": "Literal['no_computer', 'waiting_for_first_load', 'connecting', 'connected', 'problem']",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "connected_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "last_change_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "shared": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "dso_dental_system_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "shares_practice_database": {
+            "type": "bool",
+            "required": true
+          },
+          "emr_type": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dso_dental_system_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "dso_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "shares_practice_database": {
+            "type": "bool",
+            "required": true
+          },
+          "can_edit": {
+            "type": "bool",
+            "required": true
+          },
+          "emr_type": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "changes": {
+            "type": "Optional[dental_changes_out]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "dso_dental_system_saved_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "shares_practice_database": {
+            "type": "bool",
+            "required": true
+          },
+          "connected": {
+            "type": "bool",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/webhook/practice/{emr_type}/dso/{dso_id}": {
+        "post": {
+          "tags": [
+            "Dental System Webhooks"
+          ],
+          "summary": "Shared Practice Webhook",
+          "operationId": "shared_practice_webhook_webhook_practice__emr_type__dso__dso_id__post",
+          "parameters": [
+            {
+              "name": "emr_type",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Emr Type"
+              }
+            },
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/shared_practice_webhook_response"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          },
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "The dental system's own webhook payload, read by its adapter."
+                }
+              }
+            }
+          }
+        }
+      },
+      "/dsos/{dso_id}/settings/dental-system": {
+        "get": {
+          "tags": [
+            "DSO Settings"
+          ],
+          "summary": "Get Dso Dental System",
+          "operationId": "get_dso_dental_system_dsos__dso_id__settings_dental_system_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/dso_dental_system_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "put": {
+          "tags": [
+            "DSO Settings"
+          ],
+          "summary": "Change Dso Dental System",
+          "operationId": "change_dso_dental_system_dsos__dso_id__settings_dental_system_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/dso_dental_system_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/dso_dental_system_saved_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "cliniccreate": {
+        "properties": {
+          "crm_type": {
+            "type": "string",
+            "title": "Crm Type"
+          },
+          "emr_type": {
+            "type": "string",
+            "title": "Emr Type"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_number": {
+            "type": "integer",
+            "title": "Clinic Number"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "od_developer_key": {
+            "type": "string",
+            "title": "Od Developer Key"
+          },
+          "od_customer_key": {
+            "type": "string",
+            "title": "Od Customer Key"
+          },
+          "crm_api_key": {
+            "type": "string",
+            "title": "Crm Api Key"
+          },
+          "location_id": {
+            "type": "string",
+            "title": "Location Id"
+          },
+          "calendar_id": {
+            "type": "string",
+            "title": "Calendar Id"
+          },
+          "operatory_calendar_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Operatory Calendar Map"
+          },
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "crm_type",
+          "emr_type",
+          "clinic_name",
+          "clinic_number",
+          "clinic_timezone",
+          "od_developer_key",
+          "od_customer_key",
+          "crm_api_key",
+          "location_id",
+          "calendar_id",
+          "operatory_calendar_map"
+        ],
+        "title": "cliniccreate"
+      },
+      "dental_changes_out": {
+        "properties": {
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "no_computer",
+              "waiting_for_first_load",
+              "connecting",
+              "connected",
+              "problem"
+            ],
+            "title": "Status"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "connected_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connected At"
+          },
+          "last_change_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Change At"
+          },
+          "shared": {
+            "type": "boolean",
+            "title": "Shared",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "message"
+        ],
+        "title": "dental_changes_out",
+        "description": "The dental system's own changes, sent to FumiSync (services.practice_changes)."
+      },
+      "dso_dental_system_in": {
+        "properties": {
+          "shares_practice_database": {
+            "type": "boolean",
+            "title": "Shares Practice Database"
+          },
+          "emr_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emr Type"
+          },
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "shares_practice_database"
+        ],
+        "title": "dso_dental_system_in",
+        "description": "A DSO's dental system (services.dso_dental_settings), set by its owner: do its clinics share\none database, which system it is, and the computer that sends its changes (None or \"\": none\nyet). Separate databases: each clinic types its own computer, and emr_type and computer_name\nare not sent."
+      },
+      "dso_dental_system_out": {
+        "properties": {
+          "dso_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Dso Id"
+          },
+          "shares_practice_database": {
+            "type": "boolean",
+            "title": "Shares Practice Database"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "emr_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emr Type"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "changes": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/dental_changes_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "dso_id",
+          "shares_practice_database",
+          "can_edit"
+        ],
+        "title": "dso_dental_system_out",
+        "description": "A DSO's dental system, on its settings: shared or not, and its one sending when shared."
+      },
+      "dso_dental_system_saved_out": {
+        "properties": {
+          "shares_practice_database": {
+            "type": "boolean",
+            "title": "Shares Practice Database"
+          },
+          "connected": {
+            "type": "boolean",
+            "title": "Connected"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "shares_practice_database",
+          "connected",
+          "message"
+        ],
+        "title": "dso_dental_system_saved_out"
+      },
+      "dsoout": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "shares_practice_database": {
+            "type": "boolean",
+            "title": "Shares Practice Database",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "dsoout"
+      },
+      "registerdso": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "shares_practice_database": {
+            "type": "boolean",
+            "title": "Shares Practice Database",
+            "default": false
+          },
+          "emr_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emr Type"
+          },
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "title": "registerdso"
+      },
+      "shared_practice_webhook_response": {
+        "properties": {
+          "status": {
+            "type": "integer",
+            "title": "Status"
+          },
+          "received": {
+            "type": "integer",
+            "title": "Received"
+          },
+          "queued": {
+            "type": "integer",
+            "title": "Queued"
+          },
+          "ignored": {
+            "type": "integer",
+            "title": "Ignored"
+          },
+          "dso": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Dso"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "received",
+          "queued",
+          "ignored",
+          "dso"
+        ],
+        "title": "shared_practice_webhook_response",
+        "description": "What the webhook of a DSO's shared dental-system database is told: how many changes it sent,\nhow many joined their clinics' lines, and how many were dropped because their clinic does not\ntake changes (not registered, switched off, or its first load not finished)."
+      }
+    }
+  },
+  "clinic_switched_off_notices": {
+    "_reviewed": "2026-12-09: when a DSO switches a clinic off, the bell also carries notices about a clinic (owner). notification_out gains kind (default sync_alert) and dso_id (optional); every existing field keeps its meaning, and a sync alert reads exactly as before. A notice has kind clinic_switched_off, problem repeating the kind, and no resolved_at.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "clinic_id",
+          "clinic_name",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page)."
+      }
+    }
+  },
+  "crm_break_reason": {
+    "_reviewed": "2026-12-09: AppointmentRequest (internal: the worker builds it from a CRM change; no route takes it) gains broken_kind (optional): why the CRM says a Broken appointment broke. No route, request or answer the frontend uses changes.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "AppointmentRequest": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "date_str": {
+            "type": "str",
+            "required": true
+          },
+          "start_str": {
+            "type": "str",
+            "required": true
+          },
+          "end_str": {
+            "type": "str",
+            "required": true
+          },
+          "status": {
+            "type": "str",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "str",
+            "required": true
+          },
+          "event_id": {
+            "type": "str",
+            "required": true
+          },
+          "contact_id": {
+            "type": "str",
+            "required": true
+          },
+          "Note": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "pop_up": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "pat_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "commslog": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "pat_Num": {
+            "type": "int",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "broken_kind": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {}
+  },
+  "first_load": {
+    "_reviewed": "2026-12-09: GET /clinics/{clinic_id}/settings gains first_load (first_load_out): the clinic's start (owner, 2026-12-09), its keys tested first, then its dental system's appointments of the coming 60 days copied to its CRM. stage: not_started, testing_keys, keys_wrong (message names the key a system said is not correct), loading, done; message for the clinic's team; appointments and left once read. A new field on an answer: the frontend may ignore it until it shows it. No route, request or other answer changes.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "first_load_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "stage": {
+            "type": "Literal['not_started', 'testing_keys', 'keys_wrong', 'loading', 'done']",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "appointments": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "left": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "clinic_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "can_edit": {
+            "type": "bool",
+            "required": true
+          },
+          "dental_system": {
+            "type": "dental_system_settings_out",
+            "required": true
+          },
+          "crm": {
+            "type": "crm_settings_out",
+            "required": true
+          },
+          "chair_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": true
+          },
+          "first_load": {
+            "type": "first_load_out",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "clinic_settings_out": {
+        "properties": {
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "dental_system": {
+            "$ref": "#/components/schemas/dental_system_settings_out"
+          },
+          "crm": {
+            "$ref": "#/components/schemas/crm_settings_out"
+          },
+          "chair_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Chair Map"
+          },
+          "first_load": {
+            "$ref": "#/components/schemas/first_load_out"
+          }
+        },
+        "type": "object",
+        "required": [
+          "clinic_id",
+          "clinic_name",
+          "clinic_timezone",
+          "can_edit",
+          "dental_system",
+          "crm",
+          "chair_map",
+          "first_load"
+        ],
+        "title": "clinic_settings_out"
+      },
+      "first_load_out": {
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "not_started",
+              "testing_keys",
+              "keys_wrong",
+              "loading",
+              "done"
+            ],
+            "title": "Stage"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "appointments": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Appointments"
+          },
+          "left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stage",
+          "message"
+        ],
+        "title": "first_load_out",
+        "description": "The clinic's start (services.first_load): its keys tested, then its dental system's\nappointments of the coming 60 days copied to its CRM."
+      }
+    }
+  },
+  "team_changes": {
+    "_reviewed": "2026-12-09: a team's members changed from its page (owner, 2026-12-09). PATCH /dsos/{dso_id}/team/{user_id} and /clinics/{clinic_id}/team/{user_id} with change_team_member_role_request (role: manager or staff) answer the member's team_member_row_out; DELETE on the same paths removes the member (204). The team's admin changes roles; the admin and managers remove members, a manager staff only; nobody changes or removes the admin or themselves (403 with the reason); someone not on the team is 404; a member removed already is 204 again. New routes and one new request: no existing route, request or answer changes.",
+    "contract_routes": [
+      {
+        "method": "DELETE",
+        "path": "/clinics/{clinic_id}/team/{user_id}",
+        "options": {
+          "status_code": "status.HTTP_204_NO_CONTENT"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "user_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/clinics/{clinic_id}/team/{user_id}",
+        "options": {
+          "response_model": "team_member_row_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "user_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "change_team_member_role_request"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/dsos/{dso_id}/team/{user_id}",
+        "options": {
+          "status_code": "status.HTTP_204_NO_CONTENT"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "user_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/dsos/{dso_id}/team/{user_id}",
+        "options": {
+          "response_model": "team_member_row_out"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "user_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "change_team_member_role_request"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "change_team_member_role_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "role": {
+            "type": "Literal['manager', 'staff']",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/dsos/{dso_id}/team/{user_id}": {
+        "patch": {
+          "tags": [
+            "Team"
+          ],
+          "summary": "Change Dso Team Member Role",
+          "operationId": "change_dso_team_member_role_dsos__dso_id__team__user_id__patch",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            },
+            {
+              "name": "user_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "User Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/change_team_member_role_request"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/team_member_row_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "delete": {
+          "tags": [
+            "Team"
+          ],
+          "summary": "Remove Dso Team Member",
+          "operationId": "remove_dso_team_member_dsos__dso_id__team__user_id__delete",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            },
+            {
+              "name": "user_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "User Id"
+              }
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/team/{user_id}": {
+        "patch": {
+          "tags": [
+            "Team"
+          ],
+          "summary": "Change Clinic Team Member Role",
+          "operationId": "change_clinic_team_member_role_clinics__clinic_id__team__user_id__patch",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "user_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "User Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/change_team_member_role_request"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/team_member_row_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "delete": {
+          "tags": [
+            "Team"
+          ],
+          "summary": "Remove Clinic Team Member",
+          "operationId": "remove_clinic_team_member_clinics__clinic_id__team__user_id__delete",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "user_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "User Id"
+              }
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "change_team_member_role_request": {
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": [
+              "manager",
+              "staff"
+            ],
+            "title": "Role"
+          }
+        },
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "title": "change_team_member_role_request",
+        "description": "A member's new role. Admin is not one: the team's admin is who set it up."
+      }
+    }
+  },
+  "transfer_confirmation": {
+    "_reviewed": "2026-12-09: a treasury transfer ToroForge has not confirmed (owner, 2026-12-09). POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet-transfer answers 202 with status pending and a message (new, optional on toroforge_wallet_transfer_response) instead of an error; the worker settles it from Toronet and the DSO's team is told in the bell (notification kind transfer_update). Another transfer to the same clinic meanwhile is 409 with the reason. The DSO's billing page adds confirming_minor and confirming_display (what is set aside); available_balance is what is left. No route added or removed; answers only gain optional fields and one notification kind.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "toroforge_dso_billing_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "has_wallet": {
+            "type": "bool",
+            "required": true
+          },
+          "next_action": {
+            "type": "Optional[Literal['create_wallet']]",
+            "required": false,
+            "default": null
+          },
+          "message": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "generated_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "dso_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "treasury_wallet": {
+            "type": "Optional[toroforge_wallet_read_item_out]",
+            "required": false,
+            "default": null
+          },
+          "available_balance_minor": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          },
+          "available_balance": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "available_balance_display": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "confirming_minor": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          },
+          "confirming_display": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "clinic_wallet_count": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          },
+          "clinic_wallets": {
+            "type": "List[toroforge_wallet_read_item_out]",
+            "required": false,
+            "default": "Field(default_factory=list)"
+          },
+          "wallet_inflow_this_month_minor": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          },
+          "wallet_inflow_this_month": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "wallet_inflow_this_month_display": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "premium_charges_this_month_minor": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          },
+          "premium_charges_this_month": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "premium_charges_this_month_display": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "failed_payment_count": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          },
+          "billing_health_status": {
+            "type": "Optional[Literal['good', 'attention']]",
+            "required": false,
+            "default": null
+          },
+          "billing_health_reason": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "recent_ledger": {
+            "type": "List[toroforge_wallet_ledger_row_out]",
+            "required": false,
+            "default": "Field(default_factory=list)"
+          },
+          "active_subscription": {
+            "type": "Optional[toroforge_billing_subscription_out]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "toroforge_wallet_transfer_response": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "wallet_transfer_id": {
+            "type": "UUID | str",
+            "required": true
+          },
+          "sender_ledger_entry_id": {
+            "type": "Optional[UUID | str]",
+            "required": false,
+            "default": null
+          },
+          "receiver_ledger_entry_id": {
+            "type": "Optional[UUID | str]",
+            "required": false,
+            "default": null
+          },
+          "from_wallet_id": {
+            "type": "Optional[UUID | str]",
+            "required": false,
+            "default": null
+          },
+          "to_wallet_id": {
+            "type": "Optional[UUID | str]",
+            "required": false,
+            "default": null
+          },
+          "status": {
+            "type": "str",
+            "required": true
+          },
+          "amount_minor": {
+            "type": "int",
+            "required": true
+          },
+          "currency": {
+            "type": "str",
+            "required": true
+          },
+          "external_transaction_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "sender_new_cached_balance_minor": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "receiver_new_cached_balance_minor": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "provider_response": {
+            "type": "Optional[Dict[str, Any]]",
+            "required": false,
+            "default": null
+          },
+          "reused": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          },
+          "message": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'transfer_update']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "transfer_update"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "clinic_id",
+          "clinic_name",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"transfer_update\": to the DSO's team, about a transfer to this clinic ToroForge did not\nconfirm at once: arrived, not sent (send it again), still being checked by our team, or arrived\nafter it was marked not sent. message says which; never resolved."
+      },
+      "toroforge_dso_billing_out": {
+        "properties": {
+          "has_wallet": {
+            "type": "boolean",
+            "title": "Has Wallet"
+          },
+          "next_action": {
+            "anyOf": [
+              {
+                "type": "string",
+                "const": "create_wallet"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Action"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          },
+          "generated_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Generated At"
+          },
+          "dso_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Dso Id"
+          },
+          "treasury_wallet": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/toroforge_wallet_read_item_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "available_balance_minor": {
+            "type": "integer",
+            "title": "Available Balance Minor",
+            "default": 0
+          },
+          "available_balance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available Balance"
+          },
+          "available_balance_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available Balance Display"
+          },
+          "confirming_minor": {
+            "type": "integer",
+            "title": "Confirming Minor",
+            "default": 0
+          },
+          "confirming_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirming Display"
+          },
+          "clinic_wallet_count": {
+            "type": "integer",
+            "title": "Clinic Wallet Count",
+            "default": 0
+          },
+          "clinic_wallets": {
+            "items": {
+              "$ref": "#/components/schemas/toroforge_wallet_read_item_out"
+            },
+            "type": "array",
+            "title": "Clinic Wallets"
+          },
+          "wallet_inflow_this_month_minor": {
+            "type": "integer",
+            "title": "Wallet Inflow This Month Minor",
+            "default": 0
+          },
+          "wallet_inflow_this_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wallet Inflow This Month"
+          },
+          "wallet_inflow_this_month_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wallet Inflow This Month Display"
+          },
+          "premium_charges_this_month_minor": {
+            "type": "integer",
+            "title": "Premium Charges This Month Minor",
+            "default": 0
+          },
+          "premium_charges_this_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Premium Charges This Month"
+          },
+          "premium_charges_this_month_display": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Premium Charges This Month Display"
+          },
+          "failed_payment_count": {
+            "type": "integer",
+            "title": "Failed Payment Count",
+            "default": 0
+          },
+          "billing_health_status": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "good",
+                  "attention"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Health Status"
+          },
+          "billing_health_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Billing Health Reason"
+          },
+          "recent_ledger": {
+            "items": {
+              "$ref": "#/components/schemas/toroforge_wallet_ledger_row_out"
+            },
+            "type": "array",
+            "title": "Recent Ledger"
+          },
+          "active_subscription": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/toroforge_billing_subscription_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "has_wallet",
+          "dso_id"
+        ],
+        "title": "toroforge_dso_billing_out"
+      },
+      "toroforge_wallet_transfer_response": {
+        "properties": {
+          "wallet_transfer_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Wallet Transfer Id"
+          },
+          "sender_ledger_entry_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender Ledger Entry Id"
+          },
+          "receiver_ledger_entry_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receiver Ledger Entry Id"
+          },
+          "from_wallet_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "From Wallet Id"
+          },
+          "to_wallet_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "To Wallet Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "title": "Amount Minor"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "external_transaction_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Transaction Id"
+          },
+          "sender_new_cached_balance_minor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender New Cached Balance Minor"
+          },
+          "receiver_new_cached_balance_minor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Receiver New Cached Balance Minor"
+          },
+          "provider_response": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Provider Response"
+          },
+          "reused": {
+            "type": "boolean",
+            "title": "Reused",
+            "default": false
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "wallet_transfer_id",
+          "status",
+          "amount_minor",
+          "currency"
+        ],
+        "title": "toroforge_wallet_transfer_response"
+      }
+    }
+  },
+  "funding_fee": {
+    "_reviewed": "2026-12-09: FumiSync's fee on a wallet top-up (owner, 2026-12-09): 0.3% by card, $1 by bank transfer, sent to ToroForge as commissionrate and paid by the customer on top of the amount. New GET /toroforge/wallets/{wallet_id}/funding/fee?amount=&payment_type=card|bank answers toroforge_funding_fee_out: the amount that reaches the wallet and our fee, both in minor units and for display, with no total (ToroForge adds its own fee on its payment page and does not say how much beforehand). Same access as starting a top-up; a bad amount, or a bank top-up not more than its fee, is 400. POST /toroforge/wallets/{wallet_id}/funding adds fee_minor (default 0) to toroforge_wallet_funding_initialize_response. Both fees are 0 until switched on in settings.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/toroforge/wallets/{wallet_id}/funding/fee",
+        "options": {
+          "response_model": "toroforge_funding_fee_out"
+        },
+        "parameters": [
+          {
+            "name": "wallet_id",
+            "type": "UUID"
+          },
+          {
+            "name": "amount",
+            "type": "str",
+            "default": "Query(min_length=1, max_length=32)"
+          },
+          {
+            "name": "payment_type",
+            "type": "Literal['card', 'bank']",
+            "default": "Query()"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "toroforge_wallet_funding_initialize_response": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "payment_transaction_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "ledger_entry_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "status": {
+            "type": "str",
+            "required": true
+          },
+          "external_payment_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "provider_response": {
+            "type": "Dict[str, Any]",
+            "required": true
+          },
+          "amount_minor": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "fee_minor": {
+            "type": "int",
+            "required": false,
+            "default": 0
+          }
+        }
+      },
+      "toroforge_funding_fee_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "payment_type": {
+            "type": "Literal['card', 'bank']",
+            "required": true
+          },
+          "currency": {
+            "type": "str",
+            "required": true
+          },
+          "amount_minor": {
+            "type": "int",
+            "required": true
+          },
+          "fee_minor": {
+            "type": "int",
+            "required": true
+          },
+          "amount_display": {
+            "type": "str",
+            "required": true
+          },
+          "fee_display": {
+            "type": "str",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/toroforge/wallets/{wallet_id}/funding/fee": {
+        "get": {
+          "tags": [
+            "ToroForge Funding"
+          ],
+          "summary": "Funding Fee Quote",
+          "description": "FumiSync's fee on a top-up of `amount`, to show before it starts (owner, 2026-12-09).",
+          "operationId": "funding_fee_quote_toroforge_wallets__wallet_id__funding_fee_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "wallet_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Wallet Id"
+              }
+            },
+            {
+              "name": "amount",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32,
+                "title": "Amount"
+              }
+            },
+            {
+              "name": "payment_type",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "enum": [
+                  "card",
+                  "bank"
+                ],
+                "type": "string",
+                "title": "Payment Type"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/toroforge_funding_fee_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "toroforge_funding_fee_out": {
+        "properties": {
+          "payment_type": {
+            "type": "string",
+            "enum": [
+              "card",
+              "bank"
+            ],
+            "title": "Payment Type"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "title": "Amount Minor"
+          },
+          "fee_minor": {
+            "type": "integer",
+            "title": "Fee Minor"
+          },
+          "amount_display": {
+            "type": "string",
+            "title": "Amount Display"
+          },
+          "fee_display": {
+            "type": "string",
+            "title": "Fee Display"
+          }
+        },
+        "type": "object",
+        "required": [
+          "payment_type",
+          "currency",
+          "amount_minor",
+          "fee_minor",
+          "amount_display",
+          "fee_display"
+        ],
+        "title": "toroforge_funding_fee_out",
+        "description": "What a top-up costs, shown before it starts (owner, 2026-12-09): the amount that reaches the\nwallet and FumiSync's fee on top. No total: ToroForge adds its own fee on its payment page and\ndoes not say how much beforehand, so any total shown here would not match what is paid."
+      },
+      "toroforge_wallet_funding_initialize_response": {
+        "properties": {
+          "payment_transaction_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Payment Transaction Id"
+          },
+          "ledger_entry_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ledger Entry Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "external_payment_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "External Payment Id"
+          },
+          "provider_response": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Provider Response"
+          },
+          "amount_minor": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Amount Minor"
+          },
+          "fee_minor": {
+            "type": "integer",
+            "title": "Fee Minor",
+            "default": 0
+          }
+        },
+        "type": "object",
+        "required": [
+          "payment_transaction_id",
+          "status",
+          "provider_response"
+        ],
+        "title": "toroforge_wallet_funding_initialize_response"
+      }
+    }
+  },
+  "switch_on_profile_bell": {
+    "_reviewed": "2026-12-09: three owner requests. (1) PATCH /dsos/{dso_id}/clinics/{clinic_id}/enable switches a DSO's clinic back on: its admins and managers, as for /disable (403 otherwise, 404 for another DSO's clinic). Answers dso_clinic_enabled_out: sync catching_up (off 30 days or less: its dental system sends again every change since the switch-off), starting_again (like a new clinic: keys tested, 60 days copied) or already_on (nobody told again), and message. The same people as at switch-off are told: notification kind clinic_switched_on (added to notification_out.kind), the owner's email, both audit logs (clinic_enabled). dso_clinic_actions_out gains can_enable (default false). (2) PATCH /me/profile {full_name} changes your own name with the sign-up rules (422 otherwise) and answers my_profile_out. (3) DELETE /notifications/{notification_id} takes one notice out of your bell (204; 404 when it is not yours to see) and DELETE /notifications empties it (notifications_cleared_out). Nothing removed; existing answers only gain fields.",
+    "contract_routes": [
+      {
+        "method": "PATCH",
+        "path": "/dsos/{dso_id}/clinics/{clinic_id}/enable",
+        "options": {
+          "status_code": "status.HTTP_200_OK",
+          "response_model": "dso_clinic_enabled_out"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/me/profile",
+        "options": {
+          "response_model": "my_profile_out"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "change_full_name_request"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/notifications",
+        "options": {
+          "response_model": "notifications_cleared_out"
+        },
+        "parameters": [
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "DELETE",
+        "path": "/notifications/{notification_id}",
+        "options": {
+          "status_code": "status.HTTP_204_NO_CONTENT"
+        },
+        "parameters": [
+          {
+            "name": "notification_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "change_full_name_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "full_name": {
+            "type": "str",
+            "required": true,
+            "default": "Field(max_length=200)"
+          }
+        }
+      },
+      "my_profile_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "full_name": {
+            "type": "str",
+            "required": true
+          },
+          "email": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "dso_clinic_actions_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "can_view": {
+            "type": "bool",
+            "required": true
+          },
+          "can_edit": {
+            "type": "bool",
+            "required": true
+          },
+          "can_disable": {
+            "type": "bool",
+            "required": true
+          },
+          "can_enable": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "dso_clinic_enabled_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "status": {
+            "type": "Literal['active']",
+            "required": true
+          },
+          "sync": {
+            "type": "Literal['catching_up', 'starting_again', 'already_on']",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'clinic_switched_on', 'transfer_update']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "notifications_cleared_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "cleared": {
+            "type": "int",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/me/profile": {
+        "patch": {
+          "tags": [
+            "Workspaces"
+          ],
+          "summary": "Change My Name",
+          "description": "Change your own name (Settings > Profile).",
+          "operationId": "change_my_name_me_profile_patch",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/change_full_name_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/my_profile_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          },
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ]
+        }
+      },
+      "/dsos/{dso_id}/clinics/{clinic_id}/enable": {
+        "patch": {
+          "tags": [
+            "DSO Clinics"
+          ],
+          "summary": "Enable Clinic From Dso",
+          "description": "Switch the clinic back on: the DSO's admins and managers, as for switching it off.",
+          "operationId": "enable_clinic_from_dso_dsos__dso_id__clinics__clinic_id__enable_patch",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            },
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/dso_clinic_enabled_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/notifications": {
+        "get": {
+          "tags": [
+            "Notifications"
+          ],
+          "summary": "Get My Notifications",
+          "operationId": "get_my_notifications_notifications_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "unread_only",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "boolean",
+                "default": false,
+                "title": "Unread Only"
+              }
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 200,
+                "minimum": 1,
+                "default": 50,
+                "title": "Limit"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/notification_page_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "delete": {
+          "tags": [
+            "Notifications"
+          ],
+          "summary": "Clear My Notifications",
+          "description": "Clear all: empty the bell.",
+          "operationId": "clear_my_notifications_notifications_delete",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/notifications_cleared_out"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/notifications/{notification_id}": {
+        "delete": {
+          "tags": [
+            "Notifications"
+          ],
+          "summary": "Clear My Notification",
+          "description": "Take one notice out of the bell.",
+          "operationId": "clear_my_notification_notifications__notification_id__delete",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "notification_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Notification Id"
+              }
+            }
+          ],
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "change_full_name_request": {
+        "properties": {
+          "full_name": {
+            "type": "string",
+            "maxLength": 200,
+            "title": "Full Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "full_name"
+        ],
+        "title": "change_full_name_request",
+        "description": "A person changing their own name on Settings > Profile (owner, 2026-12-09): the sign-up\nrules, 2 to 80 characters with no link or email address inside."
+      },
+      "dso_clinic_actions_out": {
+        "properties": {
+          "can_view": {
+            "type": "boolean",
+            "title": "Can View"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "can_disable": {
+            "type": "boolean",
+            "title": "Can Disable"
+          },
+          "can_enable": {
+            "type": "boolean",
+            "title": "Can Enable",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "can_view",
+          "can_edit",
+          "can_disable"
+        ],
+        "title": "dso_clinic_actions_out"
+      },
+      "dso_clinic_enabled_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "status": {
+            "type": "string",
+            "const": "active",
+            "title": "Status"
+          },
+          "sync": {
+            "type": "string",
+            "enum": [
+              "catching_up",
+              "starting_again",
+              "already_on"
+            ],
+            "title": "Sync"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "clinic_name",
+          "status",
+          "sync",
+          "message"
+        ],
+        "title": "dso_clinic_enabled_out",
+        "description": "A DSO's clinic switched back on (owner, 2026-12-09; services.clinic_switch_on).\n\nsync: catching_up (off 30 days or less: its dental system sends again every change made while\nit was off), starting_again (like a new clinic: its keys tested, then its appointments of the\nnext 60 days copied), or already_on (it was on: nothing changed, nobody told). message: what\nhappens, in the words the people told read."
+      },
+      "my_profile_out": {
+        "properties": {
+          "full_name": {
+            "type": "string",
+            "title": "Full Name"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          }
+        },
+        "type": "object",
+        "required": [
+          "full_name",
+          "email"
+        ],
+        "title": "my_profile_out"
+      },
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "clinic_switched_on",
+              "transfer_update"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "clinic_id",
+          "clinic_name",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": to the DSO's team, about a transfer to this clinic ToroForge did not\nconfirm at once: arrived, not sent (send it again), still being checked by our team, or arrived\nafter it was marked not sent. message says which; never resolved."
+      },
+      "notifications_cleared_out": {
+        "properties": {
+          "cleared": {
+            "type": "integer",
+            "title": "Cleared"
+          }
+        },
+        "type": "object",
+        "required": [
+          "cleared"
+        ],
+        "title": "notifications_cleared_out",
+        "description": "How many notices were taken out of the person's bell."
+      }
+    }
+  },
+  "funding_receipts": {
+    "_reviewed": "2026-12-10: a top-up's receipt (owner). Whoever started a top-up gets its receipt by email (a PDF attached); everyone else who can see the wallet gets a notice in the bell: notification_out.kind gains wallet_topped_up, also sent to a DSO clinic's team when money from its DSO reaches the clinic's wallet. A notice about a DSO's own wallet has no clinic, so notification_out.clinic_id and clinic_name may now be null (dso_id is set); every other notification still has both. No route added or removed.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'clinic_switched_on', 'transfer_update', 'wallet_topped_up']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "clinic_switched_on",
+              "transfer_update",
+              "wallet_topped_up"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": to the DSO's team, about a transfer to this clinic ToroForge did not\nconfirm at once: arrived, not sent (send it again), still being checked by our team, or arrived\nafter it was marked not sent. message says which; never resolved.\nkind \"wallet_topped_up\": money came into a wallet the reader can see: someone else topped it up\n(the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent\nit (\"Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet.\"). message says which wallet, how\nmuch and from whom.\nAbout the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the\nDSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).\nEvery other notification has a clinic_id and clinic_name."
       }
     }
   }

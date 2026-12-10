@@ -4,9 +4,11 @@ A clinic's GoHighLevel workflow posts one appointment per webhook to its own cli
 with our secret in the X-Webhook-Secret header and the fields the workflow maps
 (Webhook_requests): event_id is GoHighLevel's appointment id, contact_id its contact id.
 """
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
+from app.integrations.crm.ghl.account import GhlAccount
 from app.integrations.crm.ghl.client import GHL
+from app.integrations.crm.ghl.statuses import to_core
 from app.integrations.crm.ports import AppointmentChange
 from app.integrations.crm.ghl.schemas import Webhook_requests
 from app.security.webhook_secret import WEBHOOK_SECRET_HEADER, verify_webhook_secret_header
@@ -16,21 +18,25 @@ class GhlCrm:
     name = "ghl"
     display_name = "GoHighLevel"
 
-    def check_sender(self, *, headers: Mapping[str, str], body: bytes, secrets: Sequence[str | None]) -> int:
+    def check_sender(self, *, headers: Mapping[str, str], body: bytes, stored_secret: str | None) -> None:
         # Raises HTTPException (403 missing or wrong secret, 500 if the clinic has none).
-        return verify_webhook_secret_header(provided_secret=headers.get(WEBHOOK_SECRET_HEADER), secrets=secrets)
+        verify_webhook_secret_header(provided_secret=headers.get(WEBHOOK_SECRET_HEADER),
+                                     stored_secret_encrypted=stored_secret)
 
     def read_events(self, body: Any) -> list[dict]:
         return [Webhook_requests.model_validate(body).model_dump()]
 
     def to_change(self, event: dict) -> AppointmentChange:
+        status, broken_kind = to_core(event.get("status"))
         return AppointmentChange(
             appointment_ref=event.get("event_id") or "", contact_ref=event.get("contact_id") or "",
             first_name=event.get("first_name") or "", last_name=event.get("last_name") or "",
             birth_date=event.get("BirthDate"), gender=event.get("Gender"), phone=event.get("WirelessPhone"),
             email=event.get("Email"), address=event.get("Address"),
             date=event.get("Date") or "", start_time=event.get("start_time") or "", end_time=event.get("end_time") or "",
-            status=event.get("status") or "", calendar_ref=event.get("calendar_id") or "",
+            # GoHighLevel's word ("confirmed") in the core's ("Scheduled"); a workflow that already
+            # sends the core's words keeps working.
+            status=status, broken_kind=broken_kind, calendar_ref=event.get("calendar_id") or "",
             # The workflow fills "Note"; "Notes" is the older optional field.
             note=event.get("Note") or event.get("Notes") or "",
             comm_log=event.get("commslog") or "", popup=event.get("pop_up") or "",
@@ -51,3 +57,6 @@ class GhlCrm:
         location = reply.get("location") if isinstance(reply, dict) else None
         timezone = location.get("timezone") if isinstance(location, dict) else None
         return timezone.strip() if isinstance(timezone, str) and timezone.strip() else None
+
+    def account(self, *, api_key: str, account_ref: str, timezone: str) -> GhlAccount:
+        return GhlAccount(GHL(api_key, account_ref, None), timezone=timezone)

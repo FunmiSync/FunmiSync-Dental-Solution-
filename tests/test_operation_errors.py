@@ -59,5 +59,35 @@ class WalletCodesTests(unittest.TestCase):
                 self.assertEqual(status_for(errors.raise_wallet_http_error, exc), code)
 
 
+
+class TransferAnswersTests(unittest.IsolatedAsyncioTestCase):
+    """Owner, 2026-12-09: a transfer ToroForge has not confirmed is accepted and being confirmed
+    (202); another to the same clinic waits for it (409, saying why)."""
+
+    def test_another_transfer_to_a_clinic_still_confirming_is_409_with_its_reason(self):
+        from app.services.billing.wallet_transfer_service import TransferStillConfirming
+        reason = "Your 25.00 USD to Harbour is still being confirmed with ToroForge."
+        with self.assertRaises(HTTPException) as caught:
+            errors.raise_wallet_transfer_http_error(TransferStillConfirming(reason))
+        self.assertEqual((caught.exception.status_code, caught.exception.detail), (409, reason))
+
+    async def test_a_pending_transfer_is_202_and_a_completed_one_201(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from uuid import uuid4
+        from fastapi import Response
+        from app.controllers.billing import toroforge_wallet_transfer as controller
+        from app.schemas.api import toroforge_wallet_transfer_request
+        for status_name, code in (("pending", 202), ("completed", 201)):
+            with self.subTest(status=status_name):
+                service = SimpleNamespace(transfer_from_dso_to_clinic=AsyncMock(return_value={"status": status_name}))
+                response = Response(status_code=201)  # the route's own code
+                with patch.object(controller, "require_dso_manage", AsyncMock()):
+                    await controller.transfer_from_dso_to_clinic(
+                        uuid4(), uuid4(), toroforge_wallet_transfer_request(amount="25", currency="USD"),
+                        SimpleNamespace(state=SimpleNamespace()), response, SimpleNamespace(id=uuid4()), None,
+                        "key", service)
+                self.assertEqual(response.status_code, code)
+
 if __name__ == "__main__":
     unittest.main()

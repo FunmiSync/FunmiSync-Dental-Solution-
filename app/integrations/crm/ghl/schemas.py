@@ -3,7 +3,7 @@ import re
 from datetime import date, time
 from typing import Annotated, Literal, Optional
 
-from pydantic import AwareDatetime, BaseModel, EmailStr, StringConstraints, model_validator
+from pydantic import AwareDatetime, BaseModel, EmailStr, StringConstraints, field_validator, model_validator
 
 Datestr = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 
@@ -35,11 +35,19 @@ class Webhook_requests(BaseModel):
     Gender: str 
     Notes: Optional[str] = None 
     pop_up: Optional[str] = None 
-    calendar_id : str 
-    Note : str 
-    WirelessPhone:str 
-    Email: EmailStr 
-    PriProv:str
+    calendar_id : str
+    # Optional (owner, 2026-12-07): many clinics use no notes, not every patient has an email, and
+    # marketing may pick no dentist, so OpenDental uses the patient's own or the office's default.
+    Note : Optional[str] = None
+    WirelessPhone:str
+    Email: Optional[EmailStr] = None
+    PriProv: Optional[str] = None
+
+    @field_validator("Email", "PriProv", mode="before")
+    @classmethod
+    def blank_is_none(cls, value):
+        """GoHighLevel sends an empty contact field as "": that is no email, and no dentist."""
+        return None if isinstance(value, str) and not value.strip() else value
 
     @model_validator(mode="after")
     def valid_event(self):
@@ -52,11 +60,12 @@ class Webhook_requests(BaseModel):
 
 
 class create_contact_ghl(BaseModel):
-    firstName: str 
+    firstName: str
     lastName:str
-    email: EmailStr
-    phone:str 
-    dateOfBirth: Datestr
+    # Optional: a patient the front desk books in the dental system may have no email or birth date there.
+    email: Optional[EmailStr] = None
+    phone:str
+    dateOfBirth: Optional[Datestr] = None
 
 
 class _AppointmentTimes(BaseModel):
@@ -75,18 +84,22 @@ class _AppointmentTimes(BaseModel):
 
 
 class create_appointment_ghl(_AppointmentTimes):
-    calendarId: str 
-    locationId: str 
-    contactId : str 
+    calendarId: str
+    locationId: str
+    contactId : str
     ignoreFreeSlotValidation : Literal[True]
-    assignedUserId : str 
+    # None: no host is sent, and GoHighLevel assigns the calendar's own (owner's default, 2026-12-08).
+    assignedUserId : Optional[str] = None
     appointmentStatus : str
+    toNotify: bool = True  # False: GoHighLevel's automations (reminders, confirmations) do not run for it
 
 
 class update_appointment_ghl(_AppointmentTimes):
     # No locationId or contactId: GoHighLevel's edit does not list them (the appointment,
     # named in the URL, has them already), and a field it does not list may be refused.
-    calendarId: str 
+    calendarId: str
     ignoreFreeSlotValidation : Literal[True]
-    assignedUserId : str 
+    assignedUserId : Optional[str] = None
+    # Always sent: GoHighLevel resets the status of an appointment whose time is sent without one.
     appointmentStatus : str
+    toNotify: bool = True

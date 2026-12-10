@@ -10,15 +10,21 @@ It lives in the worker because without a worker nothing is sent anyway: wherever
 run, their recovery runs too, with no separate cron job to set up. Start it with
     python -m app.infrastructure.workers
 """
-from rq import Worker
+from rq.worker import RoundRobinWorker
 
 from app.infrastructure import line_queue
 
 
-class LineWorker(Worker):
+class LineWorker(RoundRobinWorker):
     """RQ's worker, plus the sweep. RQ runs its maintenance when the worker starts and then
     every maintenance_interval, between jobs or while it waits for one; the sweep is queued
-    there. With several workers, only the first to check in each interval queues it."""
+    there. With several workers, only the first to check in each interval queues it.
+
+    Its queues take turns (Codex review, 2026-12-09): after a job, the queue it came from goes
+    last, so while every queue has work, each gets one job in turn. With a fixed order, a queue
+    that never empties (a flood of sign-ups, a busy morning of clinic changes) would keep the
+    ones after it waiting for as long as it lasts. A person waiting for their code waits for at
+    most one job from each other queue."""
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("maintenance_interval", line_queue.SWEEP_EVERY)

@@ -8,6 +8,8 @@ team hears through the logs), while the managers who already have it are never e
 It runs as its own job, never in a clinic's line, so a slow email server holds up no booking;
 the recovery sweep rings it again for retries that come due, or for a ring Redis lost. Email
 that is not set up yet uses no try: it is looked at again every hour while the alert is open.
+Alert emails switched off (ALERT_EMAILS_ENABLED, off unless set) count as not set up: SMTP can
+be set up for sign-up codes and invites without clinic alerts going out.
 An email still unsent when its alert closes is dropped (sync_alerts.resolve_alert), and so is
 one whose person no longer manages the clinic.
 """
@@ -19,6 +21,8 @@ from sqlalchemy import exists, select, update
 
 from app.config import settings
 from app.infrastructure.email import EmailNotConfigured, send_email
+from app.integrations.crm.registry import crm_name
+from app.integrations.practice.registry import practice_system_name
 from app.models.entities import AlertEmail, RegisteredClinics, SyncAlert
 from app.services import sync_alerts
 from app.services.clinic_health import as_utc
@@ -28,6 +32,7 @@ logger = logging.getLogger(__name__)
 RETRY_AFTER = (timedelta(minutes=5), timedelta(minutes=30), timedelta(hours=2), timedelta(hours=6),
                timedelta(hours=12))
 NOT_SET_UP_WAIT = timedelta(hours=1)
+SWITCHED_OFF = "Alert emails are switched off: ALERT_EMAILS_ENABLED is not true"
 # A claimed email is left to its sender this long; if that job dies, another takes it after.
 SENDING_FOR = timedelta(minutes=5)
 BATCH = 20  # per job; the job rings again when more are due
@@ -83,10 +88,12 @@ async def _send_one(db, email_id: UUID) -> str | None:
         await _summarise(db, alert)
         await db.commit()
         return "skipped"
-    to, subject, body = recipient.email, _subject(clinic), _body(alert)
+    to, subject, body = recipient.email, _subject(clinic), _body(alert, clinic)
     await db.commit()  # no transaction waits on the email server
 
     try:
+        if not settings.alert_emails_enabled:
+            raise EmailNotConfigured(SWITCHED_OFF)
         await send_email(to=to, subject=subject, body=body)
     except EmailNotConfigured as exc:
         email.attempts -= 1  # nothing was sent: not a try
@@ -122,10 +129,12 @@ async def _summarise(db, alert: SyncAlert) -> None:
 
 
 def _subject(clinic: RegisteredClinics) -> str:
-    return f"Action needed: CRM changes for {clinic.clinic_name} are not reaching OpenDental"
+    return (f"Action needed: {crm_name(clinic.crm_type)} changes for {clinic.clinic_name} are not reaching "
+            f"{practice_system_name(clinic)}")
 
 
-def _body(alert: SyncAlert) -> str:
+def _body(alert: SyncAlert, clinic: RegisteredClinics) -> str:
     return (f"{alert.message}\n\n"
-            "Every change waiting for this is kept, and sent to OpenDental automatically once it is fixed.\n\n"
+            f"Every change waiting for this is kept, and sent to {practice_system_name(clinic)} automatically once "
+            "it is fixed.\n\n"
             f"Open FunmiSync: {settings.frontend_base_url}\n")

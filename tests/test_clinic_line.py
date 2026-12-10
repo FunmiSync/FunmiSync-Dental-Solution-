@@ -29,7 +29,10 @@ from app.services.audit_logs import support
 from app.integrations.crm.ghl.adapter import GhlCrm
 from app.integrations.crm.ghl.client import GhlUnavailableError
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
-from app.integrations.practice.opendental.client import OpenDentalNotFoundError, OpenDentalNotReachedError
+from app.integrations.practice.opendental.client import (
+    OpenDentalBusyError, OpenDentalNotFoundError, OpenDentalNotReachedError,
+)
+from app.infrastructure import pacer
 from app.models.entities import (
     AlertEmail, AppointmentSyncLog, Appointments, ExternalOperation, InboundEvent, RegisteredClinics, RoleAssignment, RoleType,
     Patients, ScopeType, SyncAlert, SyncDirection, SyncFailureSource, SyncStatus, UserNotification, Users,
@@ -84,6 +87,9 @@ class FakeOpenDental:
         self.ignores_offset = False  # an OpenDental that sends the first page whatever Offset says
         self.sends_null = set()  # "chairs", "patients": answer those reads with null, not a list
         self.clock_ahead = timedelta(0)  # how far OpenDental's clock runs ahead of ours
+        self.busy = None  # seconds: every call answers 429 with this Retry-After (True: without one)
+        self.busy_on_next_create = False  # the next booking alone answers 429: nothing was booked
+        self.priorities = []  # the pace's priority at each patient search (one per attempt)
 
     def now(self, ago=timedelta(0)):
         """OpenDental's clock, in the clinic's local time (this clinic is on UTC), as it writes it."""
@@ -98,6 +104,9 @@ class FakeOpenDental:
         return None, None
 
     def _answer(self):
+        if self.busy is not None:
+            raise OpenDentalBusyError("OpenDental asked FumiSync to slow down",
+                                      retry_after=None if self.busy is True else self.busy)
         if self.down:
             raise OpenDentalUnavailableError("OpenDental connection failed")
         if self.keys_rejected:
@@ -105,6 +114,7 @@ class FakeOpenDental:
 
     async def search_patients(self, last_name, date_of_birth, *, offset=0):
         self.searches += 1
+        self.priorities.append(pacer.priority())
         self._answer()
         if last_name in self.refuse_last_names:
             raise OpenDentalRequestError("OpenDental rejected the request")
@@ -151,6 +161,11 @@ class FakeOpenDental:
         chair, appointment = self.find(apt_num)
         self.chairs[chair].remove(appointment)
 
+    async def get_patient(self, PatNum):
+        self._answer()
+        return self.patients.get(int(PatNum)) or {"PatNum": int(PatNum), "FName": "Ann", "LName": "Ola",
+                                                  "Birthdate": "1990-01-01"}
+
     async def get_appointment(self, Aptnum):
         self._answer()
         chair, appointment = self.find(Aptnum)
@@ -163,6 +178,9 @@ class FakeOpenDental:
         if self.cannot_reach_next_create:
             self.cannot_reach_next_create = False
             raise OpenDentalNotReachedError("OpenDental could not be reached")  # nothing was sent
+        if self.busy_on_next_create:
+            self.busy_on_next_create = False
+            raise OpenDentalBusyError("OpenDental asked FumiSync to slow down", retry_after=20)  # nothing booked
         appointment = {"AptNum": self.next_apt_num, "PatNum": appointment_data.PatNum, "Note": appointment_data.Note,
                        "AptDateTime": appointment_data.AptDateTime, "Pattern": appointment_data.Pattern,
                        "AptStatus": appointment_data.AptStatus, "SecDateTEntry": self.now(), "DateTStamp": self.now()}
@@ -280,7 +298,7 @@ class ClinicLineTestCase(unittest.IsolatedAsyncioTestCase):
         self.arrivals = now() - timedelta(minutes=30)
 
     async def user(self, name, role=None):
-        user = Users(id=uuid4(), username=name, email=f"{name}@clinic.example", password="x")
+        user = Users(id=uuid4(), full_name=name, email=f"{name}@clinic.example", password="x")
         self.db.add(user)
         await self.db.commit()
         if role is not None:
@@ -524,6 +542,130 @@ class OpenDentalDownTests(ClinicLineTestCase):
             self.assertIsNone(clinic_attention_reason(self.clinic, since + timedelta(minutes=59)))
             self.assertEqual(clinic_attention_reason(self.clinic, since + timedelta(hours=2)),
                              "OpenDental has not answered since 01 Dec 03:00 (America/New_York)")
+
+
+class OpenDentalBusyTests(ClinicLineTestCase):
+    """OpenDental asked FumiSync to slow down (429), or its database had no free turn in time. Never
+    an outage: another program's burst on the same server must not look like OpenDental down."""
+
+    async def test_the_line_waits_as_long_as_opendental_asks_without_using_a_retry(self):
+        john = await self.event("John", "Ade", "09:00")
+        mary = await self.event("Mary", "Bello", "10:00")
+        self.od.busy = 40
+
+        result = await self.run_line()
+
+        self.assertEqual(result["handled"], 1)  # the whole line waits, not only John's change
+        john, mary = await self.reload(john), await self.reload(mary)
+        self.assertEqual((john.processing_status, john.attempt_count), ("waiting", 0))
+        self.assertEqual(mary.processing_status, "queued")
+        clinic = await self.fresh_clinic()
+        paused_until = utc(clinic.sync_paused_until)
+        self.assertAlmostEqual((paused_until - now()).total_seconds(), 40, delta=5)
+        self.wake.assert_awaited_once_with(self.clinic.id, at=paused_until)
+        log = await self.sync_log(john)
+        self.assertEqual((log.sync_status, log.is_billable), (SyncStatus.QUEUED, False))
+        self.assertEqual(log.reason, "Waiting its turn with OpenDental; it goes in a moment")
+
+    async def test_it_is_never_an_outage_and_alerts_nobody(self):
+        john = await self.event("John", "Ade", "09:00")
+        self.od.busy = 40
+        for _ in range(8):  # far more than the retries a failure gets, and over an hour of waits
+            await self.run_line()
+            await self.due_now()
+
+        john = await self.reload(john)
+        self.assertEqual((john.processing_status, john.attempt_count), ("waiting", 0))  # never the dead queue
+        clinic = await self.fresh_clinic()
+        self.assertNotEqual(clinic.od_health_status, "unreachable")
+        self.assertIsNone(clinic.od_health_changed_at)
+        self.assertEqual(await self.alerts(), [])
+        self.email.assert_not_awaited()
+
+    async def test_then_the_line_goes_on_in_order(self):
+        john = await self.event("John", "Ade", "09:00")
+        mary = await self.event("Mary", "Bello", "10:00")
+        self.od.busy = 40
+        await self.run_line()
+
+        self.od.busy = None
+        await self.due_now()
+        await self.run_line()
+
+        self.assertEqual([a["AptDateTime"][11:16] for a in self.od.creates], ["09:00", "10:00"])
+        self.assertEqual([(await self.reload(e)).processing_status for e in (john, mary)], ["processed", "processed"])
+
+    async def test_a_paused_line_does_not_call_opendental_before_its_time(self):
+        await self.event("John", "Ade", "09:00")
+        self.od.busy = 40
+        await self.run_line()
+        self.od.busy = None
+        searches = self.od.searches
+
+        self.assertEqual((await self.run_line())["handled"], 0)
+        self.assertEqual(self.od.searches, searches)
+
+    async def test_how_long_it_waits(self):
+        for asked, waits in ((True, 30), (1, 5), (600, 600), (10 ** 6, 3600)):
+            with self.subTest(asked=asked):
+                await self.event("John", "Ade", "09:00", appointment=f"john-{asked}")
+                self.od.busy = asked  # True: OpenDental did not say how long
+                await self.run_line()
+                clinic = await self.fresh_clinic()
+                self.assertAlmostEqual((utc(clinic.sync_paused_until) - now()).total_seconds(), waits, delta=2)
+                clinic.sync_paused_until = None
+                await self.db.commit()
+
+    async def test_a_longer_pause_already_set_is_kept(self):
+        await self.event("John", "Ade", "09:00")
+        clinic = await self.fresh_clinic()
+        later = now() + timedelta(minutes=10)
+        clinic.sync_paused_until = later
+        await self.db.commit()
+        john = await self.db.scalar(select(InboundEvent))
+        clinic = await self.fresh_clinic()
+        self.od.busy = 40
+        await line._practice_busy(self.db, AppointmentSyncLogService(self.db), clinic, john, None,
+                                  OpenDentalBusyError("busy", retry_after=40))
+        self.assertEqual(utc((await self.fresh_clinic()).sync_paused_until), later)
+
+    async def test_a_booking_it_turned_away_goes_out_next_time_and_once(self):
+        john = await self.event("John", "Ade", "09:00")
+        self.od.busy_on_next_create = True
+        await self.run_line()
+        self.assertEqual((await self.reload(john)).processing_status, "waiting")
+        [operation] = (await self.db.scalars(select(ExternalOperation).where(
+            ExternalOperation.action == "appointment_create"))).all()
+        self.assertEqual(operation.failure_code, "not_sent:OpenDentalBusyError")  # nothing to check before sending again
+
+        await self.due_now()
+        await self.run_line()
+        self.assertEqual((await self.reload(john)).processing_status, "processed")
+        self.assertEqual(len(self.od.creates), 1)
+
+    async def test_a_change_from_opendental_waits_the_same_way(self):
+        from app.services.clinic_connections import PRACTICE
+        practice = (await self.fresh_clinic()).connection(PRACTICE)
+        practice.first_load_done_at = now() - timedelta(days=1)
+        await self.db.commit()
+        self.od.chairs[1].append({"AptNum": 700, "PatNum": 5, "AptDateTime": "2026-12-01 09:00:00",
+                                  "Pattern": "XXXXXX", "AptStatus": "Scheduled", "DateTStamp": self.od.now()})
+        row = InboundEvent(clinic_id=self.clinic.id, crm_type="ghl", origin="practice", event_id="practice:700",
+                           payload=encrypt_json_secret({"table": "Appointment", "row": {
+                               "AptNum": 700, "PatNum": 5, "Op": 1, "AptStatus": "Scheduled", "Pattern": "XXXXXX",
+                               "AptDateTime": "2026-12-01 09:00:00", "ClinicNum": 1, "DateTStamp": self.od.now()}}),
+                           processing_status="queued", received_at=now())
+        self.db.add(row)
+        await self.db.commit()
+        self.od.busy = 40
+
+        await self.run_line()
+
+        row = await self.reload(row)
+        self.assertEqual((row.processing_status, row.attempt_count), ("waiting", 0))
+        clinic = await self.fresh_clinic()
+        self.assertAlmostEqual((utc(clinic.sync_paused_until) - now()).total_seconds(), 40, delta=5)
+        self.assertNotEqual(clinic.od_health_status, "unreachable")
 
 
 class OurProblemTests(ClinicLineTestCase):
@@ -979,6 +1121,33 @@ class DeadQueueTests(ClinicLineTestCase):
         self.assertEqual(audit.entity_id, str(dead.id))
         self.wake.assert_awaited_with(self.clinic.id)
 
+    async def test_the_resend_is_logged_with_the_clinics_own_dental_system(self):
+        from app.integrations.practice import registry
+        from app.models.entities import Audit_logs
+        dead = await self.event("John", "Ade", "09:00")
+        await self.dead(dead)
+        self.clinic.connection("practice").provider = "dentrix"
+        await self.db.commit()
+        dentrix = MagicMock()
+        dentrix.name = "Dentrix"
+        with patch.dict(registry._SYSTEMS, {"dentrix": dentrix}):
+            await line.replay_dead_events(self.db, by="Funmi", clinic_id=self.clinic.id)
+        [row] = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "changes_resent"))).all()
+        self.assertEqual(row.summary, "Resent 1 failed change to Dentrix")
+
+    async def test_a_resent_change_is_bulk_work_and_a_new_one_is_live(self):
+        resent = await self.event("John", "Ade", "09:00")
+        await self.dead(resent)
+        await line.replay_dead_events(self.db, by="Funmi", clinic_id=self.clinic.id)
+        self.assertIsNotNone((await self.reload(resent)).replayed_at)
+        await self.event("Mary", "Bello", "10:00")
+
+        await self.run_line()
+
+        # The resent change goes first (it is older), but takes only turns no live change wants.
+        self.assertEqual(self.od.priorities, [pacer.BULK, pacer.LIVE])
+        self.assertEqual(pacer.priority(), pacer.LIVE)  # nothing after it is bulk by mistake
+
     async def test_a_newer_change_replaces_a_dead_one(self):
         dead = await self.event("John", "Ade", "09:00", appointment="john")
         await self.dead(dead)
@@ -1323,6 +1492,21 @@ class AlertEmailTests(ClinicLineTestCase):
         await worker.send_alert_emails()
         self.assertEqual(self.emailed(), ["ada", "bola"])
 
+    async def test_switched_off_alert_emails_are_kept_unsent_until_switched_on(self):
+        # Owner, 2026-12-08: no live alerts for now. Email is set up for sign-up codes, but no
+        # manager is emailed about an alert; the in-app alerts still show.
+        from app.config import settings
+        with patch.object(settings, "alert_emails_enabled", False):
+            await self.event("John", "Ade", "09:00", calendar="unmapped")
+            await self.run_line()
+        self.email.assert_not_awaited()
+        row = await self.email_row(self.ada)
+        self.assertEqual((row.attempts, row.last_error), (0, alert_emails.SWITCHED_OFF))
+        self.assertEqual(len(await self.notifications()), 3)
+        await self.emails_due()  # switched on (the tests' setting)
+        await worker.send_alert_emails()
+        self.assertEqual(self.emailed(), ["ada", "bola"])
+
     async def test_nothing_is_emailed_about_a_problem_already_fixed(self):
         self.email.side_effect = ConnectionError("smtp down")
         john = await self.event("John", "Ade", "09:00", calendar="unmapped")
@@ -1401,8 +1585,12 @@ class AlertEmailTests(ClinicLineTestCase):
         module, name = line_queue.EMAIL_JOB.rsplit(".", 1)
         self.assertEqual(module, worker.__name__)
         self.assertIs(getattr(worker, name), worker.alert_emails_job)
+        module, name = line_queue.ACCOUNT_EMAIL_JOB.rsplit(".", 1)
+        self.assertEqual(module, worker.__name__)
+        self.assertIs(getattr(worker, name), worker.account_emails_job)
         from app.infrastructure.workers.__main__ import QUEUES
-        self.assertEqual(QUEUES, ["appointments", "alert_emails"])  # clinic lines first
+        # Sign-up codes first (a person waits at the screen), then clinic lines, then alert emails.
+        self.assertEqual(QUEUES, ["account_emails", "appointments", "alert_emails"])
 
 
 class NoteTests(ClinicLineTestCase):
@@ -1434,6 +1622,20 @@ class NoteTests(ClinicLineTestCase):
         [(apt_num, update)] = self.od.updates
         self.assertEqual((update.AptDateTime, update.Note), ("2026-12-01 11:00:00", "Moved: running late"))
         self.assertEqual(self.od.notes, [])
+
+    async def test_a_contact_with_no_email_note_or_dentist_is_still_booked(self):
+        # Owner, 2026-12-07: email, note and dentist are optional; the patient is added and booked
+        # without them, and nothing empty is kept in their place.
+        event = await self.event("John", "Ade", "09:00", appointment="john")
+        payload = {**decode_json_secret(event.payload), "Email": None, "Note": None, "Notes": None, "PriProv": None}
+        event.payload = encrypt_json_secret(payload)
+        await self.db.commit()
+        await self.run_line()
+        self.assertEqual((await self.reload(event)).processing_status, "processed")
+        self.assertEqual(len(self.od.creates), 1)
+        self.assertEqual(self.od.creates[0]["Note"], "")  # blank, OpenDental's own default for a note
+        [patient] = (await self.db.scalars(select(Patients))).all()
+        self.assertIsNone(patient.email)
 
     async def test_the_older_notes_field_still_works(self):
         event = await self.event("John", "Ade", "09:00", appointment="john")
@@ -1983,6 +2185,18 @@ class WebhookTests(ClinicLineTestCase):
     def test_the_doorbell_names_the_real_job(self):
         from rq.utils import import_attribute
         self.assertIs(import_attribute(line_queue.LINE_JOB), worker.work_through_clinic_job)
+        self.assertIs(import_attribute(line_queue.STOP_CHANGES_JOB), worker.stop_practice_changes_job)
+
+    async def test_the_job_that_stops_a_switched_off_clinics_changes_is_queued_at_once(self):
+        with patch.object(appointments_queue, "enqueue") as enqueue:
+            await line_queue.ring_stop_practice_changes(self.clinic.id)
+        self.assertEqual(enqueue.call_args.args, (line_queue.STOP_CHANGES_JOB, self.clinic.id))
+        self.assertNotIn("at", enqueue.call_args.kwargs)
+
+    async def test_when_redis_fails_the_switch_off_still_happens_and_the_sweep_stops_it(self):
+        with patch.object(appointments_queue, "enqueue", side_effect=ConnectionError("Redis down")), \
+                self.assertLogs(line_queue.logger, "ERROR"):
+            await line_queue.ring_stop_practice_changes(self.clinic.id)  # never raises
 
 
 class ToolTests(ClinicLineTestCase):
@@ -2122,11 +2336,27 @@ class RecoverySweepTests(ClinicLineTestCase):
         self.assertEqual(order, ["rq maintenance", "sweep"])
         self.assertEqual(instance.maintenance_interval, line_queue.SWEEP_EVERY)
 
+    async def test_the_queues_take_turns_so_none_keeps_the_others_waiting(self):
+        # Codex review, 2026-12-09: in a fixed order, a queue that never empties starved the rest.
+        from app.infrastructure.workers import __main__ as start
+        from app.infrastructure.workers.line_worker import LineWorker
+        worker = LineWorker(start.QUEUES, connection=appointments_queue.connection, prepare_for_work=False)
+        waiting = {"account_emails": 100, "appointments": 3, "alert_emails": 3}  # a flood of sign-ups
+        served = []
+        for _ in range(7):  # as RQ does: the first queue in the worker's order with a job, then reorder
+            queue = next(queue for queue in worker._ordered_queues if waiting[queue.name])
+            waiting[queue.name] -= 1
+            served.append(queue.name)
+            worker.reorder_queues(reference_queue=queue)
+        self.assertEqual(served, start.QUEUES * 2 + ["account_emails"])
+        self.assertEqual(waiting, {"account_emails": 97, "appointments": 1, "alert_emails": 1})
+
     async def test_one_command_starts_the_worker_with_the_scheduler(self):
         from app.infrastructure.workers import __main__ as start
         with patch.object(start, "LineWorker") as line_worker:
             start.main()
-        self.assertEqual(line_worker.call_args.args, (["appointments", "alert_emails"],))  # lines first
+        # Sign-up codes first (a person waits for them), then clinic lines, then alert emails; then they take turns.
+        self.assertEqual(line_worker.call_args.args, (["account_emails", "appointments", "alert_emails"],))
         line_worker.return_value.work.assert_called_once_with(with_scheduler=True)
 
 

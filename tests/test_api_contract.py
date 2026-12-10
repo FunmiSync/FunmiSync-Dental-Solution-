@@ -40,6 +40,45 @@ class ApiContractTests(unittest.TestCase):
         settings_page = additions["clinic_settings"]  # reviewed 2026-12-03: new routes only (the clinic settings page)
         expected["routes"] += settings_page["contract_routes"]
         expected["schemas"].update(settings_page["contract_schemas"])
+        emr = additions["emr_choice"]  # reviewed 2026-12-06: the registration form says which dental system
+        expected["schemas"].update(emr["contract_schemas"])
+        practice = additions["practice_webhook"]  # reviewed 2026-12-08: one new route (the dental system's webhook)
+        expected["routes"] += practice["contract_routes"]
+        expected["schemas"].update(practice["contract_schemas"])
+        changes = additions["practice_changes"]  # reviewed 2026-12-08: the computer that sends the dental system's changes
+        expected["routes"] += changes["contract_routes"]
+        expected["schemas"].update(changes["contract_schemas"])
+        emails = additions["account_emails"]  # reviewed 2026-12-08: sign-up codes, password reset, full_name
+        replaced = {(r["method"], r["path"]): r for r in emails["changed_routes"]}
+        expected["routes"] = [replaced.get((r["method"], r["path"]), r) for r in expected["routes"]]
+        expected["routes"] += emails["contract_routes"]
+        expected["schemas"].update(emails["contract_schemas"])
+        for name in emails["removed_schemas"]:
+            expected["schemas"].pop(name)
+        shared = additions["shared_practice_database"]  # reviewed 2026-12-08: one database for a DSO's clinics
+        expected["routes"] += shared["contract_routes"]
+        expected["schemas"].update(shared["contract_schemas"])
+        notices = additions["clinic_switched_off_notices"]  # reviewed 2026-12-09: the bell's notices about a clinic
+        expected["schemas"].update(notices["contract_schemas"])
+        break_reason = additions["crm_break_reason"]  # reviewed 2026-12-09: an internal model only, no route
+        expected["schemas"].update(break_reason["contract_schemas"])
+        first_load = additions["first_load"]  # reviewed 2026-12-09: the settings page shows the clinic's start
+        expected["schemas"].update(first_load["contract_schemas"])
+        team = additions["team_changes"]  # reviewed 2026-12-09: change a member's role, remove a member
+        expected["routes"].extend(team["contract_routes"])
+        expected["schemas"].update(team["contract_schemas"])
+        transfers = additions["transfer_confirmation"]  # reviewed 2026-12-09: a transfer being confirmed (202)
+        assert not transfers["contract_routes"]
+        expected["schemas"].update(transfers["contract_schemas"])
+        fee = additions["funding_fee"]  # reviewed 2026-12-09: a top-up's fee, shown before it starts
+        expected["routes"].extend(fee["contract_routes"])
+        expected["schemas"].update(fee["contract_schemas"])
+        three = additions["switch_on_profile_bell"]  # reviewed 2026-12-09: clinic back on, my name, clear the bell
+        expected["routes"].extend(three["contract_routes"])
+        expected["schemas"].update(three["contract_schemas"])
+        receipts = additions["funding_receipts"]  # reviewed 2026-12-10: a top-up's receipt; bell notices without a clinic
+        assert not receipts["contract_routes"]
+        expected["schemas"].update(receipts["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

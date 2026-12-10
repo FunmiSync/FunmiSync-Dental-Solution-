@@ -4,16 +4,22 @@ The fakes stand in for the vendor's HTTP client and record exactly what the adap
 A new dental system's adapter gets a test class like OpenDentalAdapterTests.
 """
 from datetime import date, datetime
+from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from runtime_support import configure_test_environment
 configure_test_environment()
 
 from app.domain.errors import IncompleteAnswer, UnexpectedAnswer
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
+from app.integrations.practice import registry
 from app.integrations.practice.ports import NewAppointment, PracticeSystem
+from app.integrations.practice.registry import practice_system_for, practice_system_name
 from app.schemas.api import patient_model
+from app.integrations.practice.opendental.payloads import patient_payload
+from app.services.clinic_connections import CREDENTIAL_NAMES, encrypted
+from clinic_rows import connections, lookup
 
 
 class FakeOpenDentalClient:
@@ -258,6 +264,51 @@ class OpenDentalAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((sent.PatNum, sent.pop_ups), (12, "Allergic to latex"))
 
 
+class FakeDentalSystem:
+    """Another dental system's adapter, as one built later would be listed in the registry."""
+    name = "Dentrix"
+
+    def __init__(self, clinic, keys):
+        self.clinic, self.keys = clinic, keys
+
+    @classmethod
+    def for_clinic(cls, clinic, keys):
+        return cls(clinic, keys)
+
+
+class PracticeRegistryTests(unittest.TestCase):
+    """Each clinic uses the dental system it chose at registration (the owner's decision of
+    2026-12-06): the registry reads it from the clinic's practice connection, never a fixed one."""
+
+    def clinic(self, emr_type):
+        return SimpleNamespace(id=1, clinic_number=7, is_disabled=False, connection=lookup(connections(emr_type=emr_type)))
+
+    def test_each_clinic_gets_the_adapter_and_name_of_the_system_it_chose(self):
+        # Another system has its own key names: its keys are read by those names, not OpenDental's.
+        with patch.dict(registry._SYSTEMS, {"dentrix": FakeDentalSystem}), \
+             patch.dict(CREDENTIAL_NAMES, {"dentrix": ("api_token",)}):
+            dentrix, opendental = self.clinic("dentrix"), self.clinic("opendental")
+            dentrix.connection("practice").credentials = encrypted({"api_token": "token"})
+            system = practice_system_for(dentrix)
+            self.assertIsInstance(system, FakeDentalSystem)
+            self.assertEqual((system.clinic, system.keys), (dentrix, {"api_token": "token"}))
+            self.assertEqual(practice_system_for(dentrix, keys={"api_token": "new"}).keys, {"api_token": "new"})
+            self.assertEqual(practice_system_name(dentrix), "Dentrix")
+            self.assertIsInstance(practice_system_for(opendental), OpenDentalPractice)
+            self.assertEqual(practice_system_name(opendental), "OpenDental")
+
+    def test_a_system_without_an_adapter_keeps_its_name_and_cannot_be_synced(self):
+        eaglesoft = self.clinic("eaglesoft")
+        self.assertEqual(practice_system_name(eaglesoft), "eaglesoft")
+        with self.assertRaises(LookupError):
+            practice_system_for(eaglesoft)
+
+    def test_a_clinic_registered_before_it_could_choose_is_opendental(self):
+        # Registered by the code before clinic_integrations, which connected to OpenDental only.
+        old = SimpleNamespace(id=1, clinic_number=7, connection=lambda kind: None)
+        self.assertEqual(practice_system_name(old), "OpenDental")
+
+
 class AnswerTrackerTests(unittest.IsolatedAsyncioTestCase):
     """The worker records clinic health from whether the dental system answered during an event."""
 
@@ -286,6 +337,29 @@ class AnswerTrackerTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(failure=type(failure).__name__), self.assertRaises(type(failure)):
                 await self.tracked.find_patients(last_name="Cole", birth_date="1990-01-01")
             self.assertFalse(self.tracked.answered)
+
+
+class OpenDentalPatientBodyTests(unittest.TestCase):
+    """What OpenDental is sent for a new patient (Patients POST: only LName and FName are required)."""
+
+    def test_details_a_patient_does_not_have_are_left_out_not_sent_empty(self):
+        # Owner, 2026-12-07: email is optional. Left out, OpenDental keeps its own default; sent as
+        # null, an empty field could be refused and the patient never added.
+        body = patient_payload(patient_model(FName="Ann", LName="Cole", Birthdate="1990-01-01", WirelessPhone="555"))
+        self.assertEqual(body, {"LName": "Cole", "FName": "Ann", "Birthdate": "1990-01-01", "WirelessPhone": "555"})
+
+    def test_a_blank_detail_is_left_out_too(self):
+        # GoHighLevel sends an empty contact field as "". OpenDental takes only "Male", "Female" or
+        # "Unknown" for gender, so a blank one is left out and OpenDental records "Unknown".
+        body = patient_payload(patient_model(FName="Ann", LName="Cole", Birthdate="1990-01-01", Gender="",
+                                             WirelessPhone="  ", Address=""))
+        self.assertEqual(body, {"LName": "Cole", "FName": "Ann", "Birthdate": "1990-01-01"})
+
+    def test_every_detail_given_is_sent(self):
+        body = patient_payload(patient_model(FName="Ann", LName="Cole", Gender="Female", Address="12 Main St",
+                                             Birthdate="1990-01-01", WirelessPhone="555", Email="ann@example.com"))
+        self.assertEqual(body, {"LName": "Cole", "FName": "Ann", "Gender": "Female", "Birthdate": "1990-01-01",
+                                "Address": "12 Main St", "WirelessPhone": "555", "Email": "ann@example.com"})
 
 
 if __name__ == "__main__":

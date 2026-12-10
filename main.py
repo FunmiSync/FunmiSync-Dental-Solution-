@@ -5,11 +5,14 @@ from app.config import settings
 from app.controllers.webhooks import webhook_config
 from app.infrastructure import database, http_client
 from app.controllers.webhooks import webhook_crm
+from app.controllers.webhooks import webhook_practice
 from app.infrastructure.middleware import RateLimitMiddleware
 from fastapi.middleware.cors import CORSMiddleware
 from app.controllers.workspaces import dso_clinic_page
+from app.controllers.workspaces import dso_dental_system
 from app.controllers.auth import login
 from app.controllers.auth import logout
+from app.controllers.auth import password_reset
 from app.controllers.registration import user_registration
 from app.controllers.registration import dso_registration
 from app.controllers.registration import clinic_registration
@@ -58,9 +61,11 @@ app.add_middleware(
 )
 app.add_middleware(RateLimitMiddleware)
 app.include_router(webhook_crm.router)
+app.include_router(webhook_practice.router)
 app.include_router(webhook_config.router)
 app.include_router(login.router)
 app.include_router(logout.router)
+app.include_router(password_reset.router)
 app.include_router(user_registration.router)
 app.include_router(dso_registration.router)
 app.include_router(clinic_registration.router)
@@ -69,6 +74,7 @@ app.include_router(workspace.router)
 app.include_router(team_members.router)
 app.include_router(sync_log_dso.router)
 app.include_router(dso_clinic_page.router)
+app.include_router(dso_dental_system.router)
 app.include_router(sync_log_clinic.router)
 app.include_router(toroforge_kyc.router)
 app.include_router(toroforge_wallet_creation.router)

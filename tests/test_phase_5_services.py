@@ -14,18 +14,22 @@ configure_test_environment()
 
 from fastapi.testclient import TestClient
 
+from pydantic import ValidationError
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from local_database import close_local_session, fake_async_session, local_session
-from app.models.entities import ClinicIntegrations, Dso, MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
+from app.models.entities import Audit_logs as AuditLogs, ClinicFirstLoad, ClinicIntegrations, Dso, MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
 from app.schemas.api import cliniccreate
 from app.security.encryption import decode_secret, encrypt_secret
 from app.security.oauth2 import hashpassword
+from app.security.rbac import can_manage_clinic
 from app.services import invite_service
 from app.services.auth.authentication import authenticate_with_google, authenticate_with_password
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
 from app.integrations.crm.ghl.adapter import GhlCrm
 from app.integrations.crm.ghl.client import GhlAuthError, GhlUnavailableError
-from app.services.errors import AuthenticationFailed, Conflict, Gone, InvalidRequest, NotFound, PermissionDenied, TooManyRequests
+from app.integrations.practice.registry import practice_system_name
+from app.services.errors import AuthenticationFailed, Conflict, Gone, InvalidRequest, NotFound, OperationFailed, PermissionDenied, TooManyRequests
 from app.services.registration import RegistrationConflict, register_dso_clinic, register_standalone_clinic
 from app.services.workspace_service import build_my_workspaces
 from clinic_rows import connections
@@ -33,13 +37,22 @@ from clinic_rows import connections
 _guard = None
 
 
+_real_ring = None
+
+
 def setUpModule():
-    global _guard
+    global _guard, _real_ring
     _guard = guarded_local_services()
     _guard.__enter__()
+    # New clinics and invites ring the email worker after saving their email; no worker here.
+    # Set by hand, not patch(): a test class below ends with patch.stopall().
+    from app.infrastructure import line_queue
+    _real_ring, line_queue.ring_account_emails = line_queue.ring_account_emails, AsyncMock()
 
 
 def tearDownModule():
+    from app.infrastructure import line_queue
+    line_queue.ring_account_emails = _real_ring
     _guard.__exit__(None, None, None)
 
 
@@ -61,7 +74,7 @@ def naive_utc_now():
 
 
 def clinic_payload(**changes):
-    values = dict(crm_type="ghl", clinic_name="Main Street", clinic_number=7, clinic_timezone="America/New_York",
+    values = dict(crm_type="ghl", emr_type="opendental", clinic_name="Main Street", clinic_number=7, clinic_timezone="America/New_York",
                   od_developer_key="developer-key", od_customer_key="customer-key", crm_api_key="crm-key",
                   location_id="location", calendar_id="calendar",
                   operatory_calendar_map={"Scheduled": [{"calendar_id": "calendar", "operatories": [1]}]})
@@ -83,7 +96,7 @@ class ServiceTestCase(unittest.IsolatedAsyncioTestCase):
         return await self.db.scalar(select(func.count()).select_from(model))
 
     async def user(self, email, **values):
-        row = Users(id=uuid4(), username=email.split("@")[0], email=email, password="unused", **values)
+        row = Users(id=uuid4(), full_name=email.split("@")[0], email=email, password="unused", **values)
         self.db.add(row)
         await self.db.commit()
         return row
@@ -132,6 +145,18 @@ class ClinicRegistrationTests(ServiceTestCase):
         self.assertEqual((admin.user_id, admin.role, admin.is_active), (manager.id, RoleType.ADMIN, True))
         invalidate.assert_called_once_with(dso_id=dso.id)
 
+    async def test_a_registered_clinic_has_its_keys_tested_first_by_the_worker(self):
+        # Owner, 2026-12-09: registration never waits on the keys; its start is saved with the
+        # clinic, due at once, and the worker is rung after the commit (services.first_load).
+        owner = await self.user("owner@example.com")
+        with patch("app.infrastructure.line_queue.ring_first_load", AsyncMock()) as ring:
+            clinic = await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
+        [start] = await self.all_rows(ClinicFirstLoad, clinic_id=clinic.id)
+        self.assertEqual((start.stage, start.read_at), ("testing_keys", None))
+        self.assertLessEqual(start.test_at.replace(tzinfo=timezone.utc) if start.test_at.tzinfo is None
+                             else start.test_at, datetime.now(timezone.utc))
+        ring.assert_awaited_once_with(clinic.id)
+
     async def test_clinic_credentials_and_webhook_secret_are_stored_encrypted(self):
         owner = await self.user("owner@example.com")
         clinic = await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
@@ -148,6 +173,28 @@ class ClinicRegistrationTests(ServiceTestCase):
         # Whoever registered the clinic set its keys.
         self.assertEqual((practice.keys_changed_by, crm.keys_changed_by), (owner.id, owner.id))
         self.assertEqual(clinic.operatory_calendar_map, {"Scheduled": [{"calendar_id": "calendar", "operatories": [1]}]})
+
+    async def test_the_dental_system_is_the_one_the_clinic_chose(self):
+        # The owner's decision of 2026-12-06: the EMR, like the CRM, is chosen on the form and
+        # saved with the clinic; nothing in the code fixes it. The frontend offers only the
+        # systems FumiSync syncs, so another name is saved as sent.
+        for number, (chosen, saved, named) in enumerate((("opendental", "opendental", "OpenDental"),
+                                                         (" Dentrix ", "dentrix", "dentrix"))):
+            with self.subTest(chosen=chosen):
+                owner = await self.user(f"owner{number}@example.com")
+                clinic = await register_standalone_clinic(self.db, payload=clinic_payload(emr_type=chosen),
+                                                          owner_id=owner.id)
+                [practice] = await self.all_rows(ClinicIntegrations, clinic_id=clinic.id, kind="practice")
+                self.assertEqual(practice.provider, saved)
+                self.assertEqual(practice_system_name(clinic), named)
+
+    def test_the_form_must_say_which_dental_system(self):
+        fields = clinic_payload().model_dump()
+        fields.pop("emr_type")
+        with self.assertRaises(ValidationError):
+            cliniccreate(**fields)
+        with self.assertRaises(ValidationError):
+            clinic_payload(emr_type="  ")
 
     async def test_duplicates_are_rejected_without_writing_a_second_clinic(self):
         owner = await self.user("owner@example.com")
@@ -326,16 +373,13 @@ class InviteServiceTests(ServiceTestCase):
         self.assertEqual(await self.count(MemberInvite), 0)
         await self.invite_dso(role="staff", actor=manager)
 
-        # A DSO-level manager is also limited when inviting into one of the DSO's clinics.
+        # A DSO role plays no part inside a clinic (owner, 2026-11-25): a DSO manager with no role
+        # in the clinic cannot open its invites at all (the route checks can_manage_clinic). Who
+        # may invite whom there is the clinic's own roles' business: ClinicInviteTests.
         clinic = await self.clinic(self.owner, dso=self.dso_row)
         dso_manager = await self.user("manager@example.com")
         await self.membership(dso_manager, RoleType.MANAGER, dso=self.dso_row)
-        with self.assertRaisesRegex(PermissionDenied, "Manger can only invite staff"):
-            await invite_service.create_clinic_invite(self.db, clinic=clinic, email="x@example.com", role="manager",
-                                                created_by=dso_manager.id)
-        result = await invite_service.create_clinic_invite(self.db, clinic=clinic, email="x@example.com", role="staff",
-                                                     created_by=dso_manager.id)
-        self.assertEqual(result["message"], "Clinic invite created")
+        self.assertFalse(await can_manage_clinic(self.db, dso_manager.id, clinic.id))
 
     async def test_accept_creates_one_membership_and_consumes_the_token(self, clinic_cache, dso_cache):
         invitee = await self.user("new@example.com")
@@ -398,6 +442,109 @@ class InviteServiceTests(ServiceTestCase):
         self.assertIsNotNone(invite.accepted_at)
 
 
+@patch.object(invite_service, "_now", naive_utc_now)
+@patch.object(invite_service, "invalidate_dso_team_members_cache")
+@patch.object(invite_service, "invalidate_clinic_team_members_cache")
+class ClinicInviteTests(ServiceTestCase):
+    """Codex, 2026-12-06. Kemi, a manager of the DSO, registers its clinic Harbour and becomes its
+    admin. Registration writes her clinic role without the DSO's id, as a clinic role should
+    be: the clinic's DSO is the clinic's (one source of truth)."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.owner = await self.user("owner@example.com")
+        self.dso_row = await self.dso(self.owner)
+        self.kemi = await self.user("kemi@example.com")
+        self.kemi_id = self.kemi.id
+        await self.membership(self.kemi, RoleType.MANAGER, dso=self.dso_row)
+        with patch.object(GhlCrm, "account_timezone", AsyncMock(return_value="America/New_York")), \
+                patch("app.services.registration.invalidate_dso_clinic_list_cache"):
+            self.harbour = await register_dso_clinic(self.db, dso=self.dso_row, payload=clinic_payload(),
+                                                     actor_user_id=self.kemi.id)
+
+    async def invite(self, email, role="staff", by=None):
+        return (await invite_service.create_clinic_invite(self.db, clinic=self.harbour, email=email, role=role,
+                                                          created_by=(by or self.kemi).id))["invite_token"]
+
+    async def harbour_roles(self, user_id):
+        # By id: a rollback inside the service expires the rows this session loaded.
+        return await self.all_rows(RoleAssignment, user_id=user_id, scope_type=ScopeType.CLINIC)
+
+    async def test_the_admin_who_registered_it_is_already_a_member(self, *_):
+        # Was: her role (no dso_id) did not match the invite (the DSO's id), so a second role was
+        # inserted, the one-role rule refused it, and she got "Failed to accept invite" every time.
+        token = await self.invite("kemi@example.com")
+
+        self.assertEqual(await invite_service.accept_invite(self.db, token=token, user=self.kemi),
+                         {"message": "Already a member in this scope"})
+        [role] = await self.harbour_roles(self.kemi_id)
+        self.assertEqual((role.role, role.clinic_id), (RoleType.ADMIN, self.harbour.id))
+        [invite] = await self.all_rows(MemberInvite)
+        self.assertIsNotNone(invite.accepted_at)
+
+    async def test_a_clinic_role_from_an_invite_has_no_dso_id_either(self, *_):
+        tunde = await self.user("tunde@example.com")
+        tunde_id = tunde.id
+        token = await self.invite("tunde@example.com")
+        self.assertEqual(await invite_service.accept_invite(self.db, token=token, user=tunde),
+                         {"message": "Invite accepted successfully"})
+        [role] = await self.harbour_roles(tunde_id)
+        self.assertEqual((role.clinic_id, role.dso_id, role.role), (self.harbour.id, None, RoleType.STAFF))
+
+    async def test_when_the_database_refuses_a_second_role_they_are_already_a_member(self, clinic_cache, *_):
+        # Two requests at once can both find no role; the database's one-role rule refuses the
+        # second. That person is a member: they are told so, not "Failed" (500).
+        tunde = await self.user("tunde@example.com")
+        tunde_id = tunde.id
+        await self.membership(tunde, RoleType.STAFF, clinic=self.harbour)
+        token = await self.invite("tunde@example.com")
+
+        with patch.object(invite_service, "_has_active_membership", AsyncMock(side_effect=[False, True])):
+            self.assertEqual(await invite_service.accept_invite(self.db, token=token, user=tunde),
+                             {"message": "Already a member in this scope"})
+        self.assertEqual(len(await self.harbour_roles(tunde_id)), 1)
+        [invite] = await self.all_rows(MemberInvite)
+        self.assertIsNotNone(invite.accepted_at)
+        [log] = [row for row in await self.all_rows(AuditLogs) if row.action == "invite_accepted"]
+        self.assertEqual((log.summary, log.actor_email), ("Accepted the invite as Staff; was already a member",
+                                                          "tunde@example.com"))
+        clinic_cache.assert_not_called()  # nothing changed on the team
+
+    async def test_any_other_refusal_still_fails_and_keeps_the_original_error(self, *_):
+        tunde = await self.user("tunde@example.com")
+        tunde_id = tunde.id
+        token = await self.invite("tunde@example.com")
+        with patch.object(self.db, "commit", AsyncMock(side_effect=IntegrityError("INSERT", {}, Exception("other")))), \
+                self.assertRaisesRegex(OperationFailed, "Failed to accept invite") as refused:
+            await invite_service.accept_invite(self.db, token=token, user=tunde)
+        self.assertIsInstance(refused.exception.__cause__, IntegrityError)
+        self.assertEqual(await self.harbour_roles(tunde_id), [])
+
+    async def test_a_database_failure_fails_and_keeps_the_original_error(self, *_):
+        tunde = await self.user("tunde@example.com")
+        tunde_id = tunde.id
+        token = await self.invite("tunde@example.com")
+        with patch.object(self.db, "commit", AsyncMock(side_effect=OperationalError("COMMIT", {}, Exception("gone")))), \
+                self.assertRaisesRegex(OperationFailed, "Failed to accept invite") as failed:
+            await invite_service.accept_invite(self.db, token=token, user=tunde)
+        self.assertIsInstance(failed.exception.__cause__, OperationalError)
+        self.assertEqual(await self.harbour_roles(tunde_id), [])
+
+    async def test_a_clinic_admin_who_is_a_dso_manager_may_invite_a_manager(self, *_):
+        # Was: her DSO manager role limited her to staff in the clinic she runs as admin.
+        await self.invite("tunde@example.com", role="manager")
+        [invite] = await self.all_rows(MemberInvite)
+        self.assertEqual(invite.role, RoleType.MANAGER)
+
+    async def test_a_clinic_manager_may_still_invite_only_staff(self, *_):
+        tunde = await self.user("tunde@example.com")
+        tunde_id = tunde.id
+        await self.membership(tunde, RoleType.MANAGER, clinic=self.harbour)
+        with self.assertRaisesRegex(PermissionDenied, "Manger can only invite staff"):
+            await self.invite("new@example.com", role="manager", by=tunde)
+        await self.invite("new@example.com", role="staff", by=tunde)
+
+
 class WorkspaceServiceTests(ServiceTestCase):
     async def test_dsos_come_first_and_owned_standalone_clinics_are_listed(self):
         owner = await self.user("owner@example.com")
@@ -409,7 +556,7 @@ class WorkspaceServiceTests(ServiceTestCase):
         self.assertEqual([(item.scope_type, item.access_source) for item in result["workspaces"]],
                          [("dso", "owner"), ("clinic", "owner")])
         self.assertIsNone(result["default_workspace"])
-        self.assertEqual(result["username"], "owner")
+        self.assertEqual(result["full_name"], "owner")
 
     async def test_a_single_clinic_membership_becomes_the_default_workspace(self):
         owner, staff = await self.user("owner@example.com"), await self.user("staff@example.com")
@@ -436,7 +583,7 @@ class WalletAccessThenServiceTests(ServiceTestCase):
                         currency="USD", cached_balance_minor=0, external_wallet_address="0xabc", kyc_verified=False,
                         external_wallet_password_encrypted=encrypt_secret("shown-for-kyc"))
         self.db.add(wallet)
-        self.checker = Users(id=uuid4(), username="checker", email="checker@example.com", password="x")
+        self.checker = Users(id=uuid4(), full_name="checker", email="checker@example.com", password="x")
         self.db.add(self.checker)
         await self.db.commit()
         self.wallet_id, self.checker_id = wallet.id, self.checker.id
@@ -478,7 +625,7 @@ class WalletAccessThenServiceTests(ServiceTestCase):
 class AuthenticationServiceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db, self.engine = await local_session()
-        self.user = Users(id=uuid4(), username="owner", email="owner@example.com", password=hashpassword("correct horse"))
+        self.user = Users(id=uuid4(), full_name="owner", email="owner@example.com", password=hashpassword("correct horse"))
         self.db.add(self.user)
         await self.db.commit()
         prefix = "app.services.auth.authentication."
@@ -580,11 +727,11 @@ class PasswordHashingOffEventLoopTests(AppClientTestCase):
     def test_sign_up_hashes_the_password_in_a_worker_thread(self):
         calls = []
         self.db.scalar.return_value = None
-        self.db.refresh.side_effect = lambda user: setattr(user, "id", uuid4())
-        with patch("app.services.registration.hashpassword", record_thread(calls, result="hashed")):
-            response = self.client.post("/register", json={"username": "new", "email": "new@example.com",
+        with patch("app.services.signup.hashpassword", record_thread(calls, result="hashed")), \
+             patch("app.infrastructure.line_queue.ring_account_emails", AsyncMock()):
+            response = self.client.post("/register", json={"full_name": "New Person", "email": "new@example.com",
                                                            "password": "long-enough-password"})
-        self.assertEqual(response.status_code, 201, response.text)
+        self.assertEqual(response.status_code, 202, response.text)  # a code was emailed; no account yet
         self.assertEqual(calls, ["worker thread"])
 
 

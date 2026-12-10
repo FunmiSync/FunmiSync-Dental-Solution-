@@ -75,6 +75,17 @@ def on_clinic_team(user_id):
     return or_(has_role, owns_standalone)
 
 
+def on_dso_team(user_id, dso_id):
+    """SQL condition: the user is on the DSO's team now, an active DSO role (its owner holds
+    the admin one). dso_id is a value or a column, e.g. UserNotification.dso_id."""
+    return exists().where(
+        RoleAssignment.user_id == user_id,
+        RoleAssignment.scope_type == ScopeType.DSO,
+        RoleAssignment.dso_id == dso_id,
+        RoleAssignment.is_active.is_(True),
+    )
+
+
 async def require_clinic_access(db: AsyncSession, user_id: UUID, clinic_id: UUID):
     clinic = await _get_clinic(db, clinic_id)
 

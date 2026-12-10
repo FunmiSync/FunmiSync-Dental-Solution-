@@ -40,7 +40,8 @@ class ToroForgeKYCService:
     async def get_address_verification_status(
             self,
             *,
-            address: str
+            address: str,
+            currency: str,
     ) -> dict[str, Any]:
         
         log_ctx = {
@@ -51,7 +52,7 @@ class ToroForgeKYCService:
         logger.info("ToroForge address verification requested", extra=log_ctx)
 
 
-        response = await self.kyc_client.check_address_verified(address=address)
+        response = await self.kyc_client.check_address_verified(address=address, currency=currency)
        
         
         logger.info(
@@ -79,7 +80,7 @@ class ToroForgeKYCService:
             raise ToroForgeValidationError("Wallet has no external address")
 
         status = await self.get_address_verification_status(
-            address=wallet.external_wallet_address
+            address=wallet.external_wallet_address, currency=wallet.currency
         )
 
         verified = bool(status["verified"])

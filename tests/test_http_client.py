@@ -10,7 +10,9 @@
 The answers come from httpx.MockTransport: no request leaves this machine.
 """
 import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from email.utils import format_datetime
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,8 +22,16 @@ import httpx
 from runtime_support import configure_test_environment
 configure_test_environment()
 
+from app.domain.errors import ProviderBusy, ProviderUnavailable
+from app.domain.operations import RequestNotSent
 from app.infrastructure import http_client
+from app.infrastructure.circuit_breaker import CircuitBreaker
 from app.infrastructure.http_client import ProviderErrors, call_provider, retry_with_backoff
+from app.infrastructure.pacer import PaceBusy
+
+
+class VendorUnavailable(ProviderUnavailable):
+    pass
 
 
 async def get(url="https://provider.invalid/patients", **headers):
@@ -148,6 +158,110 @@ class RetryWaitTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(httpx.HTTPStatusError) as raised:
             await retry_with_backoff(AsyncMock(side_effect=[error]))
         self.assertIs(raised.exception, error)
+
+
+class RecordingPace:
+    """A vendor's pace that records each turn and each hold; `busy` refuses every turn."""
+
+    def __init__(self, busy=None):
+        self.turns, self.holds, self.busy = 0, [], busy
+
+    @asynccontextmanager
+    async def turn(self, timeout):
+        if self.busy is not None:
+            raise self.busy
+        self.turns += 1
+        yield SimpleNamespace(hold=self._hold)
+
+    async def _hold(self, seconds):
+        self.holds.append(seconds)
+
+
+class VendorBusy(VendorUnavailable, ProviderBusy):
+    pass
+
+
+class PacedCallTests(unittest.IsolatedAsyncioTestCase):
+    """A vendor whose calls are paced (OpenDental): each request in its turn; 429 is no outage."""
+
+    async def asyncTearDown(self):
+        await http_client.close_shared_client()
+
+    def serve(self, *answers):
+        """The shared client, answering in turn; returns the requests it got."""
+        sent, answers = [], list(answers)
+
+        def answer(request):
+            sent.append(request)
+            return answers.pop(0)
+        client = http_client._new_client(transport=httpx.MockTransport(answer))
+        patcher = patch.object(http_client, "_new_client", return_value=client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return sent
+
+    async def call(self, pace, *, method="POST", busy=VendorBusy, breaker=None):
+        errors = ProviderErrors(name="Vendor", unavailable=VendorUnavailable, busy=busy)
+        with patch.object(http_client.asyncio, "sleep", new_callable=AsyncMock):
+            return await call_provider(method=method, url="https://provider.invalid/appointments", headers={},
+                                       breaker=breaker or CircuitBreaker(max_failures=1, name="test"),
+                                       errors=errors, pace=pace)
+
+    async def test_each_try_of_a_read_waits_for_its_own_turn(self):
+        self.serve(httpx.Response(503), httpx.Response(200, json={"ok": True}))
+        pace = RecordingPace()
+        self.assertEqual(await self.call(pace, method="GET"), {"ok": True})
+        self.assertEqual(pace.turns, 2)
+
+    async def test_slow_down_holds_every_caller_as_long_as_asked_and_is_no_outage(self):
+        self.serve(httpx.Response(429, headers={"Retry-After": "7"}))
+        pace, breaker = RecordingPace(), CircuitBreaker(max_failures=1, name="test")
+        with self.assertRaises(VendorBusy) as raised:
+            await self.call(pace, breaker=breaker)
+        self.assertEqual(pace.holds, [7.0])
+        self.assertEqual(raised.exception.retry_after, 7.0)
+        self.assertIsInstance(raised.exception, RequestNotSent)  # it was turned away, not done
+        self.assertTrue(breaker.is_closed)  # one failure would have opened it
+        self.assertEqual(breaker.failure_count, 0)
+
+    async def test_slow_down_without_saying_how_long_holds_a_few_seconds(self):
+        self.serve(httpx.Response(429))
+        pace = RecordingPace()
+        with self.assertRaises(VendorBusy) as raised:
+            await self.call(pace)
+        self.assertEqual(pace.holds, [http_client.SLOW_DOWN_SECONDS])
+        self.assertIsNone(raised.exception.retry_after)
+
+    async def test_a_read_still_turned_away_after_its_tries_is_busy_not_down(self):
+        self.serve(*[httpx.Response(429, headers={"Retry-After": "2"})] * 5)
+        pace, breaker = RecordingPace(), CircuitBreaker(max_failures=1, name="test")
+        with self.assertRaises(VendorBusy):
+            await self.call(pace, method="GET", breaker=breaker)
+        self.assertEqual((pace.turns, len(pace.holds)), (5, 5))
+        self.assertTrue(breaker.is_closed)
+
+    async def test_no_turn_in_time_sends_nothing_and_says_nothing_about_the_system(self):
+        sent = self.serve()
+        breaker = CircuitBreaker(max_failures=1, name="test")
+        with self.assertRaises(VendorBusy) as raised:
+            await self.call(RecordingPace(busy=PaceBusy("No free turn in time")), breaker=breaker)
+        self.assertEqual(sent, [])
+        self.assertIsNone(raised.exception.retry_after)
+        self.assertEqual((breaker.is_closed, breaker.failure_count), (True, 0))
+
+    async def test_a_hold_already_asked_for_is_passed_on(self):
+        self.serve()
+        with self.assertRaises(VendorBusy) as raised:
+            await self.call(RecordingPace(busy=PaceBusy("Asked to wait", retry_after=12.0)))
+        self.assertEqual(raised.exception.retry_after, 12.0)
+
+    async def test_a_vendor_that_is_not_paced_keeps_429_as_unavailable(self):
+        self.serve(httpx.Response(429, headers={"Retry-After": "7"}))
+        breaker = CircuitBreaker(max_failures=1, name="test")
+        with self.assertRaises(VendorUnavailable) as raised:
+            await self.call(None, busy=None, breaker=breaker)
+        self.assertNotIsInstance(raised.exception, ProviderBusy)
+        self.assertTrue(breaker.is_open)  # as before: GoHighLevel's 429 is unchanged
 
 
 if __name__ == "__main__":

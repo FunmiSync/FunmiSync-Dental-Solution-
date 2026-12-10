@@ -42,10 +42,23 @@ class CrmFieldNameTests(unittest.TestCase):
     def test_an_appointment_body_uses_the_crms_field_names(self):
         sent = {"calendarId": "cal-1", "startTime": "2026-12-01T08:00:00+01:00",
                 "endTime": "2026-12-01T08:30:00+01:00", "ignoreFreeSlotValidation": True,
-                "assignedUserId": "user-1", "appointmentStatus": "confirmed"}
+                "assignedUserId": "user-1", "appointmentStatus": "confirmed", "toNotify": True}
         self.assertEqual(create_appointments(appointment()), {**sent, "locationId": "loc-1", "contactId": "contact-1"})
         # Only the fields GoHighLevel's edit lists: it may refuse one it does not.
         self.assertEqual(update_appointments(appointment(update_appointment_ghl)), sent)
+
+    def test_no_host_is_left_out_and_automations_can_be_kept_quiet(self):
+        # No host: GoHighLevel gives the calendar's own. toNotify False: the first load's quiet booking.
+        for schema, write in ((create_appointment_ghl, create_appointments), (update_appointment_ghl, update_appointments)):
+            with self.subTest(schema=schema.__name__):
+                body = write(appointment(schema, assignedUserId=None, toNotify=False))
+                self.assertNotIn("assignedUserId", body)
+                self.assertIs(body["toNotify"], False)
+
+    def test_a_contact_without_an_email_or_birth_date_leaves_them_out(self):
+        contact = create_contact_ghl(firstName="Ann", lastName="Cole", phone="+15550100123")
+        self.assertEqual(create_contacts(contact, location_id="loc-1"), {
+            "locationId": "loc-1", "firstName": "Ann", "lastName": "Cole", "phone": "+15550100123"})
 
     def test_a_contact_body_uses_the_crms_field_names_and_says_which_location(self):
         contact = create_contact_ghl(firstName="Ann", lastName="Cole", email="ann@example.com", phone="+15550100",

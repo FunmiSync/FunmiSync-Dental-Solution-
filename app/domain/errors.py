@@ -6,6 +6,9 @@ kind of failure alone, so it never needs to know which vendor was called:
 
 - ProviderUnavailable: no usable answer (timeout, connection, 408, 429, 5xx). Worth trying
   again later; the system may already have acted on a write.
+- ProviderBusy: a ProviderUnavailable that is no outage: the system asked FumiSync to slow down
+  (429), or FumiSync's own pace for it had no free turn in time. Nothing was sent; wait as long
+  as it asked (retry_after), then send again. Only integrations that pace their calls raise it.
 - CredentialsRejected: the clinic's keys or token were refused (401, 403). Only the
   clinic can fix it.
 - RequestRefused: the system answered and said no (any other 4xx). Sending the same
@@ -19,6 +22,7 @@ kind of failure alone, so it never needs to know which vendor was called:
   of a list, a record without a field the core reads). Never read as "nothing there": a
   chair would look free, or a patient who exists would be added again. Our team's to look at.
 """
+from app.domain.operations import RequestNotSent
 
 
 class IntegrationError(Exception):
@@ -27,6 +31,16 @@ class IntegrationError(Exception):
 
 class ProviderUnavailable(IntegrationError, ConnectionError):
     """The system did not give a usable answer."""
+
+
+class ProviderBusy(ProviderUnavailable, RequestNotSent):
+    """The system asked FumiSync to slow down, or FumiSync's own pace for it had no free turn:
+    nothing was sent. Not an outage. retry_after: the seconds the system asked everyone to wait,
+    when it said."""
+
+    def __init__(self, message: str = "", *, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
 
 
 class CredentialsRejected(IntegrationError):

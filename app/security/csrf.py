@@ -30,7 +30,9 @@ def verify_csrf(csrf_cookie: str | None, csrf_header: str | None, request: Reque
         extra={"reason": "mismatch", "path": request.url.path, "method": request.method},
         )
         raise HTTPException(status_code= status.HTTP_403_FORBIDDEN, detail = "CSRF validation Failed")
-    if not hmac.compare_digest(csrf_cookie, csrf_header):
+    # As bytes: compare_digest refuses text that is not plain ASCII (TypeError, a 500), so a token
+    # with an accent in it crashed the check instead of failing it (Codex review, 2026-12-09).
+    if not hmac.compare_digest(csrf_cookie.encode(), csrf_header.encode()):
         logger.warning(
         "csrf validation failed",
         extra={"reason": "mismatch", "path": request.url.path, "method": request.method},

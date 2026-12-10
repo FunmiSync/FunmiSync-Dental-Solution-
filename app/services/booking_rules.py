@@ -7,6 +7,8 @@
 - chair_is_free: whether a window clashes with what a chair already holds.
 - against_the_system: whether a CRM change may go to an appointment the dental system
   already has, which staff may have changed there since.
+- crm_calendar_for, against_the_crm: the same two questions the other way, for a change the
+  dental system sends to the CRM.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -15,6 +17,7 @@ from typing import Any, Iterable, cast
 import pytz
 from dateutil import parser
 
+from app.domain.appointment_status import BROKEN, CANCELLED, NO_SHOW, SCHEDULED
 from app.integrations.practice.ports import ChairBooking, PracticeAppointment
 from app.models.entities import RegisteredClinics
 
@@ -120,3 +123,106 @@ def against_the_system(there: PracticeAppointment, *, wanted: Slot, last_sent: S
     if there_changed_at < crm_changed_at - SAME_MOMENT:
         return SEND
     return CHANGED_THERE_UNCLEAR
+
+
+# ------------------------------------------------------------------ dental system -> CRM
+
+@dataclass(frozen=True)
+class CrmSlot:
+    """An appointment as the CRM shows it: its calendar, time and status (what a change in the
+    dental system sets there). Times are the clinic's wall clock. broken_kind is set only for a
+    Broken one, and is NO_SHOW or CANCELLED: the CRM shows "unknown" as cancelled."""
+    calendar_ref: str
+    start: datetime
+    end: datetime
+    status: str
+    broken_kind: str | None = None
+
+    def __post_init__(self):
+        kind = (NO_SHOW if self.broken_kind == NO_SHOW else CANCELLED) if self.status == BROKEN else None
+        object.__setattr__(self, "broken_kind", kind)
+
+
+def chair_calendars(clinic: RegisteredClinics, status: str, chair: int | None) -> list[str]:
+    """The CRM calendars mapped to this chair for appointments in this status, each once."""
+    calendars: list[str] = []
+    for item in _chair_map(clinic).get(status, []):
+        if chair is not None and chair in (item.get("operatories") or []) and item.get("calendar_id") not in calendars:
+            calendars.append(item.get("calendar_id"))
+    return calendars
+
+
+def crm_calendar_for(clinic: RegisteredClinics, *, status: str, chair: int | None, current: str) -> str | None:
+    """The CRM calendar an appointment we already sync belongs on, once the dental system shows it
+    in this status and chair; None when the clinic's chair map cannot say (a person decides).
+
+    The chair decides first: a visit moved from an insurance chair to a cash chair moves to the
+    cash calendar. A chair not mapped for this status (OpenDental leaves a broken appointment in
+    its own chair) keeps the appointment's calendar if that calendar is mapped for the status, or
+    moves it to the one calendar that is (a separate "broken" calendar). A status the map does not
+    list at all (Complete, usually) keeps the calendar it is on."""
+    by_chair = chair_calendars(clinic, status, chair)
+    if by_chair:
+        if len(by_chair) == 1:
+            return by_chair[0]
+        return current if current in by_chair else None
+    listed = _listed_calendars(clinic, status)
+    if not listed or current in listed:
+        return current
+    return listed[0] if len(listed) == 1 else None
+
+
+def new_appointment_calendars(clinic: RegisteredClinics, status: str, chair: int | None) -> list[str]:
+    """The CRM calendars a dental-system appointment we do not sync yet may go on, whatever its
+    status (owner, 2026-12-08: every visit on the schedule is synced). One: it goes there. Several:
+    a person decides. None: the chair map does not list its chair, so it stays out of the CRM.
+
+    Its chair under its own status decides first (a separate "broken" chair). Otherwise it goes
+    where a scheduled visit in that chair would be, moved as crm_calendar_for moves one when it
+    turns to that status, because OpenDental leaves a broken or completed visit in its own chair."""
+    by_status = chair_calendars(clinic, status, chair)
+    if by_status:
+        return by_status
+    home = chair_calendars(clinic, SCHEDULED, chair)
+    if len(home) != 1:
+        return home
+    calendar = crm_calendar_for(clinic, status=status, chair=chair, current=home[0])
+    return [calendar] if calendar is not None else _listed_calendars(clinic, status)
+
+
+def _listed_calendars(clinic: RegisteredClinics, status: str) -> list[str]:
+    """Every calendar the chair map lists for this status, each once."""
+    listed: list[str] = []
+    for item in _chair_map(clinic).get(status, []):
+        if item.get("calendar_id") not in listed:
+            listed.append(item.get("calendar_id"))
+    return listed
+
+
+def against_the_crm(there: CrmSlot, *, wanted: CrmSlot, last_seen: CrmSlot | None,
+                    crm_changed_at: datetime | None, change_arrived_at: datetime | None) -> str:
+    """Whether a dental-system change may go to an appointment the CRM already has: the mirror of
+    against_the_system. The newest change wins, in whichever system it was made.
+
+    there: the appointment as the CRM shows it now. wanted: what the dental system shows.
+    last_seen: what the two last agreed on, as kept on our row. crm_changed_at: when anyone last
+    changed it in the CRM. change_arrived_at: when the dental system's change reached us, so it
+    was made then or a little before. Both UTC; None when not known.
+
+    A CRM that already shows it needs nothing (an echo ends here). A CRM that still shows what
+    the two last agreed on was not changed since, so the change goes. Otherwise the CRM was
+    changed too: if after this change reached us, the CRM's change is the newer one and stands
+    (its own webhook takes it to the dental system); if before, or when it cannot be told, the
+    dental system's change goes."""
+    if there == wanted:
+        return ALREADY_THERE
+    if there == last_seen:
+        return SEND
+    if crm_changed_at is not None and change_arrived_at is not None and crm_changed_at > change_arrived_at:
+        return CHANGED_THERE_LATER
+    return SEND
+
+
+def _chair_map(clinic: RegisteredClinics) -> dict[str, list[dict[str, Any]]]:
+    raw = clinic.operatory_calendar_map
+    return cast(dict[str, list[dict[str, Any]]], raw) if isinstance(raw, dict) else {}

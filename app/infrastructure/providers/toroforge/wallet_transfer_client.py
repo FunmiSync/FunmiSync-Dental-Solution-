@@ -64,6 +64,26 @@ class ToroForgeWalletTransferClient:
 
         return response
 
+    async def get_dollar_balance(self, *, address: str) -> str:
+        """The address's dollar balance on Toronet, as ToroForge gives it (e.g. "128.40").
+
+        Portal API v1.1, 6.2 getbalance: {"result": true, "balance": "0", "message": ...}."""
+        normalized_address = address.strip()
+        if not normalized_address:
+            raise ToroForgeValidationError("address is required")
+
+        response = await self.client.call_read(
+            method="POST",
+            path="/currency/dollar",
+            op="getbalance",
+            params=[{"name": "addr", "value": normalized_address}],
+        )
+
+        balance = response.get("balance") if isinstance(response, dict) else None
+        if not isinstance(response, dict) or response.get("result") is not True or balance in (None, ""):
+            raise ToroForgeValidationError("ToroForge balance query failed")
+        return str(balance)
+
     async def get_dollar_transactions(self, *, address: str, count: int) -> list[dict[str, Any]]:
         """Newest-first dollar transactions touching this address, read from the Toronet query API.
 

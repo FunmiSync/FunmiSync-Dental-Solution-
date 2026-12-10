@@ -1,10 +1,22 @@
+"""Keys and scopes of the billing pages' cache (entries live in app.infrastructure.cache.versioned).
+
+Versioned (Codex review #5, 2026-12-09): a page built before a wallet was created, funded or
+paid from is saved under the old version, where nobody looks, instead of being put back over
+the new one for five minutes."""
 from uuid import UUID
 
-from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.cache.versioned import invalidate
 
 DSO_BILLING_TTL_SECONDS = 300
 CLINIC__BILLING_TTL_SECONDS = 300
+
+
+def dso_billing_scope(*, dso_id: UUID) -> str:
+    return f"billing:dso:{dso_id}"
+
+
+def clinic_billing_scope(*, clinic_id: UUID) -> str:
+    return f"billing:clinic:{clinic_id}"
 
 
 def dso_billing_cache_key(*, dso_id: UUID) -> str:
@@ -15,32 +27,17 @@ def clinic_billing_cache_key(*, clinic_id: UUID) -> str:
     return f"billing:command-center:clinic:{clinic_id}"
 
 
-@optional_cache
-async def cache_get_json(key: str) -> dict | None:
-    return decode_cached_text(await async_redis.get(key))
-
-
-@optional_cache
-async def cache_set_json(key: str, payload: dict, ttl_seconds: int) -> None:
-    await async_redis.setex(key, ttl_seconds, encode_cache_payload(payload))
-
-
-@optional_cache
 async def invalidate_dso_billing_cache(*, dso_id: UUID) -> None:
-    await async_redis.delete(dso_billing_cache_key(dso_id=dso_id))
+    await invalidate(dso_billing_scope(dso_id=dso_id))
 
 
-@optional_cache
 async def invalidate_clinic_billing_cache(*, clinic_id: UUID, dso_id: UUID | None = None) -> None:
-    await async_redis.delete(clinic_billing_cache_key(clinic_id=clinic_id))
-
+    await invalidate(clinic_billing_scope(clinic_id=clinic_id))
     if dso_id is not None:
         await invalidate_dso_billing_cache(dso_id=dso_id)
 
 
 async def invalidate_billing_scope(*, clinic_id: UUID | None, dso_id: UUID | None) -> None:
-    # Run independently so a failed clinic invalidation still attempts the DSO.
-    if clinic_id is not None:
-        await invalidate_clinic_billing_cache(clinic_id=clinic_id)
-    if dso_id is not None:
-        await invalidate_dso_billing_cache(dso_id=dso_id)
+    # Each scope on its own (versioned.invalidate), so a failed clinic invalidation still reaches the DSO.
+    await invalidate(*[scope for scope in (clinic_billing_scope(clinic_id=clinic_id) if clinic_id else None,
+                                           dso_billing_scope(dso_id=dso_id) if dso_id else None) if scope])

@@ -19,3 +19,6 @@ queue_redis = Redis.from_url(settings.redis_url, decode_responses=False,
 appointments_queue = Queue("appointments", connection=queue_redis)
 # Alert emails: their own queue, which the worker serves after clinic lines.
 alert_emails_queue = Queue("alert_emails", connection=queue_redis)
+# Account and team emails (sign-up codes, invites): their own queue, which the worker serves
+# first: someone is waiting at a screen for their code.
+account_emails_queue = Queue("account_emails", connection=queue_redis)

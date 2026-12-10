@@ -11,11 +11,12 @@ this migration needs no encryption key.
 The keys stay in registered_clinics for now, and those columns may be empty from here on
 (clinics registered from now on leave them empty): the previous code keeps reading them
 until the new code is deployed. A later migration drops them. A clinic the previous code
-registers between this migration and the deploy has no connections; its team saves its keys
-on the settings page, which makes them.
+registers between this migration and the deploy is copied by running the same copy again once
+the new code is live (python -m tools.copy_clinic_connections --apply): each copy skips clinics
+that already have their connection, so it can run any number of times.
 
-The webhook secret goes to the CRM connection, with room for the previous one after a
-rotation. Whoever set the keys is not known for the copied rows (keys_changed_by is empty).
+The webhook secret goes to the CRM connection. Whoever set the keys is not known for the
+copied rows (keys_changed_by is empty).
 """
 from alembic import op
 import sqlalchemy as sa
@@ -34,6 +35,8 @@ SELECT gen_random_uuid(), id, 'practice', 'opendental',
        json_build_object('developer_key', od_developer_key, 'customer_key', od_customer_key),
        created_at, now()
 FROM registered_clinics
+WHERE NOT EXISTS (SELECT 1 FROM clinic_integrations AS copied
+                  WHERE copied.clinic_id = registered_clinics.id AND copied.kind = 'practice')
 """
 COPY_CRM = """
 INSERT INTO clinic_integrations (id, clinic_id, kind, provider, credentials, account_ref, webhook_secret,
@@ -42,6 +45,8 @@ SELECT gen_random_uuid(), id, 'crm', lower(crm_type),
        json_build_object('api_key', crm_api_key, 'calendar_id', calendar_id),
        location_id, webhook_secret, created_at, created_at, now()
 FROM registered_clinics
+WHERE NOT EXISTS (SELECT 1 FROM clinic_integrations AS copied
+                  WHERE copied.clinic_id = registered_clinics.id AND copied.kind = 'crm')
 """
 
 # Downgrade: the previous code reads the keys from registered_clinics, so the current ones go
@@ -76,8 +81,6 @@ def upgrade():
         sa.Column("credentials", postgresql.JSON(), nullable=False),
         sa.Column("account_ref", sa.String(), nullable=True),
         sa.Column("webhook_secret", sa.String(), nullable=True),
-        sa.Column("previous_webhook_secret", sa.String(), nullable=True),
-        sa.Column("previous_secret_until", sa.DateTime(timezone=True), nullable=True),
         sa.Column("keys_changed_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("keys_changed_by", postgresql.UUID(as_uuid=True),
                   sa.ForeignKey("users.id", ondelete="SET NULL"), nullable=True),

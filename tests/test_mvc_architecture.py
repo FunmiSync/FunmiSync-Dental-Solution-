@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 48  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 6 settings paths (2026-12-03)
+    assert len(app.openapi()["paths"]) == 61  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -176,11 +176,27 @@ class ArchitectureBoundaryTests(unittest.TestCase):
     def test_original_offline_contract_inspection_follows_aliases(self):
         captured = capture_contract()
         # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes
-        # + 7 settings routes (2026-12-03)
-        self.assertEqual(len(captured["routes"]), 49)
+        # + 6 settings routes (2026-12-03; 2026-12-06 removed DELETE webhook-secret/old)
+        # + the dental system's webhook, with or without a word added to its address, and its
+        # computer on the settings page (2026-12-08)
+        # + /register/verify, /register/resend-code, /password/forgot, /password/reset (2026-12-08)
+        # + a DSO's shared database: its webhook (with or without a word added) and GET/PUT the
+        # DSO's dental-system settings (2026-12-08)
+        # + PATCH and DELETE a DSO's and a clinic's team member (2026-12-09)
+        # + GET a top-up's fee before it starts (2026-12-09)
+        # + PATCH switch a clinic back on, PATCH my name, DELETE one notice and DELETE all (2026-12-09)
+        self.assertEqual(len(captured["routes"]), 68)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
-        # + 12 settings shapes (all reviewed)
-        self.assertEqual(len(captured["schemas"]), 70)
+        # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
+        # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
+        # + signup_started_out, signup_verify_request, email_request, password_reset_request, message_out
+        # - userout (sign-up answers 202, no account yet) (2026-12-08)
+        # + shared_practice_webhook_response, dso_dental_system_in, _out, _saved_out (2026-12-08)
+        # + first_load_out, the settings page's view of the clinic's start (2026-12-09)
+        # + change_team_member_role_request (2026-12-09)
+        # + toroforge_funding_fee_out, a top-up's amount and FumiSync's fee (2026-12-09)
+        # + dso_clinic_enabled_out, change_full_name_request, my_profile_out, notifications_cleared_out (2026-12-09)
+        self.assertEqual(len(captured["schemas"]), 87)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -302,7 +318,9 @@ class ModelMetadataTests(unittest.TestCase):
         self.assertIs(Base, LegacyBase)
         self.assertIs(Base, DatabaseBase)
         self.assertIs(Users.__table__, Base.metadata.tables["users"])
-        self.assertEqual(len(Base.registry.mappers), 23)  # + SyncAlert, UserNotification, AlertEmail, ClinicIntegrations
+        # + SyncAlert, UserNotification, AlertEmail, ClinicIntegrations, PendingSignup, EmailCode, OutboundEmail
+        # + DsoPracticeFeed
+        self.assertEqual(len(Base.registry.mappers), 29)  # + ClinicFirstLoad (f4a100000013)
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -322,7 +340,23 @@ class ModelMetadataTests(unittest.TestCase):
                                         "sync_alerts", "user_notifications",
                                         "member_invites",  # one pending invite per person (f4a100000004)
                                         "alert_emails",  # each person's alert email, tried on its own (f4a100000005)
-                                        "clinic_integrations"})  # each clinic's keys, one row per connection (f4a100000007)
+                                        # each clinic's keys, one row per connection (f4a100000007); a clinic
+                                        # switched back on sends its changes again from its switch-off (f4a100000016)
+                                        "clinic_integrations",
+                                        # username renamed full_name; sign-ups wait for their emailed code;
+                                        # the account-email outbox (f4a100000009)
+                                        "users", "pending_signups", "email_codes", "outbound_emails",
+                                        # a DSO's clinics sharing one dental-system database (f4a100000010)
+                                        "Dsos", "dso_practice_feeds",
+                                        # old dental-system keys, kept until what they set up is stopped (f4a100000011)
+                                        "practice_sending_cleanups",
+                                        # each clinic's start: keys tested, then its first load (f4a100000013)
+                                        "clinic_first_loads",
+                                        # a transfer ToroForge never answered: its next look, who was told (f4a100000014)
+                                        "wallet_transfers",
+                                        # FumiSync's fee on a wallet top-up (f4a100000015)
+                                        "payment_transactions"})
+        # user_notifications also carries the bell's notices about a clinic (f4a100000012).
         expected.update(changes)
         self.assertEqual(expected, actual)
 

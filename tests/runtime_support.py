@@ -30,6 +30,10 @@ def configure_test_environment():
         "TOROFORGE_BASE_URL": "https://provider.invalid", "TOROFORGE_PAYMENT_URL": "https://payment.invalid",
         "TOROFORGE_CONNECTW_URL": "https://kyc.invalid", "TOROFORGE_DEPLOYER_URL": "https://deploy.invalid",
         "TOROFORGE_ADMIN": "test", "TOROFORGE_ADMINPWD": "test",
+        "OPENDENTAL_PACE_SECONDS": "0",  # no shared pace (Redis) unless a test sets one up
+        # Off by default (no live alerts); the alert-email tests check the sending itself.
+        "ALERT_EMAILS_ENABLED": "true",
+        "FRONTEND_BASE_URL": "https://app.fumisync.test",
     }
     for name, value in values.items():
         os.environ[name] = value

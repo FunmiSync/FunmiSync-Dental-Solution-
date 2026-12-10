@@ -15,7 +15,8 @@ from dataclasses import dataclass
 import logging 
 import asyncio
 from typing import Literal
-from app.domain.errors import CredentialsRejected, IncompleteAnswer, RequestRefused, UnexpectedAnswer
+from app.domain.appointment_status import BROKEN, CANCELLED
+from app.domain.errors import CredentialsRejected, IncompleteAnswer, ProviderBusy, RequestRefused, UnexpectedAnswer
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
 from app.integrations.practice.ports import ChairBooking, NewAppointment, PracticeSystem
 from app.domain.operations import OutcomeNeedsPerson, OutcomeNotKnownYet, ReconciliationRequired, RequestNotSent
@@ -83,6 +84,47 @@ class InternalSyncError(Exception):
     pass
 
 
+async def call_practice(practice: PracticeSystem, clinic: RegisteredClinics, call, *, operation: str):
+    """Await one call to the dental system and turn its failures into the core's outcomes.
+
+    It never touches the session: clinic health is recorded by the worker, once per
+    event, so a call to the dental system never decides when other changes are saved."""
+    name = practice.name
+    log_ctx = {"clinic_id": str(clinic.id), "clinic_name": clinic.clinic_name, "system": name, "operation": operation}
+    try:
+        result = await call
+    except CircuitBreakerOpenError:
+        raise
+    except ProviderBusy:
+        raise  # no outage: the clinic's line waits as long as the system asked (clinic_line)
+    except RequestRefused as exc:
+        raise ClinicProblem(PRACTICE_REFUSED, f"{name} refused the request. Check the clinic's chair "
+                            "mapping and the appointment details in the CRM.") from exc
+    except CredentialsRejected as exc:
+        logger.warning("Dental system rejected the clinic's keys", extra={**log_ctx, "reason": str(exc)})
+        raise ClinicProblem(PRACTICE_CREDENTIALS, f"{name} rejected the clinic's API keys. "
+                            f"Update the clinic's {name} keys.") from exc
+    except UnexpectedAnswer as exc:
+        # Our team's to look at (the clinic cannot fix it); never read as "nothing there".
+        logger.error("Dental system answer could not be read", extra={**log_ctx, "reason": str(exc)})
+        raise InternalSyncError(str(exc)) from exc
+    except IncompleteAnswer as exc:
+        # Never book from part of a chair's day: a taken slot would look free.
+        logger.warning("Dental system answer could not be read in full", extra={**log_ctx, "reason": str(exc)})
+        raise ClinicProblem(SCHEDULE_INCOMPLETE, f"{exc}, so FumiSync did not book from part of the day. "
+                            f"Check that chair's appointments in {name}.") from exc
+    except (TimeoutError, ConnectionError) as exc:  # ProviderUnavailable is a ConnectionError
+        logger.warning("Dental system connection failure", extra={**log_ctx, "reason": str(exc)})
+        if isinstance(exc, RequestNotSent):
+            raise PracticeNotReached(f"{name} could not be reached") from exc  # keeps "nothing was sent"
+        raise PracticeSyncError(f"{name} is unavailable") from exc
+    except Exception as exc:
+        logger.exception("Unexpected dental system processing error", extra=log_ctx)
+        raise InternalSyncError("Internal processing error") from exc
+    logger.info("Dental system operation succeeded", extra=log_ctx)
+    return result
+
+
 BookingAction = Literal["created", "updated", "unchanged", "create", "update", "superseded"]
 
 @dataclass
@@ -96,7 +138,7 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-def _older_than_applied(reserve: Appointments | None, received_at: datetime | None) -> bool:
+def older_than_applied(reserve: Appointments | None, received_at: datetime | None) -> bool:
     """True when a newer event has already been applied to this appointment."""
     if reserve is None or received_at is None or reserve.last_event_received_at is None:
         return False
@@ -126,10 +168,23 @@ def _shown(start: datetime, end: datetime, status: str) -> str:
     return f"{start:%Y-%m-%d %H:%M} to {end:%H:%M}, {status}"
 
 
-def _record_applied_event(reserve: Appointments, received_at: datetime | None) -> None:
+def record_applied_event(reserve: Appointments, received_at: datetime | None) -> None:
     # The caller commits this with the appointment change itself, so the two never disagree.
-    if received_at is not None and not _older_than_applied(reserve, received_at):
+    if received_at is not None and not older_than_applied(reserve, received_at):
         reserve.last_event_received_at = received_at
+
+def _keep_break_reason(row: Appointments, req: AppointmentRequest) -> None:
+    """Why the appointment broke, as the CRM says ("noshow", "cancelled"), kept on the row (Codex
+    review, 2026-12-09). The dental system's change coming back from our own cancellation is then
+    no news, and the CRM's no-show is never turned back into a cancellation. Only news is kept:
+    the CRM showing what it was shown (a row with no reason reads as cancelled there) leaves the
+    row as it is, so a reason the dental system has yet to give is still looked for
+    (crm_appointment_service.worth_queueing)."""
+    if req.status != BROKEN:
+        row.broken_kind = None
+    elif row.status != BROKEN or (req.broken_kind or CANCELLED) != (row.broken_kind or CANCELLED):
+        row.broken_kind = req.broken_kind
+
 
 class AppointmentService():
     def __init__(self, db: AsyncSession, clinic: RegisteredClinics, practice: PracticeSystem) : 
@@ -153,43 +208,7 @@ class AppointmentService():
         row.status_changed_at = self._utcnow()
 
     async def _call_practice(self, call, *, operation: str):
-        """Await one call to the dental system and turn its failures into the core's outcomes.
-
-        It never touches the session: clinic health is recorded by the worker, once per
-        event, so a call to the dental system never decides when other changes are saved."""
-        name = self.practice.name
-        log_ctx = {"clinic_id": str(self.clinic.id), "clinic_name": self.clinic.clinic_name,
-                   "system": name, "operation": operation}
-        try:
-            result = await call
-        except CircuitBreakerOpenError:
-            raise
-        except RequestRefused as exc:
-            raise ClinicProblem(PRACTICE_REFUSED, f"{name} refused the request. Check the clinic's chair "
-                                "mapping and the appointment details in the CRM.") from exc
-        except CredentialsRejected as exc:
-            logger.warning("Dental system rejected the clinic's keys", extra={**log_ctx, "reason": str(exc)})
-            raise ClinicProblem(PRACTICE_CREDENTIALS, f"{name} rejected the clinic's API keys. "
-                                f"Update the clinic's {name} keys.") from exc
-        except UnexpectedAnswer as exc:
-            # Our team's to look at (the clinic cannot fix it); never read as "nothing there".
-            logger.error("Dental system answer could not be read", extra={**log_ctx, "reason": str(exc)})
-            raise InternalSyncError(str(exc)) from exc
-        except IncompleteAnswer as exc:
-            # Never book from part of a chair's day: a taken slot would look free.
-            logger.warning("Dental system answer could not be read in full", extra={**log_ctx, "reason": str(exc)})
-            raise ClinicProblem(SCHEDULE_INCOMPLETE, f"{exc}, so FumiSync did not book from part of the day. "
-                                f"Check that chair's appointments in {name}.") from exc
-        except (TimeoutError, ConnectionError) as exc:  # ProviderUnavailable is a ConnectionError
-            logger.warning("Dental system connection failure", extra={**log_ctx, "reason": str(exc)})
-            if isinstance(exc, RequestNotSent):
-                raise PracticeNotReached(f"{name} could not be reached") from exc  # keeps "nothing was sent"
-            raise PracticeSyncError(f"{name} is unavailable") from exc
-        except Exception as exc:
-            logger.exception("Unexpected dental system processing error", extra=log_ctx)
-            raise InternalSyncError("Internal processing error") from exc
-        logger.info("Dental system operation succeeded", extra=log_ctx)
-        return result
+        return await call_practice(self.practice, self.clinic, call, operation=operation)
 
     async def chair_day(self, chair: int, day: date) -> list[ChairBooking]:
         """What the chair holds that day, always read fresh from the dental system.
@@ -218,7 +237,7 @@ class AppointmentService():
             await self._refuse_if_maybe_booked(reserve)
             reserve.pat_id = req.pat_id  # it never reached the dental system: it simply takes the new patient
             await self.db.commit()
-        if _older_than_applied(reserve, received_at):
+        if older_than_applied(reserve, received_at):
             # The appointment itself is left alone: the dental system already shows a newer state.
             # A comm log or pop-up is not state, so it still goes if this appointment never had one.
             if reserve.AptNum:
@@ -297,7 +316,7 @@ class AppointmentService():
         if reserve:
             reserve.AptNum = booking.apt_num
             self._take_change(reserve, req, start_text=start_text, end_text=end_text)
-            _record_applied_event(reserve, received_at)
+            record_applied_event(reserve, received_at)
             sent_note = (req.Note or "").strip() if booking.action == "created" else note
             if sent_note:
                 reserve.note_hash = hash_lookup(sent_note)
@@ -312,6 +331,7 @@ class AppointmentService():
     def _take_change(self, reserve: Appointments, req: AppointmentRequest, *, start_text: str, end_text: str) -> None:
         """Record on the row that the dental system now holds the CRM change: from here on it is
         what we last wrote there."""
+        _keep_break_reason(reserve, req)
         self._apply_status_transition(reserve, req.status)
         reserve.date = req.date_str
         reserve.start_time = start_text
@@ -323,6 +343,7 @@ class AppointmentService():
                                      sync_log_service: AppointmentSyncLogService | None,
                                      sync_log: AppointmentSyncLog | None) -> AppointmentBookingResult:
         """The dental system already shows the appointment as the CRM has it: nothing to move."""
+        _keep_break_reason(reserve, req)  # a no-show marked in the CRM changes nothing in the dental system
         if note is not None:
             # Only the note differs. Send just the note: no chair check, so a note change is
             # never refused because the chair has since filled up.
@@ -330,7 +351,7 @@ class AppointmentService():
             reserve.note_hash = hash_lookup(note)
         if sync_log_service and sync_log:
             await sync_log_service.mark_operation(sync_log, operation="unchanged" if note is None else "update")
-        _record_applied_event(reserve, received_at)
+        record_applied_event(reserve, received_at)
         await self.db.commit()
         await self.finish_side_effects(reserve, req)
         return AppointmentBookingResult(apt_num=int(reserve.AptNum),
@@ -462,7 +483,18 @@ class AppointmentService():
                 await self.db.commit()
 
     async def _side_effect_sent(self, send, req: AppointmentRequest, action: str) -> bool:
+        """True once the dental system has the appointment's comm log (or pop-up): sent now, or
+        by an earlier attempt. One per appointment, under one journal key, which keeps the text
+        it was first sent with. So the journal is read first: a newer event's text (perhaps
+        different) is never sent once an earlier one went or may have gone; sending it would be
+        refused by the journal (OperationRequestMismatch) and fail the event, again and again."""
+        operation = await self.operations.get(self.operation_key(req, action))
+        if operation is not None and operation.state in ("succeeded", "applied"):
+            # Sent and confirmed, but saving that here failed: take it as sent.
+            return True
         try:
+            if self.operations.unknown(operation):
+                raise ReconciliationRequired("An earlier attempt has an unknown outcome")
             await send(req)
             return True
         except ReconciliationRequired:
@@ -557,6 +589,7 @@ class AppointmentService():
         calendar_id=req.calendar_id,
         pat_id=req.pat_id,          
         AptNum=None,               
+        broken_kind=req.broken_kind if req.status == BROKEN else None,
          )
         
         try:

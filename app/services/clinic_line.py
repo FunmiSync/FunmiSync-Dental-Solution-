@@ -13,6 +13,10 @@ No event is dropped, whatever its age. One that does not go through yet:
 - The dental system does not answer: the clinic's line pauses and tries again (2, 5, then
   15 minutes apart) for as long as it takes; this never counts as a retry. After an hour
   the clinic is alerted.
+- The dental system asks FumiSync to slow down (429), or FumiSync's own pace for its database
+  has no free turn: the clinic's line pauses as long as it asked (BUSY_WAIT when it did not say),
+  then goes on in order. No outage: no retry is used, nobody is alerted, the clinic's health is
+  unchanged. Another program's burst on the same server must never look like the system down.
 - A timed-out booking whose outcome is not settled: the event waits and is looked at
   again shortly (it settles within PRACTICE_NOT_DONE_AFTER); not counted either.
 - Anything else, ours or the clinic's (rejected API keys, chair mapping, patient match,
@@ -20,7 +24,16 @@ No event is dropped, whatever its age. One that does not go through yet:
   after 1 minute, 5 minutes, 30 minutes, 2 hours and 6 hours. A clinic problem alerts the
   clinic at the first failure (sync_alerts). If the fifth retry fails too, the event goes
   to the dead queue ("dead"): kept, never sent again on its own, and our team is alerted.
-  `tools.sync_line replay` resends it once the cause is fixed.
+  `tools.sync_line replay` resends it once the cause is fixed. A resent change is bulk work: its
+  calls to the dental system take only turns no live change is waiting for (app.infrastructure.pacer).
+- A dental-system change tried before (it waited, was retried, or was resent) first reads the
+  appointment as the system shows it now and syncs that, never its saved copy: a resend can
+  never put an old time or status back in the CRM. A newer change that went through first
+  closes the old one as superseded, so it is never resent at all.
+A clinic's first load (services.first_load) joins its line too: its appointments of the coming
+60 days, each as the dental system showed it when they were read. They go after the clinic's live
+changes, as bulk work, with the CRM's automations off, not billed. A problem they meet alerts the
+clinic once for each kind of problem, not once per appointment.
 A later change to the same appointment waits only behind short waits (an outage, a
 timed-out booking being checked). Otherwise it goes through, and the older event closes
 as superseded, because the newest change wins anyway.
@@ -32,38 +45,49 @@ health is recorded once per event, as its own step, from what the dental system 
 """
 import logging
 from collections import Counter
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import exists, func, or_, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
-from app.domain.errors import CredentialsRejected, ProviderUnavailable, RequestRefused
+from app.domain.errors import CredentialsRejected, ProviderBusy, ProviderUnavailable, RequestRefused
 from app.domain.operations import OutcomeNotKnownYet, ReconciliationRequired
 from app.infrastructure import line_queue
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
 from app.infrastructure.database import reload_expired
-from app.integrations.crm.registry import crm_adapter_for
-from app.integrations.practice.registry import practice_system_for, practice_system_name
-from app.models.entities import AppointmentSyncLog, Appointments, InboundEvent, RegisteredClinics, SyncFailureSource
+from app.infrastructure.pacer import bulk_work
+from app.integrations.crm.ports import AppointmentChange
+from app.integrations.practice.ports import PracticeChange
+from app.integrations.crm.registry import crm_account_for, crm_adapter_for, crm_name
+from app.integrations.practice.registry import (
+    practice_events_for, practice_provider, practice_system_for, practice_system_name,
+)
+from app.models.entities import (
+    AppointmentSyncLog, Appointments, InboundEvent, RegisteredClinics, SyncDirection, SyncFailureSource,
+)
 from app.schemas.api import AppointmentRequest, patient_model
-from app.security.encryption import decode_json_secret, fingerprint_value
-from app.services.clinic_connections import CRM, credential
+from app.security.encryption import decode_json_secret, encrypt_json_secret, fingerprint_value, hash_lookup
+from app.services.clinic_connections import CRM, PRACTICE, credential
 from app.services import crm_clock, sync_alerts
 from app.services.appointment_service import (
-    PATIENT_MATCH, PRACTICE_CREDENTIALS, PRACTICE_REFUSED, PRACTICE_UNREACHABLE,
-    AppointmentService, ClinicProblem, CustomerConfigurationSyncError, PracticeSyncError,
+    PATIENT_CHANGED, PATIENT_MATCH, PRACTICE_CREDENTIALS, PRACTICE_REFUSED, PRACTICE_UNREACHABLE,
+    AppointmentService, ClinicProblem, CustomerConfigurationSyncError, PracticeSyncError, call_practice,
 )
-from app.services.appointment_sync_log_helper import AppointmentSyncLogService
+from app.services.appointment_sync_log_helper import AppointmentSyncLogService, SyncLogInput
 from app.services.audit_logs import Actor, record_audit, record_event, support
-from app.services.clinic_time import format_local, same_clock
+from app.services.clinic_time import format_local, same_clock, zone
 from app.services.clinic_health import (
     KEY_CHECKS, KEYS_REJECTED, AnswerTracker, as_utc, clear_keys_rejected, mark_keys_rejected,
     mark_od_unreachable, opendental_paused_until, record_practice_answered, unreachable_too_long,
     waiting_for_new_keys,
+)
+from app.services.crm_appointment_service import (
+    CRM_CREDENTIALS, CrmAppointmentService, CrmUnavailable, call_crm, line_key, linked_row,
 )
 from app.services.patient_creation import PatientMatchError, PatientService
 
@@ -80,8 +104,18 @@ RETRY_AFTER = (timedelta(minutes=1), timedelta(minutes=5), timedelta(minutes=30)
                timedelta(hours=2), timedelta(hours=6))
 MAX_RETRIES = len(RETRY_AFTER)
 LOOK_AGAIN_SOON = timedelta(minutes=2)    # a timed-out booking the system may still show
+CRM_LOOK_AGAIN = timedelta(minutes=5)     # the CRM did not answer a dental-system change: it waits, then goes
 CRM_TIMEZONE = "crm_timezone"             # the alert: the CRM keeps another clock than the clinic
 CLOCK_CHECK_EVERY = timedelta(minutes=10)  # how often a line held for it asks the CRM again
+# The dental system asked to slow down: the line waits as long as it asked, within these bounds,
+# and BUSY_WAIT when it did not say.
+BUSY_WAIT = timedelta(seconds=30)
+BUSY_WAIT_AT_LEAST = timedelta(seconds=5)
+BUSY_WAIT_AT_MOST = timedelta(hours=1)
+# A dental-system change's saved copy is used on its first try only while it is this fresh (Codex
+# review, 2026-12-09). One that waited longer (the line held up by an outage) is read again, so an
+# old time is never put in the CRM, its automations reacting to it, before a later change undoes it.
+FRESH_FOR = timedelta(minutes=5)
 
 # The kinds of failure, whichever dental system it is (app.domain.errors).
 PRACTICE_DOWN = (CircuitBreakerOpenError, PracticeSyncError, ProviderUnavailable)
@@ -92,6 +126,19 @@ PRACTICE_ANSWERED = (PRACTICE_CREDENTIALS, PRACTICE_UNREACHABLE)
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _fresh(clinic: RegisteredClinics, event: InboundEvent) -> bool:
+    """A dental-system change's saved copy is still what the system shows: it arrived within
+    FRESH_FOR, and the clinic was not switched off since."""
+    return _now() - as_utc(event.received_at) <= FRESH_FOR and not _switched_off_since(clinic, event)
+
+
+def _switched_off_since(clinic: RegisteredClinics, event: InboundEvent) -> bool:
+    """The clinic was switched off after the event arrived. While it is off, both webhooks turn its
+    changes away, so a later one that set this right may never have joined the line (Codex review,
+    2026-12-09). Switching a clinic on again must keep disabled_at, the last time it was switched off."""
+    return clinic.disabled_at is not None and as_utc(clinic.disabled_at) >= as_utc(event.received_at)
 
 
 # ------------------------------------------------------------------ the line
@@ -130,7 +177,9 @@ async def take_turn(db, clinic_id: UUID, *, batch_size: int = BATCH_SIZE) -> Tur
 
 async def ready_event(db, clinic: RegisteredClinics, at: datetime) -> InboundEvent | None:
     """The clinic's next event to process, or None: nothing ready, the line is paused, or
-    the clinic is disabled (its events wait until it is enabled again)."""
+    the clinic is disabled (its events wait until it is enabled again). A live change goes before
+    the first load's appointments: a person may be waiting on it, while they wait for nobody.
+    Changes to one appointment still go in the order they came (behind_an_earlier_one)."""
     if clinic.is_disabled or opendental_paused_until(clinic, at) or waiting_for_new_keys(clinic):
         return None
     earlier = aliased(InboundEvent)
@@ -145,7 +194,8 @@ async def ready_event(db, clinic: RegisteredClinics, at: datetime) -> InboundEve
         .where(InboundEvent.clinic_id == clinic.id, InboundEvent.processing_status.in_(WAITING),
                or_(InboundEvent.next_attempt_at.is_(None), InboundEvent.next_attempt_at <= at),
                ~behind_an_earlier_one)
-        .order_by(InboundEvent.received_at, InboundEvent.id).limit(1)
+        # The clinic's live changes first, then its first load's appointments (first_load).
+        .order_by(InboundEvent.first_load, InboundEvent.received_at, InboundEvent.id).limit(1)
         .execution_options(populate_existing=True)
     )
 
@@ -165,6 +215,31 @@ async def _soonest_ready(db, clinic: RegisteredClinics, at: datetime) -> datetim
 async def load_clinic(db, clinic_id: UUID) -> RegisteredClinics | None:
     # populate_existing: another worker or request may have changed it since we last looked.
     return await db.get(RegisteredClinics, clinic_id, populate_existing=True)
+
+
+async def practice_entry(db, clinic: RegisteredClinics, *, event: dict, change: PracticeChange,
+                         first_load_read_at: datetime | None = None) -> tuple[InboundEvent, SyncLogInput]:
+    """A dental-system change's place in the clinic's line, and what its sync log shows; neither
+    added yet (the webhook and the first load add them, each in its own transaction).
+    first_load_read_at: one of the clinic's first-load appointments (services.first_load), as
+    the dental system showed it then: a live change made after it is newer, and wins."""
+    row = await linked_row(db, clinic, change.appointment_id)
+    inbound = InboundEvent(id=uuid4(), clinic_id=clinic.id, origin=PRACTICE, crm_type=clinic.crm_type,
+                           event_id=line_key(change.appointment_id), payload=encrypt_json_secret(event),
+                           processing_status="queued", job_id=str(uuid4()), first_load=first_load_read_at is not None)
+    if first_load_read_at is not None:
+        inbound.received_at = first_load_read_at
+    sync_input = SyncLogInput(
+        clinic_id=clinic.id, inbound_event_id=inbound.id, pat_id=row.pat_id if row else None,
+        appointment_id=row.id if row else None, contact_id="", event_id=row.event_id if row else None,
+        apt_num=change.appointment_id, patient_name=None,
+        date_str=change.start.date().isoformat() if change.start else "",
+        start_str=f"{change.start:%H:%M}" if change.start else "", end_str=f"{change.end:%H:%M}" if change.end else "",
+        appointment_status="Deleted" if change.deleted else (change.status or ""),
+        direction=SyncDirection.OD_TO_CRM, payload=event)
+    return inbound, sync_input
+
+
 
 
 async def wake_waiting_clinics(db) -> list[UUID]:
@@ -198,14 +273,21 @@ async def resume_after_new_keys(db, clinic_id: UUID, *, by: Actor) -> bool:
     clinic = await load_clinic(db, clinic_id)
     if clinic is None:
         return False
-    clear_keys_rejected(clinic)
-    record_event(db, by=by, action="practice_keys_resumed", category="support" if by.kind == "support" else "settings",
-                 summary="Restarted syncing after new OpenDental keys", clinic_id=clinic.id, entity_type="clinic",
-                 entity_id=clinic.id)
+    restart_after_new_keys(db, clinic, by=by)
     await db.commit()
     await _clinic_list_changed(clinic)
     await line_queue.wake_clinic(clinic_id)
     return True
+
+
+def restart_after_new_keys(db, clinic: RegisteredClinics, *, by: Actor) -> None:
+    """Stop waiting for new keys, with who did it in the clinic's log. Added to the caller's
+    transaction: the settings page saves it with the new keys, so neither is saved without the
+    other. The caller commits, then wakes the clinic (line_queue.wake_clinic)."""
+    clear_keys_rejected(clinic)
+    record_event(db, by=by, action="practice_keys_resumed", category="support" if by.kind == "support" else "settings",
+                 summary=f"Restarted syncing after new {practice_system_name(clinic)} keys", clinic_id=clinic.id,
+                 entity_type="clinic", entity_id=clinic.id)
 
 
 async def replay_dead_events(db, *, by: str, clinic_id: UUID | None = None, event_id: UUID | None = None) -> int:
@@ -220,20 +302,24 @@ async def replay_dead_events(db, *, by: str, clinic_id: UUID | None = None, even
         query = query.where(InboundEvent.clinic_id == clinic_id)
     events = (await db.scalars(query)).all()
     logs = AppointmentSyncLogService(db)
+    now = _now()
     for event in events:
         event.processing_status = "queued"
         event.attempt_count = 0
         event.next_attempt_at = None
         event.failure_reason = None
         event.processed_at = None
+        event.replayed_at = now  # bulk work from now on: live changes go first
         record_audit(db, clinic_id=event.clinic_id, entity_type="inbound_event", entity_id=event.id,
                      action="replayed_from_dead_queue", source="tools", details={"by": by})
         await _save(db, await _sync_log_for(db, event), lambda log: logs.mark_waiting(
             log, reason=f"Resent by our team ({by})", failure_source=SyncFailureSource.NONE))
     for clinic_id_, count in Counter(event.clinic_id for event in events).items():
         changes = "change" if count == 1 else "changes"
+        clinic = await db.get(RegisteredClinics, clinic_id_)
+        system = practice_system_name(clinic) if clinic is not None else "the dental system"
         record_event(db, by=support(by), action="changes_resent", category="support",
-                     summary=f"Resent {count} failed {changes} to OpenDental", clinic_id=clinic_id_,
+                     summary=f"Resent {count} failed {changes} to {system}", clinic_id=clinic_id_,
                      entity_type="clinic", entity_id=clinic_id_)
     await db.commit()
     for clinic_id_ in {event.clinic_id for event in events}:
@@ -250,6 +336,7 @@ async def process_event(db, clinic: RegisteredClinics, event: InboundEvent) -> s
     """Take one event as far as it can go now. Returns its new status."""
     logs = AppointmentSyncLogService(db)
     sync_log = await _sync_log_for(db, event)
+    processing_was = event.processing_status
     event.processing_status = "processing"
     event.next_attempt_at = None
     await _save(db, sync_log, logs.mark_processing)
@@ -257,20 +344,40 @@ async def process_event(db, clinic: RegisteredClinics, event: InboundEvent) -> s
     system = practice_system_name(clinic)
     practice = None
     keys_rejected = False
+    # Straight from the webhook, never tried: its saved copy is what the system showed moments ago.
+    first_try = processing_was == "queued" and event.replayed_at is None and _fresh(clinic, event)
     try:
         practice = AnswerTracker(practice_system_for(clinic))
-        status = await _apply_event(db, logs, clinic, event, sync_log, practice)
+        # A resent change, and the first load's appointments, take only turns no live change wants.
+        with bulk_work() if event.replayed_at is not None or event.first_load else nullcontext():
+            status = await _apply_event(db, logs, clinic, event, sync_log, practice, first_try=first_try)
     except OutcomeNotKnownYet as exc:
         await _reload_after_failure(db, clinic, event, sync_log)
         status = await _wait(db, logs, event, sync_log, str(exc), until=_now() + LOOK_AGAIN_SOON)
     except ReconciliationRequired as exc:
-        # Several matching records in the dental system: a person picks one with tools.stuck_operations.
-        # The event keeps later changes behind it, because a create may already exist.
+        # A create whose answer was lost that the records do not settle (several matches, or one
+        # staff may have moved): a person settles it with tools.stuck_operations. The event keeps
+        # later changes behind it, because the create may already exist. A dental-system change
+        # creates in the CRM, a CRM change in the dental system: the alert names where to look.
         await _reload_after_failure(db, clinic, event, sync_log)
+        sent_to = crm_name(clinic.crm_type) if event.origin == PRACTICE else system
         status = await _count_failure(db, logs, clinic, event, sync_log, status="waiting",
                                       audience=sync_alerts.INTERNAL, code="outcome_unclear",
                                       subject=f"event:{event.id}", alert_now=True,
-                                      message=f"Check {system} with tools.stuck_operations: {exc}")
+                                      message=f"Check {sent_to} with tools.stuck_operations: {exc}")
+    except CrmUnavailable as exc:
+        # A dental-system change writes to the CRM; a CRM change that waited while the clinic was
+        # off reads it first. It waits without using its retries, and the clinic's other changes
+        # carry on: the dental system itself answered.
+        await _reload_after_failure(db, clinic, event, sync_log)
+        status = await _wait(db, logs, event, sync_log, f"Waiting for {crm_name(clinic.crm_type)} to answer again",
+                             until=_now() + CRM_LOOK_AGAIN, source=SyncFailureSource.CRM)
+        logger.warning("The CRM did not answer; the change waits", extra={"clinic_id": str(clinic.id),
+                                                                          "reason": str(exc)})
+    except ProviderBusy as exc:
+        # Before PRACTICE_DOWN: it is a ProviderUnavailable, but no outage.
+        await _reload_after_failure(db, clinic, event, sync_log)
+        return await _practice_busy(db, logs, clinic, event, sync_log, exc)
     except PRACTICE_DOWN as exc:
         await _reload_after_failure(db, clinic, event, sync_log)
         return await _practice_down(db, logs, clinic, event, sync_log, exc)  # it did not answer
@@ -287,6 +394,15 @@ async def process_event(db, clinic: RegisteredClinics, event: InboundEvent) -> s
             # Retrying cannot fix wrong keys, so this uses none of the event's retries.
             keys_rejected = True
             status = await _keys_rejected(db, logs, clinic, event, sync_log, problem)
+        elif event.first_load:
+            # One alert for each kind of problem the first load meets, not one per appointment: a
+            # load copies weeks of them, and each alert is an email. The sync log lists each one.
+            status = await _count_failure(db, logs, clinic, event, sync_log, status="needs_attention",
+                                          audience=sync_alerts.CLINIC, code=problem.code,
+                                          message=f"Some appointments of the clinic's first load could not be copied "
+                                                  f"yet. The latest: {problem.message} The clinic's sync log lists "
+                                                  "each one.",
+                                          subject=f"first_load:{problem.code}", alert_now=True)
         else:
             status = await _count_failure(db, logs, clinic, event, sync_log, status="needs_attention",
                                           audience=sync_alerts.CLINIC, code=problem.code, message=problem.message,
@@ -311,7 +427,9 @@ async def process_event(db, clinic: RegisteredClinics, event: InboundEvent) -> s
 
 
 async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredClinics, event: InboundEvent,
-                       sync_log: AppointmentSyncLog | None, practice) -> str:
+                       sync_log: AppointmentSyncLog | None, practice, *, first_try: bool) -> str:
+    if event.origin == PRACTICE:
+        return await _apply_practice_event(db, logs, clinic, event, sync_log, practice, first_try=first_try)
     payload = decode_json_secret(event.payload)
     if not isinstance(payload, dict):
         raise ValueError("Invalid event payload")
@@ -322,6 +440,15 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
     log_ctx = {"clinic_id": str(clinic.id), "event_id": change.appointment_ref,
                "contact_ref": fingerprint_value(change.contact_ref)}
     logger.info("CRM event started", extra=log_ctx)
+    if _switched_off_since(clinic, event):
+        change = await _as_crm_shows_now(clinic, change, system=practice.name)
+        if change is None:
+            reason = (f"The appointment was deleted in {crm_name(clinic.crm_type)} while the clinic was switched "
+                      f"off, so this older change was not sent to {practice.name}")
+            logger.info("CRM event skipped; the appointment is gone from the CRM", extra=log_ctx)
+            _finish(event, "superseded")
+            await _save(db, sync_log, lambda log: logs.mark_superseded(log, reason=reason))
+            return "superseded"
 
     patient = patient_model(
         FName=change.first_name, LName=change.last_name, Gender=change.gender, Address=change.address,
@@ -338,7 +465,7 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
         date_str=change.date, start_str=change.start_time, end_str=change.end_time, status=change.status,
         calendar_id=change.calendar_ref, event_id=change.appointment_ref, contact_id=change.contact_ref,
         pop_up=change.popup, commslog=change.comm_log, Note=change.note,
-        pat_Num=pat_num, clinic_timezone=clinic.clinic_timezone, pat_id=pat_id,
+        pat_Num=pat_num, clinic_timezone=clinic.clinic_timezone, pat_id=pat_id, broken_kind=change.broken_kind,
     )
     booking = await appointments.book(request, sync_log_service=logs, sync_log=sync_log, received_at=event.received_at)
     if booking is None:
@@ -357,6 +484,83 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
     await _save(db, sync_log, lambda log: logs.mark_success(
         log, reason=f"Created in {practice.name} successfully", operation=booking.action,
         appointment_id=appointment_id, pat_id=pat_id, apt_num=booking.apt_num))
+    return "processed"
+
+
+async def _as_crm_shows_now(clinic: RegisteredClinics, change: AppointmentChange, *,
+                            system: str) -> AppointmentChange | None:
+    """A CRM change that waited while the clinic was switched off, as the CRM shows the appointment
+    now: its day, times, calendar and status read again (the rest, the contact and the notes, as
+    sent). Changes made in the CRM meanwhile were turned away, so the saved copy may be out of date
+    (Codex review, 2026-12-09). None when the appointment is no longer in the CRM.
+
+    Now under another contact: stopped for a person (Codex review #4). The saved copy holds the
+    old contact's name and birth date, so booking it would put one person's visit under another."""
+    crm = crm_name(clinic.crm_type)
+    try:
+        account = crm_account_for(clinic)
+    except CredentialsRejected as exc:
+        raise ClinicProblem(CRM_CREDENTIALS, f"The clinic's {crm} key cannot be read, so {crm}'s changes cannot be "
+                            f"checked before they go to {system}. Update it on the clinic's settings page.",
+                            subject="clinic") from exc
+    shown = await call_crm(account.appointment(change.appointment_ref), clinic=clinic, crm_name=crm,
+                           operation="read_appointment", refused="a read of an appointment",
+                           blocked=f"its changes cannot be checked before they go to {system}")
+    if shown is None or shown.deleted:
+        return None
+    if shown.contact_ref is not None and shown.contact_ref != change.contact_ref:
+        raise ClinicProblem(PATIENT_CHANGED, f"{crm} now shows this appointment under a different contact from the "
+                            f"one in the change it sent before the clinic was switched off, so FumiSync did not send "
+                            f"it to {system}: it never books one person's visit with another person's details. Open "
+                            f"the appointment in {crm} and save it again, so its current details are sent.",
+                            subject=f"appointment:{hash_lookup(change.appointment_ref)}")
+    tz = zone(clinic.clinic_timezone)
+    start, end = shown.start.astimezone(tz), shown.end.astimezone(tz)
+    return replace(change, date=start.date().isoformat(), start_time=f"{start:%H:%M}", end_time=f"{end:%H:%M}",
+                   calendar_ref=shown.calendar_ref, status=shown.status, broken_kind=shown.broken_kind)
+
+
+async def _apply_practice_event(db, logs: AppointmentSyncLogService, clinic: RegisteredClinics, event: InboundEvent,
+                                sync_log: AppointmentSyncLog | None, practice, *, first_try: bool) -> str:
+    """A change the dental system sent, for the CRM (crm_appointment_service).
+
+    Only a fresh first try goes by the change as it was saved (_fresh). A change tried before (it
+    was retried, or resent from the dead queue), or one that waited, may be out of date by then,
+    and the later change that set it right may never have joined the line (it looked like nothing
+    to do, or arrived while the clinic was switched off): it goes by the appointment as the system
+    shows it now."""
+    reader = practice_events_for(practice_provider(clinic))
+    if reader is None:
+        raise ValueError(f"No webhook reader for the dental system {practice_provider(clinic)!r}")
+    change = reader.to_change(decode_json_secret(event.payload))
+    crm = crm_name(clinic.crm_type)
+    try:
+        account = crm_account_for(clinic)
+    except CredentialsRejected as exc:
+        # The CRM's key, not the dental system's: the clinic's line is not paused for it.
+        raise ClinicProblem(CRM_CREDENTIALS, f"The clinic's {crm} key cannot be read, so {practice.name}'s changes "
+                            f"cannot reach {crm}. Update it on the clinic's settings page.", subject="clinic") from exc
+    if not first_try:
+        change = reader.as_change(change, await call_practice(
+            practice, clinic, practice.appointment(change.appointment_id), operation="read_appointment"))
+    log_ctx = {"clinic_id": str(clinic.id), "apt_num": change.appointment_id}
+    logger.info("Dental-system event started", extra=log_ctx)
+    # The first load runs no CRM automations (owner, 2026-12-08), and looks for a booking the
+    # CRM already has before making one.
+    result = await CrmAppointmentService(db, clinic, practice, account, crm_name=crm, notify=not event.first_load,
+                                         first_load=event.first_load).apply(change, received_at=event.received_at)
+    logger.info("Dental-system event done", extra={**log_ctx, "action": result.action})
+    if result.action == "superseded":
+        _finish(event, "superseded")
+        await _save(db, sync_log, lambda log: logs.mark_superseded(log, reason=result.reason))
+        return "superseded"
+    _finish(event, "processed")
+    await _save(db, sync_log, lambda log: logs.mark_success(
+        log, reason=result.reason, operation=result.action, appointment_id=result.appointment_id,
+        pat_id=result.pat_id, apt_num=change.appointment_id,
+        # An appointment we do not sync was not a sync. Nor is the first load's copy (my default,
+        # 2026-12-09: setting the clinic up, not a change it made).
+        billable=result.action != "skipped" and not event.first_load))
     return "processed"
 
 
@@ -458,8 +662,10 @@ async def _clinic_list_changed(clinic: RegisteredClinics) -> None:
 
 async def _after_success(db, clinic: RegisteredClinics, event: InboundEvent) -> None:
     """The dental system took the event: close what it settles."""
-    # The dental system answered this clinic, so outage and credential alerts are over.
-    await sync_alerts.resolve_codes(db, clinic, PRACTICE_ANSWERED)
+    # The dental system answered this clinic, so outage and credential alerts are over. A change
+    # the dental system sent may have needed nothing from it: that closes neither.
+    if event.origin != PRACTICE:
+        await sync_alerts.resolve_codes(db, clinic, PRACTICE_ANSWERED)
     await sync_alerts.resolve_if_nothing_waits(db, clinic, event.alert_id)
     # Earlier changes to this appointment still retrying, or in the dead queue, are now out of date.
     logs = AppointmentSyncLogService(db)
@@ -492,6 +698,21 @@ async def _practice_down(db, logs, clinic: RegisteredClinics, event: InboundEven
             message=f"{system} has not answered since {since}. Check that the clinic's "
                     f"{system} server is running and reachable.")
     return await _wait(db, logs, event, sync_log, f"Waiting for {system} to answer again", until=None)
+
+
+async def _practice_busy(db, logs, clinic: RegisteredClinics, event: InboundEvent, sync_log,
+                         error: ProviderBusy) -> str:
+    """The dental system asked FumiSync to slow down, or its database's pace had no free turn: the
+    clinic's whole line waits as long as it asked, then goes on in order. Not an outage: no retry
+    is used, nobody is alerted, and the clinic's health is left as it is."""
+    system = practice_system_name(clinic)
+    asked = timedelta(seconds=error.retry_after) if error.retry_after is not None else BUSY_WAIT
+    until = _now() + min(max(asked, BUSY_WAIT_AT_LEAST), BUSY_WAIT_AT_MOST)
+    if clinic.sync_paused_until is None or as_utc(clinic.sync_paused_until) < until:
+        clinic.sync_paused_until = until
+    logger.info("The dental system is busy; the clinic's line waits",
+                extra={"clinic_id": str(clinic.id), "system": system, "until": until.isoformat(), "reason": str(error)})
+    return await _wait(db, logs, event, sync_log, f"Waiting its turn with {system}; it goes in a moment", until=None)
 
 
 async def _count_failure(db, logs, clinic: RegisteredClinics, event: InboundEvent, sync_log, *, status: str,

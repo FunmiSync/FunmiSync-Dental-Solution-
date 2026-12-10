@@ -124,7 +124,9 @@ class AppointmentTests(unittest.IsolatedAsyncioTestCase):
         service.book_reserve = AsyncMock(return_value=reserve)
         service.handle_commslog = AsyncMock()
         service.handle_popups = AsyncMock()
-        service.operations = MagicMock(mark_applied=AsyncMock())  # side-effect helpers are stubbed in this unit test
+        # Side-effect helpers are stubbed in this unit test; the journal has no earlier attempt.
+        service.operations = MagicMock(mark_applied=AsyncMock(), get=AsyncMock(return_value=None),
+                                       unknown=MagicMock(return_value=False))
         service.mapped_chairs = MagicMock()
         for _ in range(2):
             result = await service.book(req)
@@ -273,12 +275,14 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
         fake = MagicMock()
         fake.get = AsyncMock(side_effect=RedisConnectionError("offline"))
         fake.delete = AsyncMock(side_effect=RedisConnectionError("offline"))
+        fake.incr = AsyncMock(side_effect=RedisConnectionError("offline"))
         with patch("caches.operatory_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             self.assertIsNone(await operatory_cache.get_operatory_day_appointments_cached(clinic_id=uuid4(), operatory=1,
                               date_start="2026-10-17", date_end="2026-10-17"))
-        with patch("caches.toroforge_billing_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+        # Billing pages are versioned (Codex review #5): invalidating bumps each scope on its own.
+        with patch("app.infrastructure.cache.versioned.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             await toroforge_billing_cache.invalidate_billing_scope(clinic_id=uuid4(), dso_id=uuid4())
-        self.assertEqual(fake.delete.await_count, 2)
+        self.assertEqual(fake.incr.await_count, 2)
 
     async def test_clinic_cursor_is_an_or_condition(self):
         db = fake_async_session()
@@ -316,8 +320,9 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_cached_json_is_a_miss(self):
         fake = MagicMock()
         fake.get = AsyncMock(return_value="{broken")
-        with patch("caches.toroforge_billing_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
-            self.assertIsNone(await toroforge_billing_cache.cache_get_json("test"))
+        from app.infrastructure.cache import versioned
+        with patch("app.infrastructure.cache.versioned.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+            self.assertIsNone(await versioned._get("test"))
 
 
 class ApiBehaviorTests(unittest.TestCase):
@@ -383,6 +388,41 @@ class ApiBehaviorTests(unittest.TestCase):
         settings_page = additions["clinic_settings"]  # reviewed 2026-12-03: new routes only (the settings page)
         expected["paths"].update(settings_page["openapi_paths"])
         expected["components"]["schemas"].update(settings_page["openapi_schemas"])
+        emr = additions["emr_choice"]  # reviewed 2026-12-06: the registration form says which dental system
+        expected["components"]["schemas"].update(emr["openapi_schemas"])
+        practice = additions["practice_webhook"]  # reviewed 2026-12-08: one new route (the dental system's webhook)
+        expected["paths"].update(practice["openapi_paths"])
+        expected["components"]["schemas"].update(practice["openapi_schemas"])
+        changes = additions["practice_changes"]  # reviewed 2026-12-08: the computer that sends the dental system's changes
+        expected["paths"].update(changes["openapi_paths"])
+        expected["components"]["schemas"].update(changes["openapi_schemas"])
+        emails = additions["account_emails"]  # reviewed 2026-12-08: sign-up codes, password reset, full_name
+        expected["paths"].update(emails["openapi_paths"])
+        expected["components"]["schemas"].update(emails["openapi_schemas"])
+        for name in emails["openapi_removed_schemas"]:
+            expected["components"]["schemas"].pop(name)
+        shared = additions["shared_practice_database"]  # reviewed 2026-12-08: one database for a DSO's clinics
+        expected["paths"].update(shared["openapi_paths"])
+        expected["components"]["schemas"].update(shared["openapi_schemas"])
+        notices = additions["clinic_switched_off_notices"]  # reviewed 2026-12-09: the bell's notices about a clinic
+        expected["components"]["schemas"].update(notices["openapi_schemas"])
+        first_load = additions["first_load"]  # reviewed 2026-12-09: the settings page shows the clinic's start
+        expected["components"]["schemas"].update(first_load["openapi_schemas"])
+        team = additions["team_changes"]  # reviewed 2026-12-09: change a member's role, remove a member
+        expected["paths"].update(team["openapi_paths"])
+        expected["components"]["schemas"].update(team["openapi_schemas"])
+        transfers = additions["transfer_confirmation"]  # reviewed 2026-12-09: a transfer being confirmed (202)
+        assert not transfers["openapi_paths"]
+        expected["components"]["schemas"].update(transfers["openapi_schemas"])
+        fee = additions["funding_fee"]  # reviewed 2026-12-09: a top-up's fee, shown before it starts
+        expected["paths"].update(fee["openapi_paths"])
+        expected["components"]["schemas"].update(fee["openapi_schemas"])
+        three = additions["switch_on_profile_bell"]  # reviewed 2026-12-09: clinic back on, my name, clear the bell
+        expected["paths"].update(three["openapi_paths"])
+        expected["components"]["schemas"].update(three["openapi_schemas"])
+        receipts = additions["funding_receipts"]  # reviewed 2026-12-10: a top-up's receipt; bell notices without a clinic
+        assert not receipts["openapi_paths"]
+        expected["components"]["schemas"].update(receipts["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):
@@ -412,7 +452,7 @@ class ApiBehaviorTests(unittest.TestCase):
         from core.database import get_db
         app = FastAPI()
         app.include_router(router)
-        user = Users(id=uuid4(), username="Test", email="test@example.com", password="unused",
+        user = Users(id=uuid4(), full_name="Test", email="test@example.com", password="unused",
                      is_active=True, token_version=1, refresh_jti="old")
         app.dependency_overrides[get_db] = lambda: self.db
         with TestClient(app, base_url="https://backend.invalid") as client, \

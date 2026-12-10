@@ -46,13 +46,20 @@ from app.services.errors import InvalidRequest
 _guard = None
 
 
+_quiet_ring = None
+
+
 def setUpModule():
-    global _guard
+    global _guard, _quiet_ring
     _guard = guarded_local_services()
     _guard.__enter__()
+    # New clinics and invites ring the email worker after saving their email; no worker here.
+    _quiet_ring = patch("app.infrastructure.line_queue.ring_account_emails", AsyncMock())
+    _quiet_ring.start()
 
 
 def tearDownModule():
+    _quiet_ring.stop()
     _guard.__exit__(None, None, None)
 
 
@@ -181,7 +188,7 @@ class WhoReadsTests(AuditLogTestCase):
                     (self.clinic_log, self.tola),               # a DSO role opens no DSO clinic
                     (self.clinic_log, self.femi)]
         for read, user in refusals:
-            with self.subTest(read=read.__name__, user=user.username), self.assertRaises(HTTPException) as refused:
+            with self.subTest(read=read.__name__, user=user.full_name), self.assertRaises(HTTPException) as refused:
                 await read(user=user)
             self.assertEqual(refused.exception.status_code, 403)
 
@@ -390,9 +397,11 @@ class TransferEventsTests(MoneyTestCase):
                                                          currency="USD", idempotency_key=key,
                                                          initiated_by_user_id=self.tola.id)
 
-    async def test_money_sent_to_a_clinic_is_one_row_in_the_dsos_log_naming_who_sent_it(self):
+    async def test_money_sent_to_a_clinic_is_sending_then_reached_in_the_dsos_log(self):
+        # "Sending" is written before ToroForge is asked; "reached" once it confirms (owner, 2026-12-09).
         await self.send(self.transfers())
-        self.assertEqual(self.lines(await self.dso_log()), [("tola", "Sent 250.00 USD to Harbour")])
+        self.assertEqual(self.lines(await self.dso_log()), [("tola", "Sending 250.00 USD to Harbour"),
+                                                            ("FumiSync (automatic)", "250.00 USD reached Harbour")])
         self.assertEqual(await self.clinic_log(), [])  # the clinic's wallet ledger has it already
 
     async def test_a_transfer_that_failed_says_so(self):
@@ -401,7 +410,7 @@ class TransferEventsTests(MoneyTestCase):
             await self.send(self.transfers(side_effect=ToroForgeNotReachedError("down")))
         rows = await self.dso_log()
         self.assertEqual([(row["summary"], row["result"]) for row in reversed(rows)],
-                         [("Sent 250.00 USD to Harbour", "success"),
+                         [("Sending 250.00 USD to Harbour", "success"),
                           ("Sending 250.00 USD to Harbour failed: ToroForge could not be reached; nothing was sent",
                            "failed")])
         self.assertEqual(await self.clinic_log(), [])

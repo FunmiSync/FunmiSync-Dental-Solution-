@@ -60,18 +60,31 @@ dental system API
 
 1. Create `app/integrations/crm/<name>/` (or `practice/<name>/`): a client that calls
    `call_provider` with the vendor's own error subclasses, and an adapter implementing the port.
-2. List the adapter in the registry (`crm/registry.py` or `practice/registry.py`).
+2. List the adapter in the registry (`crm/registry.py` or `practice/registry.py`), under the name
+   the registration form sends (`crm_type` or `emr_type`). A dental system's adapter class has its
+   `name` as staff know it and `for_clinic(clinic, keys)`.
 3. Name its credentials in `services/clinic_connections.CREDENTIAL_NAMES`: they are saved in the
    clinic's `clinic_integrations` row, not in new columns.
 4. Write its adapter tests like `tests/test_crm_adapters.py` or `tests/test_practice_adapters.py`.
+
+Each clinic chooses its CRM and its dental system when it is registered (`crm_type` and
+`emr_type` on the clinic form, `POST /clinics/` and `POST /clinics/dso/{dso_id}`), and both are
+saved on its `clinic_integrations` rows (`provider`). Nothing in the core names a CRM or a dental
+system: the adapter and every name shown to people ("won't sync to OpenDental") come from what the
+clinic chose: in the bell, the settings page, the DSO's clinic list, the alert emails, the sync-log
+directions ("GoHighLevel -> OpenDental") and the audit log. The frontend offers only the systems
+listed in the registries, so the backend takes
+the form's choice as it comes; a system without an adapter keeps its registered name in messages,
+and its events cannot sync (`LookupError`, our team's dead queue). Clinics registered before they
+could choose are OpenDental, the only system then (`clinic_connections.OLD_CLINICS_DENTAL_SYSTEM`).
 
 The webhook route, the line, retries, the dead queue, alerts and sync logs need no change.
 A CRM's webhook URL is `/webhook/<adapter name>/<clinic id>`. A CRM adapter also answers
 `account_timezone` (the timezone its account keeps appointment times in, or `None` if the CRM
 cannot say), which registration checks against the clinic's timezone. Its `check_sender` gets
-the clinic's webhook secrets that work now (current first) and says which one the request
-carried. A dental system's adapter answers `check_keys`, which the settings page calls before
-saving new keys.
+the clinic's webhook secret as saved (encrypted) and raises unless the request carries it. Only
+the current secret works: a rotation stops the old one at once. A dental system's adapter answers
+`check_keys`, which the settings page calls before saving new keys.
 
 ## Technology Stack
 
@@ -153,8 +166,11 @@ The API and the background worker are fully async:
   `run_in_threadpool` so they never freeze the event loop.
 - **Background jobs:** each RQ job runs in its own event loop, so it opens a job-scoped session
   with `worker_session()` instead of the shared pool.
-- **Dashboard caches** (sync-log pages, the DSO clinic list) go through
-  `app/infrastructure/cache/versioned.py`. Each clinic and DSO has a version number in Redis that
+- **Dashboard caches** (sync-log pages, the DSO clinic list, and since Codex review #5 the billing
+  and team pages) go through `app/infrastructure/cache/versioned.py`. The billing and team pages
+  used to write their result after the rebuild with no version: a change saved while a page was
+  being rebuilt was then hidden behind the old page until its TTL ran out. Now the version is read
+  first, so such a page is written under a version that is already old and never read. Each clinic and DSO has a version number in Redis that
   is part of every cached key; a change adds one to it (a single `INCR`, never a `SCAN`), and the
   old entries expire on their TTL. When an entry is missing, one request rebuilds it while the
   others wait up to 3 seconds for its result instead of running the same queries. The rebuild's
@@ -168,7 +184,9 @@ Two async rules to remember:
 2. **A rollback expires every row loaded in that transaction**, and reading an expired
    attribute raises `MissingGreenlet` instead of silently reloading. `ExternalOperations`
    rolls back when a provider call fails, so code that keeps using a row afterwards calls
-   `await reload_expired(db, row)` first, or captures values such as ids beforehand.
+   `await reload_expired(db, row)` first, or captures values such as ids beforehand. It reloads
+   the row's columns and the rows loaded with it (a clinic's `integrations`), so
+   `clinic.connection(...)` can be read after it.
 
 ### Resolving stuck provider actions
 
@@ -180,6 +198,7 @@ have acted on it:
 | --- | --- | --- |
 | **Never sent**: our circuit breaker blocked it, or no connection could be opened | Not sent (retired) | Goes out straight away. A transfer or funding start is marked failed, so a new one can start |
 | **Refused**: the provider answered no (a refused transfer, a username ToroForge will not register) | Failed | The same request is never sent again (409); a new attempt with different details is, e.g. another username |
+| **Said no to this try**: a CRM or dental system refused it (400, 404, 422) or refused the keys (401, 403), so it did nothing (Codex review #5, 2026-12-09) | Not done (retired, `refused:<reason>`) | Goes out again once the clinic sets it right (a calendar, a key): it was never "unknown", so it never waits for a person |
 | **Unknown**: sent, then no clear answer (timed out waiting, connection dropped, 5xx) | Outcome unknown | Nothing is sent until a read of the provider, or a person, settles whether it happened |
 
 A booking that timed out is looked for in the dental system before it is ever made again. If
@@ -216,38 +235,73 @@ attempt has stopped (a worker restart, say), and the retry takes it over: it hol
 for another 10 minutes and finishes it, or ends it with the wallet another request finished
 under the same username. The journal keeps every ToroForge step from running twice.
 
-Most cases resolve themselves. `auto` asks the providers (read-only) and records the answer
-through the same `resolve`, with `automatic check` as the resolver in the audit log:
-
-```bash
-.venv/bin/python -m tools.stuck_operations auto --dry-run   # report only
-.venv/bin/python -m tools.stuck_operations auto             # run as a Render Cron Job every 15 minutes
-```
+Most cases resolve themselves, with no command to run (owner, 2026-12-09). The worker asks the
+providers (read-only) and records the answer through the same `resolve`, with `automatic check` as
+the resolver in the audit log: the recovery sweep rings its job (`workers/stuck_actions.py`) every
+few minutes while anything is stuck. What it cannot tell is left for a person, with the commands
+above.
 
 | Action | Counts as done when | Counts as not done when (after 1 hour; 10 minutes for OpenDental) |
 | --- | --- | --- |
-| DSO→clinic transfer | Toronet shows exactly one unused transfer of that exact amount from the treasury to the clinic since it started | Toronet shows no transfer from the treasury to the clinic since it started |
+| DSO→clinic transfer | Toronet shows exactly one unused transfer of that exact amount from the treasury to the clinic since it started | Toronet shows no such transfer **and** its balance for the treasury is what our records expect with it not made |
 | Top-up start | ToroForge has exactly one unlinked payment of that amount for the wallet | ToroForge has none |
 | Wallet key creation | (never; the address was lost) | always: no one can have paid into an address no one received |
 | Wallet name (TNS) | the name points to this wallet | the name is not registered |
 | Wallet password change | ToroForge accepts the new password (it is then saved on the wallet) | (never; a person decides) |
 | OpenDental patient | the patient row already has a PatNum, or exactly one OpenDental patient has the same name and birth date | OpenDental has no patient with that last name and birth date |
 | OpenDental appointment | exactly one appointment for that patient at that time in that operatory | none |
+| CRM contact or booking (`crm_contact_create`, `crm_appointment_create`) | settled by the clinic's line itself when the change next runs; otherwise a person: `--set contact_ref=` or `--set appointment_ref=` the CRM's id | the same |
 
 Anything else is left for a person: several matches, a near match (for example a different
 amount), a provider error, comm logs and popups, and OpenDental actions started before request
 details were kept. Before that time, "nothing found yet" waits for the next run. Requests are kept
 encrypted in `external_operations.request_encrypted` until the result is applied.
 
-A transfer is saved in one commit with its two pending ledger entries **and** its journal entry
-(`ExternalOperations.prepare`, then `send`), so a pending transfer always has the entry that
-lists it here. A pending transfer blocks its treasury, so every one is listed: through its
-journal entry while the call's outcome is unknown, or as an `unfinished_transfer` when the worker
-stopped after ToroForge's answer was recorded but before it was applied (the journal's answer is
-used: confirmed means the balances are posted, refused means it is closed), or when it has no
-entry at all (left by older code: Toronet decides, like any other transfer).
+### A transfer ToroForge does not answer
 
-The CRM worker does not wait for `auto` on OpenDental bookings and patients: when an event
+ToroForge signs a transfer on its side and gives no reference, idempotency key or webhook, so when
+it does not answer we have no transaction id and must never send the transfer again. What the DSO
+sees instead (owner, 2026-12-09):
+
+- The transfer answers **202**, status `pending`, with a `message`: ToroForge has not confirmed it
+  yet, we are checking, its amount stays set aside. It is not an error.
+- Its amount is **held** in the treasury: the DSO's billing page shows it as `confirming_minor` /
+  `confirming_display`, and `available_balance` is what is left. The DSO can still send to its other
+  clinics. Only another transfer to **the same clinic** waits (409, saying why): on Toronet two
+  transfers alike to one clinic could not be told apart.
+- The worker looks at the treasury's history on Toronet 1, 2, 5, 10, 20 and 30 minutes after it was
+  sent, then every 30 minutes (`services/billing/transfer_confirmation.py`; each look is booked in
+  Redis, and the sweep finds one Redis lost through `wallet_transfers.next_check_at`):
+  - **one line** from the treasury to that clinic, that amount, since it was sent, an id no other
+    transfer holds: posted with that TX_ID, both balances updated;
+  - **no line after an hour**, and Toronet's balance for the treasury is exactly what our records
+    expect with it not made (other transfers still being confirmed counted when Toronet shows
+    them): closed as not sent; the DSO can send it again;
+  - **anything else** (two lines alike, a balance that does not add up): our team gets an internal
+    alert and the DSO is told it is being checked, once each (`person_told_at`); the looks go on
+    every 30 minutes, and a person may settle it with `tools.stuck_operations resolve`.
+- Settled either way (by the worker or a person), the DSO's whole team gets a notice in the bell
+  (kind `transfer_update`), and the person who sent it and the DSO's owner an email.
+- A transfer closed as not sent is still **watched for a day**. Should Toronet show it after all,
+  it is posted (audit `transfer_arrived_late`), and the DSO and our team are told: if the DSO sent
+  it again, the clinic received it twice. A resend's own line is never taken for it, and while a
+  resend to that clinic is still being confirmed the watch waits.
+
+The DSO's audit log reads "Sending 25.00 USD to Harbour" (by whoever sent it), then
+"25.00 USD reached Harbour" or "Sending 25.00 USD to Harbour failed: ..." (by FumiSync, or our
+support team when settled by hand). Migration `f4a100000014` adds `next_check_at` and
+`person_told_at` to `wallet_transfers`.
+
+A transfer is saved in one commit with its two pending ledger entries **and** its journal entry
+(`ExternalOperations.prepare`, then `send`; the entry's resource is the receiving wallet), so a
+pending transfer always has the entry that lists it here. Every pending transfer is found by the
+sweep and settled the same way: through its journal entry while the call's outcome is unknown,
+or as an `unfinished_transfer` when the worker stopped after ToroForge's answer was recorded but
+before it was applied (the journal's answer is used: confirmed means the balances are posted,
+refused means it is closed), or when it has no entry at all (left by older code: Toronet decides,
+like any other transfer).
+
+The CRM worker does not wait for the worker's checks on OpenDental bookings and patients: when an event
 reaches one whose earlier attempt timed out, it applies the same rule first (found: reuse it;
 missing for 10 minutes: create it; otherwise wait or leave it for a person). A patient is looked
 for by the details that attempt sent, kept in the journal, never by the CRM's latest: a surname
@@ -277,11 +331,13 @@ Events are never dropped for their age. Retries are counted, and stop after five
 | --- | --- | --- |
 | The CRM's location keeps another clock than the clinic (its timezone was changed in the CRM after registration). Asked once a turn, before anything is sent | Pauses the clinic's line before anything is booked (no event uses its retries). Asks again every 10 minutes, for as long as it takes; once the clocks agree the alert closes and the held changes go in order. If the CRM cannot answer, its last answer stands | The clinic, once (`crm_timezone`) |
 | OpenDental does not answer (timeout, connection, 5xx) | Pauses the clinic's line and tries again after 2, then 5, then 15 minutes, for as long as it takes. Not counted as a retry | After an hour: the clinic |
+| OpenDental asks FumiSync to slow down (429), or its database's pace has no free turn (below) | Pauses the clinic's line as long as OpenDental asked (30 seconds when it does not say; at least 5 seconds, at most an hour), then goes on in order. Not a retry and never an outage: the clinic's health is unchanged | Nobody |
 | A timed-out booking or patient may still show in OpenDental | Checked again after 2 minutes; settles within 10. Not counted | Nobody (it settles itself) |
 | OpenDental rejects the clinic's API keys | Pauses the clinic's line (no event uses its retries). Checks again every 10 minutes, 5 times; then waits for new keys. `resume_after_new_keys` (or `tools.sync_line resume`) restarts it at once; saving new keys on the settings page does this | The clinic, at the first rejection |
 | A clinic problem: chair mapping, patient match, no free slot, a request OpenDental refuses, a booked appointment moved to another contact, a chair's day OpenDental does not return in full | `needs_attention`; retried after 1 min, 5 min, 30 min, 2 h and 6 h | The clinic, at the first failure |
 | A problem in our app (including an OpenDental answer that is not what its API documents), or an outcome a person must settle | `retrying` (or `waiting` for a person); same five retries | Our team (logs; a person-to-settle case at once) |
 | The fifth retry fails too | `dead`: kept in the **dead queue**, never resent on its own | Our team (`dead_queue` alert) |
+| Someone on the clinic's team made a new webhook secret (the old one stopped at once) | The CRM's webhooks are refused until the new secret is in its workflow; the first one carrying it closes the alert | The clinic's whole team, in the app only (`webhook_secret_changed`) |
 
 An appointment keeps the patient it was booked for. If the CRM puts a different contact on an
 appointment that may already be in OpenDental (it has an AptNum, or an attempt to create it is
@@ -289,6 +345,15 @@ still in the journal), the event is refused before the contact is even looked up
 is told (`patient_changed`): put the original contact back, or book a new appointment for the
 right contact and cancel the old one in OpenDental. An appointment that never reached OpenDental
 simply takes the new contact.
+
+The same holds the other way (Codex review, 2026-12-09). If OpenDental shows a synced appointment
+under another patient than the one its GoHighLevel booking was made for (merging two patient
+records moves appointments from one to the other), the change is stopped before anything is sent
+and the clinic is told (`patient_changed`): GoHighLevel's booking stays on the person it was made
+for, and a person sets it right there. The webhook lets such a change into the line even when
+nothing else about the visit changed, so it is never dropped unseen. A deletion still cancels the
+booking. A change that names no patient, or a booking whose patient number FumiSync does not
+keep, is synced as before.
 
 A chair is free only if its whole day was read. OpenDental sends a list at most 100 rows at a
 time, so the adapter reads page after page (`Offset`) until one has fewer than 100 rows. If it
@@ -304,7 +369,64 @@ OpenDental ignoring `Offset`), nothing is linked or added: matching becomes the 
 `patient_match` problem, and a timed-out "add patient" is left for a person to settle.
 
 Fix the cause, then resend: `python -m tools.sync_line replay --clinic <id> --by "<name>"` (or
-`--event <id>`); each resent event gets a fresh set of retries, recorded in the audit log.
+`--event <id>`); each resent event gets a fresh set of retries, recorded in the audit log. A resent
+event is bulk work (`inbound_events.replayed_at`): its OpenDental calls take only turns no live
+change wants.
+
+**A resend never sends old data** (owner, 2026-12-08). Two guards:
+1. A newer change to the same appointment that goes through closes the older ones still retrying
+   or in the dead queue as `superseded`, so they are never resent at all. An older change that
+   reaches an appointment after a newer one was applied closes as `superseded` too.
+2. An OpenDental change tried before (it waited, was retried, or was resent) first reads the
+   appointment from OpenDental as it is now and syncs that, not the copy saved when the webhook
+   came. The newer change that set it right may never have joined the line: a move undone
+   ("nothing to do", since GoHighLevel already showed it), or a change made while the clinic
+   was switched off. Gone from OpenDental: it is cancelled in GoHighLevel. Already what
+   GoHighLevel shows: it closes as `unchanged`, nothing sent. A first try goes by its saved
+   copy, seconds old, which saves a call on the pace, but only while it is fresh (Codex review,
+   2026-12-09): received within `FRESH_FOR` (5 minutes), and the clinic not switched off since.
+   One that waited longer (the line held up by an outage) is read again, so GoHighLevel never
+   shows an old time, with its automations reacting to it, before a later change undoes it.
+   One that waited across a switch-off is read again because the changes made while the clinic
+   was off were dropped at the door. Switching a clinic on again, when it is built, must keep
+   `disabled_at`.
+3. A CRM change saved before the clinic was switched off reads the appointment from the CRM as
+   it is now (its day, times, calendar and status; the contact and notes as sent), because the
+   CRM's webhooks were refused while the clinic was off (Codex review, 2026-12-09). Deleted in the
+   CRM since: it closes as `superseded`, nothing booked. Now under another contact (Codex review
+   #4): stopped for a person (`patient_changed`), since the saved copy holds the old contact's
+   name and birth date; saving the appointment again in the CRM sends its current details. Other CRM changes go by their saved copy
+   however long they waited: the CRM's webhook drops no change while the clinic is on, so a later
+   one is in the line behind it, and the newest wins.
+
+**One pace per OpenDental database** (`app/infrastructure/pacer.py`). OpenDental takes one request
+a second from each customer key, queues the rest, and answers 429 when that queue is full; each
+request runs on the office's own server. So FumiSync sends a database's requests one at a time,
+each starting at least `OPENDENTAL_PACE_SECONDS` (1) after the one before, whichever process sends
+them: the API, every worker, the tools. Whose turn it is lives in Redis: for a clinic with its own
+database, under a fingerprint of its customer key (the key itself is never there); for the clinics
+of a DSO sharing one database, under the DSO, whatever their keys (each clinic keeps its own key,
+but every request lands on the same server; Codex review, 2026-12-09). The client reads which DSO
+from the clinic as it was loaded (`RegisteredClinics.shared_database_of`), never querying: a
+clinic object made in the same request, not yet read back, paces on its own key. This costs almost
+no speed, because OpenDental would make FumiSync wait that long anyway.
+
+- **Live first.** A change someone just made, or a person waiting on a page, goes before bulk
+  work: changes resent from the dead queue, the daily look at what each OpenDental sends, and the
+  first load (part 3). Bulk work takes only a turn no live call is waiting for. Otherwise first
+  come, first served, so clinics sharing a database take turns.
+- **Slow down means everyone.** When OpenDental answers 429, every FumiSync caller of that database
+  waits as long as it asked (`Retry-After`; 5 seconds when it does not say). The call gets
+  `OpenDentalBusyError` (a `ProviderBusy`): nothing was done, so the operation journal sends it
+  again without checking, and the circuit breaker counts nothing. The clinic's line waits (table
+  above); the settings page says OpenDental is busy and FumiSync tries again within minutes.
+- **No turn in time** (each call waits at most its own timeout: 15 seconds, 8 to 10 on the
+  settings page): the same busy answer. Nothing was sent.
+- **Redis down**: each process keeps the same rules on its own, and OpenDental's own queue
+  absorbs the rest. Redis never stops a call. A turn whose process died frees itself 30 seconds
+  after its timeout; a waiter that stopped asking loses its place after 5 seconds.
+
+GoHighLevel is not paced: its 429 is still "unavailable", as before.
 
 **The clinic is told** once per problem: the clinic's managers are emailed (if it has none, its
 admins; else a stand-alone clinic's owner), every team member gets an in-app notification, the
@@ -316,8 +438,9 @@ team never heard of.
 **Emails** wait in an outbox, one row per person (`alert_emails`), and are sent by their own job
 (`services/alert_emails.py`), never by the clinic's line, so a slow email server holds up no
 booking. The line rings the job after its commit; the recovery sweep rings it too, for retries
-that come due or a ring Redis lost. The job has its own queue, which a worker serves only when no
-clinic line is waiting. Each person's email is tried on its own: one that fails is tried again
+that come due or a ring Redis lost. The job has its own queue, served in turn with the others
+(account emails, clinic lines, alert emails, then round again), so a busy day of clinic changes
+never holds alert emails back for long. Each person's email is tried on its own: one that fails is tried again
 after 5 min, 30 min, 2 h, 6 h and 12 h, then given up (logged as an error for our team), and those
 who already have it are never emailed twice. Email that is not set up uses no try and is looked at
 again every hour. A job claims an email before sending (it moves the next try forward in one
@@ -408,14 +531,36 @@ needs our first answer to have failed and the appointment to change before the C
 **Notes.** The appointment note comes from the webhook's `Note` field (or the older `Notes`).
 OpenDental's note is replaced whenever the CRM's note changes; a note-only change sends only
 the note, and an empty note leaves OpenDental's note alone. Comm logs and pop-ups go once per
-appointment.
+appointment, under one journal key that keeps the text first sent. Before sending one, the
+journal is read (Codex, 2026-12-06): if OpenDental already confirmed it but saving that here
+failed, it counts as sent; if an earlier attempt's outcome is unknown, nothing is sent until a
+person settles it (`tools.stuck_operations`). Either way the event carries on, and a newer
+event's text, even a different one, is never sent. Before, that newer text reused the key, the
+journal refused it (`OperationRequestMismatch`), and the event failed until the dead queue,
+though its appointment went through.
+
+**What the webhook must send** (owner, 2026-12-07). Required: the appointment (`event_id`,
+`calendar_id`, `status`, `Date`, `start_time`, `end_time`) and the patient's `first_name`,
+`last_name` and `BirthDate`: the patient is matched in OpenDental by last name and date of birth,
+so without it an existing patient could be added twice. Optional: `Email` (not every patient has
+one; a blank one counts as none, but one that is given must be a real address), `Note`, and
+`PriProv`, the dentist marketing picked (blank: OpenDental uses the patient's own dentist, or the
+office's default). Before, a contact without an email was refused with a 422 and never booked.
+`PriProv` is accepted but not yet used: matching the dentist's name to OpenDental's provider
+number is a separate change. A new patient is sent to OpenDental without the details they don't
+have (no email, a blank gender), so OpenDental keeps its own default rather than being sent null
+or "".
 
 **Email** is sent through any provider's SMTP server; set `SMTP_HOST` (and the variables in
-Environment Variables). Without it no email is sent, and the in-app alerts still work.
-Notifications: `GET /notifications`, `POST /notifications/{id}/read`, `POST /notifications/read-all`.
+Environment Variables). Without it no email is sent, and the in-app alerts still work. Alert
+emails also need `ALERT_EMAILS_ENABLED=true` (off by default): SMTP can be set up for sign-up
+codes without clinic alerts going out.
+Notifications: `GET /notifications`, `POST /notifications/{id}/read`, `POST /notifications/read-all`,
+`DELETE /notifications/{id}` and `DELETE /notifications` (sync alerts, and notices such as a clinic
+switched off: see "Switching a clinic off" and "Clearing the bell").
 
 ```bash
-python -m app.infrastructure.workers                         # the worker: clinic lines, then alert emails; scheduler and recovery sweep
+python -m app.infrastructure.workers                         # the worker: account emails, clinic lines, then alert emails; scheduler and recovery sweep
 .venv/bin/python -m tools.sync_line status                   # waiting, dead and stray events, open alerts (read-only)
 .venv/bin/python -m tools.sync_line replay --clinic <id> --by "<name>"   # resend the dead queue once fixed
 .venv/bin/python -m tools.sync_line resume --clinic <id> --by "<name>"   # after fixing a clinic's keys
@@ -439,8 +584,391 @@ person and scope take turns under a PostgreSQL lock (`infrastructure/transaction
 the second replaces the first as if sent later; one that still collides answers 409. The upgrade
 counts existing duplicates first and stops, changing nothing, if there are any.
 
+**Memberships (Codex, 2026-12-07).** A clinic role is the person and the clinic: its DSO is the
+clinic's (`registered_clinics.dso_id`), never copied onto the role. Registration writes none, and
+accepting a clinic invite no longer copies the invite's `dso_id` either. Roles accepted before
+then still carry it; nothing reads it on a clinic role, and a later migration may clear it and
+add a check rule. Accepting an invite asks what the database's one-role rule asks (person +
+clinic, or person + DSO, active), so a clinic's registered admin invited to it is "Already a
+member", not a failed insert. When two requests race and the database refuses the second role,
+the answer is "Already a member" too; any other refusal still fails, with its own error in the
+log (the session is rolled back before logging). Who a clinic invite may name depends on the
+inviter's role in that clinic only: an admin may invite managers, a manager only staff. A DSO
+role neither opens a clinic nor limits anyone in it.
+
 Revision `f4a100000005` adds the `alert_emails` table (one row per person per alert email). Apply
 it before deploying this code: readiness reports "upgrade required" without it.
+
+### OpenDental → GoHighLevel (front-desk changes)
+
+Marketing books in GoHighLevel; the front desk edits in OpenDental (owner, 2026-12-07). Since
+2026-12-08 the front desk's changes go back to the CRM, so both show the same visit. Built: the
+live changes (part 1), FumiSync telling OpenDental where to send them (part 2, "Telling
+OpenDental where to send its changes" below), and since 2026-12-09 the first load (part 3, "A new
+clinic's start" below): after registration the keys are tested, then the coming 60 days are copied,
+then OpenDental is subscribed. Nothing is subscribed until a clinic's first load has finished.
+
+**The route.** OpenDental's API Service posts to `POST /webhook/practice/{emr_type}/{clinic_id}`
+(`controllers/webhooks/webhook_practice.py`; for OpenDental, `emr_type` is `opendental`). The
+`Authorization` header must hold the clinic's OpenDental customer key, compared in constant time
+(403 otherwise; 403 too if `emr_type` is not the clinic's dental system). Nothing is taken from a
+switched-off clinic, from the moment it is switched off (owner, 2026-12-08): its deliveries are
+answered 200 with `queued: 0`, so OpenDental drops them. A refusal would make it try again every
+few seconds, re-reading up to 3 days of changes on the office's server each time, and deliver
+them all once the clinic is switched on again. The body is a list of whole appointment rows. The `Event-Type` header says which
+table: `WatchTable: Appointment` or `WatchTable: AppointmentDeleted`; with no header the rows are
+appointments, and any other event (a screen click) is ignored. A row that cannot be read is
+skipped and logged; the others go on. The reader is `integrations/practice/opendental/events.py`,
+behind the `PracticeEvents` port, so another dental system is a new reader, not a new route.
+
+**What is kept.** Before saving, `crm_appointment_service.worth_queueing` drops:
+- rows of another clinic in the same OpenDental (`ClinicNum` set and not this clinic's; `0` or
+  none is kept), unless the appointment was this clinic's: then it was moved to the other clinic,
+  left this clinic's schedule, and is taken as gone from it (Codex review #4, 2026-12-09:
+  `crm_appointment_service.seen_by`). Its GoHighLevel booking here is cancelled, as for a deleted
+  appointment, and the other clinic books it in its own GoHighLevel. Left alone, both clinics'
+  CRMs showed the visit as booked. A change that waited reads the clinic from OpenDental as well;
+  moved back, it is booked here again;
+- our own change coming back: OpenDental shows what the logbook row already holds;
+- a new appointment whose chair the chair map does not list;
+- Planned and patient-note rows, which are not visits, and a new appointment already taken off
+  the schedule (Unscheduled List: no chair, no time), which has no place on a calendar. An
+  appointment already synced that staff turn into a Planned or patient-note row left the schedule:
+  it is cancelled in GoHighLevel, as a deleted one is (Codex review #5, 2026-12-09), unless it is
+  cancelled there already.
+
+Every visit on the schedule is synced, whatever its status (owner, 2026-12-08): Scheduled,
+Complete or Broken, so GoHighLevel shows what OpenDental shows.
+
+The rest is saved in `inbound_events` (`origin = "practice"`, event id `practice:<AptNum>`) and
+goes through the clinic's own line, with the same order, retries, dead queue and alerts as the
+CRM's events. Its sync log has direction `OD_TO_CRM` and the AptNum. Answer: `{"status": 200,
+"received": n, "queued": m, "clinic": id}`.
+
+**Statuses.** The core keeps OpenDental's words (`domain/appointment_status.py`: Scheduled,
+Broken, Complete), so existing rows and chair maps still match. Each CRM adapter translates its
+own (`integrations/crm/ghl/statuses.py`):
+
+| GoHighLevel | Core | Back to GoHighLevel |
+|---|---|---|
+| `new`, `confirmed` | Scheduled | `confirmed` |
+| `showed` | Complete | `showed` |
+| `noshow` | Broken (no-show) | `noshow` |
+| `cancelled` | Broken (cancelled) | `cancelled` |
+
+OpenDental's ASAP counts as Scheduled and its Unscheduled list as Broken. Why a visit broke is
+read from the procedure charted on it that day: D9986 is a no-show, D9987 a cancellation, and
+no code means cancelled. Staff may chart the code after breaking the appointment (Codex review,
+2026-12-09): while OpenDental has not said why (no code yet), the appointment's next change, for
+7 days after the break (`BREAK_REASON_FOR`), joins the line and asks OpenDental again. A D9986
+charted since turns GoHighLevel's `cancelled` into `noshow`; still no code, or D9987, changes
+nothing and is not billed (`skipped`). OpenDental sends no appointment change for a code charted
+on its own: the next change to the appointment carries it. A break made in GoHighLevel keeps
+GoHighLevel's reason (`noshow` stays a no-show), so OpenDental's echo of it is no news. A deleted appointment is cancelled in the CRM, never deleted there.
+Workflows that still send OpenDental's words keep working.
+
+**An appointment already synced** is found in the logbook by its AptNum, with no patient search:
+1. If what the CRM would show (calendar, time, status) is what the row holds, nothing is sent.
+   A note change or a chair move within one calendar ends here.
+2. Otherwise the CRM's appointment is read by its id (`booking_rules.against_the_crm`):
+
+| GoHighLevel shows | What FumiSync does |
+|---|---|
+| The change already | Sends nothing; the event is processed |
+| What we last wrote | Updates it |
+| Something else, changed after OpenDental's change arrived | Leaves it; alerts the clinic (`changed_in_crm`) |
+| Something else, changed before | Updates it, because OpenDental's change is newer |
+| Nothing: deleted in GoHighLevel | Books nothing; alerts the clinic (`crm_appointment_gone`) |
+
+The calendar comes from the chair (`booking_rules.crm_calendar_for`). If the chair map lists the
+new chair under the new status, the chair decides: its one calendar, or, when it has several,
+the current calendar if it is one of them. A chair not listed under that status (OpenDental
+leaves a broken visit in its own chair) keeps the current calendar if the map lists that
+calendar under the status, or lists nothing for the status (Complete, usually); otherwise it
+moves to the only calendar listed for the status. In every other case a person decides
+(`chair_mapping`), and nothing is changed in the CRM.
+
+**A new appointment**, in any status, is booked in GoHighLevel in that status: Scheduled as
+`confirmed`, Complete as `showed`, Broken as `noshow` or `cancelled` (from the procedure code, as
+above). Its calendar (`booking_rules.new_appointment_calendars`): the calendar the chair map lists
+for its chair under its status (a separate "broken" chair); otherwise its chair's scheduled
+calendar, moved as an appointment we already sync would move when it turns to that status
+(OpenDental leaves a broken or completed visit in its own chair). Several possible calendars: a
+person decides (`chair_mapping`). It needs the patient's contact
+(`services/contact_creation.py`):
+1. The patient is already linked in the logbook: that contact.
+2. Otherwise the patient is read from OpenDental. Their mobile phone must turn into a full
+   international number (10 digits read as +1); without one, nothing is created and the clinic
+   is told (`contact_no_phone`).
+3. GoHighLevel is searched by last name and that phone. One contact: it is linked. None: it is
+   created (first and last name, phone, and email and birth date if OpenDental has them).
+   Several, or a contact already linked to another patient: a person decides (`contact_match`).
+
+A contact is created through the operation journal too (action `crm_contact_create`, Codex
+review, 2026-12-08): what is sent is written down first. If GoHighLevel's answer is lost, the
+next try looks for that contact by the last name and phone *that try sent* (a phone corrected in
+OpenDental since would miss it), before anything else. GoHighLevel may list a new contact in its
+search late, so "not found" only counts as not created once `CRM_NOT_DONE_AFTER` (10 minutes) has
+passed; until then the change waits, using no retry. Found once: it is linked. Several: a person
+merges them (`contact_match`). So a lost answer never creates the contact twice.
+
+Then the appointment is booked, with GoHighLevel's automations on (`toNotify: true`; the first
+load will send `false`). No host is sent, so GoHighLevel uses the calendar's own.
+
+**Lost answers.** A booking goes through the operation journal (`external_operations`, action
+`crm_appointment_create`), as the other direction's do: what is sent (contact, calendar, time,
+status) is written down before GoHighLevel is called. If its answer never comes, the next try
+looks for *that* booking among the contact's appointments, whatever its status now, never for the
+appointment as OpenDental shows it by then (it may have been moved or completed meanwhile):
+- found, and not linked to another appointment: it is linked, then brought up to what OpenDental
+  shows (moved, completed, cancelled), so there is still one appointment;
+- several: a person decides (`crm_duplicates`);
+- not found: only taken as not made once `CRM_NOT_DONE_AFTER` (10 minutes) has passed since it
+  was sent, because GoHighLevel may list a new appointment late. Until then the change waits and
+  looks again every 2 minutes, using no retry, with later changes to it held behind it.
+- not found after that: missing from where it was sent does not prove it was never made (Codex
+  review, 2026-12-08). Staff may have moved it in GoHighLevel, or deleted it, before it was looked
+  for. So the contact's other appointments are read too: any added since it was sent (GoHighLevel's
+  `dateAdded`, 5 minutes early for clock differences; one without a `dateAdded` counts too), deleted
+  or not, and not linked to anything FumiSync syncs, could be it. Then a person settles it with
+  `tools.stuck_operations` (`--happened --set appointment_ref=<GoHighLevel's id>`, or `--not-done`)
+  and the change goes on from there. Only when there is none is it taken as not made, and booked.
+A worker that stopped after GoHighLevel answered but before the link was saved finds the answer
+in the journal. If a CRM booking of the same patient at the same time is still being written to
+OpenDental, the change waits, so the two directions never book the visit twice. The alert for a
+person (`outcome_unclear`) names the system to check: GoHighLevel for a change from OpenDental,
+OpenDental for a change from GoHighLevel.
+
+**When GoHighLevel has trouble:**
+
+| What happened | What the line does | Who is told |
+|---|---|---|
+| No answer (timeout, connection, circuit open) | The change waits 5 minutes and goes again, for as long as it takes. Not counted as a retry; the clinic's other changes go on | Nobody yet |
+| GoHighLevel rejects the clinic's key | `needs_attention`, the usual retries | The clinic (`crm_credentials`) |
+| GoHighLevel refuses the request | `needs_attention`, the usual retries | The clinic (`crm_refused`) |
+
+Alert text names the appointment by its time and the clinic's clock, never by a record number,
+because alerts are emailed. An older change that arrives after a newer one was applied, in
+either direction, closes as `superseded` (never billed). A change FumiSync does not sync (`skipped`: a visit taken
+off the schedule, a new one in an unmapped chair) is not billed either.
+
+**Telling OpenDental where to send its changes** (`services/practice_changes.py`). GoHighLevel
+is told by the clinic, who pastes our URL into its workflow. OpenDental has no screen for a URL,
+so FumiSync makes its API subscriptions itself, with the clinic's keys. The clinic only types the
+computer that sends the changes: the server running OpenDental's API Service, which runs day and
+night (never "every computer": then each front-desk PC would ask the office's database too).
+`PUT /clinics/{clinic_id}/settings/dental-computer` (`{"computer_name": "FRONTSERVER"}`, admins
+and managers; kept in capitals, as Windows gives it; `null` removes it). The settings page shows
+`dental_system.changes`: the computer, a status (`no_computer`, `waiting_for_first_load`,
+`connecting`, `connected`, `problem`), a message for the team, since when it is connected, and
+when the last change arrived.
+
+The rule (owner, 2026-12-08): **nothing is subscribed before the clinic's first load has
+finished.** Then FumiSync subscribes (`practice_changes.first_load_finished`, which part 3 calls
+when it is done, or at once when the computer is saved after it), and OpenDental sends every change
+from that moment, never the appointments already there. Door 2 takes nothing before the first
+load has finished (answered 200 with `queued: 0`, so OpenDental does not keep resending it).
+
+**Where a subscription starts** (Codex review, 2026-12-08). FumiSync keeps the moment OpenDental
+owes its changes from (`clinic_integrations.changes_owed_from`): the first load's end, then how
+far OpenDental's own record says it has delivered. That record is each subscription's
+`DateTimeStart`: OpenDental moves it to the time it polled whenever a delivery reaches us, and
+leaves it where it was when one fails. FumiSync takes the earliest of the two subscriptions'
+(`FeedState.delivered_until`), and moves nothing when one was only just made (it has delivered
+nothing yet) or shows no start. Being subscribed is not having delivered: a subscription that
+keeps failing (FumiSync unreachable, a refused key) still owes everything since its last delivery.
+A subscription FumiSync creates starts there, not when creating it finally worked, so nothing
+changed in between is lost:
+- the first subscribe fails (OpenDental down, a wrong computer) and works an hour later;
+- someone deletes a subscription and the daily look puts it back, even while deliveries failed;
+- new keys: the subscriptions are made again under the new key.
+It starts an hour early, on the clinic's clock: OpenDental's documentation names no timezone for
+it, and its server's clock may differ from ours. A change sent twice is dropped as nothing to do,
+while one never sent would be lost. A subscription that exists keeps its own start. A deliberate
+stop (switch-off, computer removed) clears it, so switching back on starts from then, as before.
+
+Once it can deliver again, OpenDental re-sends at most the last **three days** of changes. When a
+subscription has been failing for longer than that (its `DateTimeLastFailure` more than three days
+after its `DateTimeStart`), the settings page says so: nothing has been delivered since then, and
+appointments changed before the three days must be checked by hand. FumiSync does not yet re-read
+those appointments itself.
+
+What FumiSync sends OpenDental (`GET`/`POST`/`PUT`/`DELETE /subscriptions`, no `ClinicNum`: a
+subscription belongs to the customer key):
+
+| Subscription | Sent |
+|---|---|
+| For changed appointments, and for deleted ones | `EndPointUrl` (Door 2's address for this clinic), `Workstation` (the computer), `WatchTable` (`Appointment`, `AppointmentDeleted`), `PollingSeconds: 30`, and `DateTimeStart` when changes are owed from an earlier moment |
+
+Ours are found by their URL, so other programs' subscriptions, and other clinics' sharing the
+same OpenDental, are never touched. Each time, what is missing is added, a different computer or
+interval is corrected (`PUT`), a copy is removed (it would post every change twice), and anything
+else pointing at our URL is removed. Door 2 also takes the URL with a word added
+(`.../appointmentevent`), as in OpenDental's own example.
+
+| What happens | What FumiSync does |
+|---|---|
+| The computer is saved after the first load | Subscribes at once. Saving the same name again asks again (a "try again") |
+| The computer is changed | Moves the subscriptions to it (`PUT`) |
+| The computer is removed | Deletes them; if OpenDental cannot be reached, the sweep deletes them within the hour. Also when FumiSync never heard they were made (OpenDental made them, but its answer was lost to a timeout, so the clinic was never marked connected): a delete is owed with the clinic's keys, in `practice_sending_cleanups`, saved with the removal. Typed again before that delete runs, the computer keeps its subscriptions |
+| New OpenDental keys are saved | Subscribes with the new ones, and deletes what the old keys made: they would keep posting the old key, which Door 2 refuses, and OpenDental would keep re-reading the changes it owes at each try. Only the old key can delete them, so the old keys are kept, encrypted, in `practice_sending_cleanups`, in the same commit as the new ones. Deleted at once; if OpenDental cannot be reached, the sweep tries again every hour (minutes when it was only busy), and gives up after 14 days with an error in the log. Old keys OpenDental no longer takes, or keys the clinic went back to, end it at once. The new subscriptions do not wait for it: Door 2 takes only the new key, so nothing is taken twice. They are made at once whether or not the clinic was connected (keys OpenDental refused leave it unconnected, and good ones must not wait an hour), and the same save marks the sending due at the next sweep, should the server stop right after |
+| The DSO switches the clinic off | Door 2 takes nothing from that moment. The switch-off queues a job (`line_queue.ring_stop_practice_changes`) that deletes them within seconds, as a live call; should it be lost or fail, the sweep does it (within 5 minutes, or an hour after a failure). The only OpenDental call a switched-off clinic may make. Switched on again before the job runs: nothing is deleted. Also when FumiSync never heard they were made (a computer typed, the first load done, but OpenDental's answer lost): a delete is owed with the clinic's keys, in `practice_sending_cleanups`, saved with the switch-off, and made by the same job or the sweep (Codex review, 2026-12-09) |
+| Every day | The worker's sweep looks again: puts back what someone deleted, notes what OpenDental reports (its `FailureReason` while its sends fail) and how far it has delivered (`DateTimeStart`). Bulk work: live changes take OpenDental's turns first |
+| OpenDental cannot be reached | Asked again within the hour (also after a refusal or a reported problem); within minutes when it was only busy |
+
+**One caller at a time** (`app/infrastructure/work_lock.py`; Codex review, 2026-12-09). Setting
+up reads what exists, then makes what is missing. Two callers at once (the daily look and a
+computer saved on the page, or a job tried again after a timeout while OpenDental is slow) would
+both read "nothing there" and both make the subscriptions: every change read and sent twice until
+the next daily look. So setting up or deleting the subscriptions of one address is done by one
+FumiSync process at a time: a PostgreSQL advisory lock on a connection of its own, held only while
+OpenDental is asked, never inside a business transaction, and freed if the process dies. A second
+caller does not wait: it gets the "busy" answer and is asked again within minutes. Other clinics'
+addresses are never held up. Should the process holding it die, or hang for ten minutes, the
+server ends its connection, and the lock with it; what it did meanwhile stands.
+
+An answer is kept only if the computer and the keys it was asked with are still the saved ones
+(Codex review, 2026-12-09). New keys saved while the old ones were still setting up would
+otherwise be marked connected for a day with nothing sending under them: the new keys' own setup
+had been told "busy", and the old answer, saved after it, put the next look a day away. Such an
+answer is dropped, the sending is due at the next sweep, and whatever the old keys made goes on
+the list of what is still to be deleted with them.
+
+The sweep looks at 20 clinics at most per round, starting none after 60 seconds, and a clinic
+still waiting for its first load takes no turn. A wrong computer name raises no error anywhere:
+nothing asks the database, so nothing is sent. That is why the page shows when the last change
+arrived; after saving, the answer asks the team to change any appointment to check.
+
+**A DSO whose clinics share one OpenDental database** (owner, 2026-12-08;
+`services/shared_practice_changes.py`). The DSO says so when it registers (`POST /DSO/` with
+`shares_practice_database: true`, `emr_type`, and optionally `computer_name`), or its owner later
+(`GET`/`PUT /dsos/{dso_id}/settings/dental-system`: the whole DSO team sees it, only the owner
+changes it). FumiSync then makes **one** set of subscriptions for the database, from the one
+computer the DSO typed, to `POST /webhook/practice/{emr_type}/dso/{dso_id}`
+(`dso_practice_feeds`). Each row names its clinic (`ClinicNum`) and goes to the DSO's clinic
+registered with that number, which syncs it to its own GoHighLevel, exactly as its own webhook
+would. A clinic whose logbook holds the AptNum but is not the one named takes the row too, as
+gone from its schedule: the visit moved between the DSO's clinics, so its booking there is
+cancelled (Codex review #4, 2026-12-09). A row naming no clinic (a deletion may not) goes to the
+clinic that holds that AptNum: booked in its logbook first, then a change of it still waiting in
+its line (its first sync not made yet), then cancelled there (Codex review #5, 2026-12-09). Before
+that, a deletion arriving before the first sync found no clinic and was lost. A row is dropped
+(counted as `ignored`; the batch is still answered 200) when its clinic is not registered with
+FumiSync, is switched off, or has not started its first load. A clinic whose first load is under
+way takes its rows: the sending already runs for the DSO's other clinics and would never send them
+again. Its first-load copies are dated when they were read, so these newer changes win.
+
+Each clinic keeps its own keys: the customer key is always the clinic's own. The subscriptions are
+made with one clinic's key (`sender_clinic_id`): the first clinic whose first load finished. Only
+that key is taken at the DSO's webhook. When the sender is switched off, its subscriptions are
+deleted with its keys first and made again with the next clinic's. If OpenDental cannot be reached
+to delete them, the sender stays as it is (its deliveries are still taken) and the sweep tries
+again in an hour: making the new ones anyway would send every change twice. When the sender's keys
+change, the subscriptions are made again with its new keys at once, and what the old keys made is
+deleted with them as for a clinic's own (`practice_sending_cleanups`, above): Door 2 then takes
+only the new key, so nothing is taken twice. As for a clinic's own, an answer is kept only if the
+sender and its keys are still the ones it was asked with: otherwise every clinic of the DSO would
+go unsynced for a day. New keys for any of the DSO's clinics make its sending due at the next
+sweep (they may be what it lacked). When no clinic takes changes any more, the subscriptions are
+deleted.
+
+When the switched-off clinic is the sender, the DSO's team is told in the same words where the
+sending goes ("Your clinics' OpenDental changes were sent with Harbour's keys. FumiSync is moving
+the sending to Marina's keys.", or that it stops, or that it stays on Harbour's keys until another
+clinic has keys FumiSync can use; see "Switching a clinic off"). Once the move or the stop is done,
+whichever process made it (the switch-off's job or the sweep) writes it in the DSO's log, as
+FumiSync: `shared_sending_moved` ("Moved OpenDental's sending of your clinics' changes from
+Harbour's keys to Marina's") or `shared_sending_stopped` ("... no clinic takes them now"). It is
+read under the feed's lock, so a move is logged once; a try that could not reach OpenDental logs
+nothing until the move is made. A stop the DSO asked for (it stopped sharing, removed its
+computer) is in its log already, under the person who did it.
+
+| What happens | What FumiSync does |
+|---|---|
+| The DSO registers as sharing | Its sending is saved, with the computer if typed. Nothing is subscribed before a clinic's first load |
+| A clinic of it registers | It must be on the DSO's dental system and have its number in it (≥ 1). It types no computer: the DSO's is used |
+| The first clinic's first load finishes | Subscribes with that clinic's key, from that moment (an hour early), as a clinic's own sending does |
+| Another clinic's first load finishes | Nothing new in OpenDental: its rows are taken from then on |
+| The owner switches separate → shared | Every switched-on clinic must be on that system and numbered. Each clinic's own subscriptions are deleted (also one whose answer was lost: a delete is owed with its keys, saved with the switch, so the database never sends each change twice); the DSO's start from the earliest moment any clinic was still owed changes from |
+| The owner switches shared → separate | Each clinic is owed its changes from where the shared sending had got to; the DSO's subscriptions are deleted; each clinic types its own computer, and the sweep subscribes it within minutes |
+| A clinic's own page | Shows the DSO's sending (`shared: true`); saving a computer there is refused |
+
+The clinics may be in different time zones, and FumiSync cannot know which one the database's
+server keeps. A start is read on the clock furthest behind, and what OpenDental says it delivered
+on the clock furthest ahead. A change may then come twice (dropped as nothing to do), but none is
+skipped. A DSO that does not share works exactly as before; revision `f4a100000010` adds
+`Dsos.shares_practice_database` (existing DSOs: false) and `dso_practice_feeds`. Revision
+`f4a100000011` adds `practice_sending_cleanups` (old keys kept until what they made is deleted).
+Both only add; apply them before deploying this code (readiness reports "upgrade required").
+
+Revision `f4a100000008` adds `inbound_events.origin` (existing rows: `crm`),
+`inbound_events.replayed_at` (a change resent from the dead queue: bulk work),
+`appointments.broken_kind`, and on `clinic_integrations` the computer and the sending's state
+(`computer_name`, `first_load_done_at`, `changes_connected_at`, `changes_problem`,
+`changes_check_at`, `last_change_at`, `changes_owed_from`). Apply it before deploying this code; readiness reports
+"upgrade required" without it. The frontend needs the computer box and the status on the
+settings page.
+
+**Still to check against real systems:** which clock OpenDental reads `DateTimeStart` on;
+whether it moves `DateTimeStart` on when a poll finds nothing to send (its pages disagree; if not,
+a quiet clinic's start stays back, which only re-sends more after a subscription is made again);
+whether a start more than 3 days back sends everything since (its documentation caps only the
+resend after failed deliveries at 3 days); whether GoHighLevel lists a new appointment or a new
+contact late, and for how long (FumiSync waits up to 10 minutes for either); that a contact's
+appointments carry `dateAdded`; the AppointmentDeleted body (`AptNum` or
+`ObjectNum`); whether a break code carries its `AptNum`; the `Authorization` header's exact
+form; `ClinicNum` on a single-clinic office; GoHighLevel's create-appointment answer (`id`), the
+time format of a contact's appointments, its answer to a duplicate contact, and whether
+`toNotify: false` also stops workflow triggers. For the subscriptions: which permission deleting
+one needs (OpenDental lists only GET, POST and PUT under the free Read All); whether OpenDental adds
+a word to the URL; how the computer name is compared (capitals, and Windows' 15-character short
+name); whether the API Service picks up a new subscription at once; and what OpenDental does after
+a weekend with the computer off. For the pace: whether OpenDental's limit is per customer key or
+per database (FumiSync paces a shared database as one either way), and that its 429 carries
+`Retry-After`. The lock (`work_lock.py`) and the pace are checked against PostgreSQL 16, PgBouncer
+in transaction mode, and Redis 7 (`tests/test_real_services.py`); Supabase's own pooler
+(Supavisor) works the same way in transaction mode, but was not part of that check. For a shared
+database: that subscriptions made with one clinic's customer key send the rows of every clinic in
+the database (each with its `ClinicNum`), and not only that clinic's. Not done yet: the patient's
+name on `OD_TO_CRM` sync logs; an alert when GoHighLevel stays down for over an hour; picking a
+clinic's number from OpenDental's own clinic list at registration (it is typed); a DSO where only
+some clinics share a database.
+
+### A new clinic's start: keys tested, then the first load
+
+Owner, 2026-12-09: "After registration, the first thing we do is to test the keys." Registration
+itself never waits on them. `services/first_load.py` does the rest in the worker, one row per
+clinic in `clinic_first_loads` (migration `f4a100000013`, not applied). The row is saved in the
+clinic's own commit, so a lost ring is picked up by the sweep within 5 minutes.
+
+1. **The keys.** OpenDental is asked for the clinic's chairs (no patient data); GoHighLevel for the
+   location. Only a yes (200) from both goes on.
+   - **Said no:** nothing is copied, and the clinic's team gets one email (managers) and one bell
+     notification (everyone) per wrong key, saying which key is not correct. GoHighLevel tells key
+     and location apart; OpenDental refuses its developer key and customer key together, so both
+     are named. Saving keys on the settings page tests again at once, and so does saving the same
+     CRM key once it was set right in GoHighLevel.
+   - **No answer** (down, slow, the office's API Service off): tested again every 10 minutes. After
+     an hour the team is told the clinic is waiting (`first_load_waiting`).
+2. **The load.** OpenDental's appointments dated from the clinic's today to 60 days on
+   (`GET /appointments?dateStart&dateEnd`, every page) join the clinic's line as first-load events
+   (`inbound_events.first_load`). They run:
+   - after the clinic's live changes, at bulk pace, with the CRM's automations off (owner, 2026-12-08);
+   - not billed (my default: setting the clinic up, not a change it made).
+
+   Before booking one, the patient's GoHighLevel appointments are read. One at the same time, not
+   linked to another appointment, is linked and brought to what OpenDental shows. If several match,
+   the one on its calendar, then in its status; still several, a person settles it. What already
+   matches the logbook, isn't a visit, or sits in an unmapped chair does not join. A problem alerts
+   once per kind (no mobile phone, a chair map gap), not per appointment; the sync log lists each.
+3. **Done.** Once none of them holds later changes (waiting its first turn, or a short wait),
+   OpenDental is subscribed, owing changes from the moment the appointments were read. A change
+   made during the copy is sent too. One that failed keeps its retries in the line.
+
+The settings page shows it (`first_load`: `not_started`, `testing_keys`, `keys_wrong`, `loading`
+with how many are left, `done`). Clinics registered before have no row. Saving their keys again
+starts theirs (`not_started` says so). Unverified on a real OpenDental: `GET /appointments` with
+`dateStart`/`dateEnd` and no `Op`, and that the chairs list answers 401 for wrong keys.
 
 ### Clinic timezones
 
@@ -482,6 +1010,134 @@ Everything is stored in UTC. Each clinic registers an IANA timezone (`clinic_tim
 - **The clinic can change its timezone** on its settings page, but only to the clock the CRM
   location keeps, checked the same way (see "Clinic settings").
 
+### Switching a clinic off: who is told
+
+When a DSO's owner or manager switches one of its clinics off
+(`PATCH /dsos/{dso_id}/clinics/{clinic_id}/disable`), the owner's rule (2026-12-09) is:
+
+| Who | How | What it says |
+|---|---|---|
+| The DSO's owner (who created it, its only admin) | Email (`clinic_switched_off`) | "Hi Tola, Ade Bello (ade@clinic.com) switched off Harbour Dental on 9 December 2026 at 14:05 (Africa/Lagos). Its appointments have stopped syncing." ("you switched off" when the owner did it), plus the sending line below |
+| Everyone on the DSO's team (owner, managers, staff) | Bell | "Ade Bello switched off Harbour Dental. Its appointments have stopped syncing." plus the sending line |
+| Everyone on the clinic's own team | Bell | "Your DSO (Ade Bello) switched off Harbour Dental. Its appointments have stopped syncing." |
+
+- **The sending line** is only there when the DSO shares one OpenDental database and the clinic's
+  keys were the ones sending it (see "A DSO's clinics share one database").
+- **Someone on both teams** (a DSO manager who also runs the clinic) gets the DSO's notice only.
+  Deactivated accounts get nothing; the time in the email is the clinic's own.
+- **All of it is saved in the switch-off's own commit**, with the audit rows (who did it, by name
+  and email, in the DSO's log and the clinic's), so either everyone is told or the switch-off did
+  not happen. The clinic row is locked while it is switched off: a second click, or a retry after a
+  timeout, finds it already off and tells nobody twice. The worker sends the email (the API rings
+  it after the commit; `ALERT_EMAILS_ENABLED` does not apply, as for invites).
+- **The clinic's team keeps its access**: dashboard, sync logs and settings stay open to read.
+  Changing a setting is refused while it is off, and nothing is synced.
+- **The bell** shows a notice only while its reader is on the team it was sent to: a DSO notice
+  (it has `dso_id`) while they hold an active DSO role, a clinic notice while they are on the
+  clinic's team, exactly as sync alerts. They come back, as left, if the person rejoins.
+  `GET /notifications` items now have `kind` (`sync_alert`, `clinic_switched_off`,
+  `clinic_switched_on`, `transfer_update` for a treasury transfer ToroForge was slow to
+  confirm, or `wallet_topped_up`, see "A top-up's receipt") and `dso_id`
+  (set: link to the DSO's page; absent: the clinic's). A notice's `problem` repeats its kind and
+  it is never resolved. **The frontend must show the new kind**; a sync alert reads exactly as
+  before.
+
+Revision `f4a100000012` lets `user_notifications` carry notices (`kind`, `clinic_id`, `dso_id`,
+`message`; `alert_id` optional; each row is an alert, or a notice with a clinic and words). It only
+adds: the previous code runs on it, but its bell never lists a notice, so deploy this code before
+the next switch-off.
+
+### Switching a clinic back on
+
+`PATCH /dsos/{dso_id}/clinics/{clinic_id}/enable` (owner, 2026-12-09). The same people who may
+switch a clinic off may switch it back on: the DSO's admins and managers (`can_enable` on each row
+of the DSO's clinic list). Anyone else gets 403; another DSO's clinic is 404. The code is
+`app/services/clinic_switch_on.py`.
+
+**What happens to its appointments depends on how long it was off:**
+
+| Off for | What happens | `sync` |
+|---|---|---|
+| 30 days or less | It goes on from where it stopped. OpenDental sends again every change made since the switch-off, and the GoHighLevel changes that waited in its line go on (each checked against GoHighLevel first) | `catching_up` |
+| More than 30 days | It starts again like a new clinic: its keys tested, then its appointments of the next 60 days copied, then live syncing (see "A new clinic's start") | `starting_again` |
+| Its first load had not finished | Its start goes on from the key test | `starting_again` |
+| Its DSO shares one OpenDental database | Starts again like a new clinic, however short the time: the DSO's one sending carries every clinic's changes, so it cannot send again only this clinic's | `starting_again` |
+
+Either way, what the CRM sent while the clinic was off was turned away by its webhook and is not
+fetched: everyone told is asked to save it again in the CRM. Copies are matched to what the CRM
+already has, so nothing is booked twice.
+
+**How "sends again from the switch-off" works.** Switching on saves the switch-off time in
+`clinic_integrations.changes_resend_from` (migration `f4a100000016`). The next connect (a job rung
+at once; the 5-minute sweep should it be lost) first stops whatever sending is there, then makes a
+new one starting at that time (an hour early, as every start). It stops first because a sending
+that was never stopped (OpenDental unreachable at the switch-off, or the worker down) kept
+delivering while the clinic was off: those changes were turned away, but OpenDental counts them as
+delivered and moves its own start past them. Until the stop works, nothing new is set up, and the
+sweep tries again an hour later (minutes when OpenDental was only busy). `disabled_at` is kept: the
+line reads it as the last time the clinic was switched off.
+
+**Who is told:** the same people as at switch-off, in the switch-on's own commit (a second click
+answers `already_on` and tells nobody again):
+
+| Who | How | What it says |
+|---|---|---|
+| The DSO's owner | Email (`clinic_switched_on`) | "Hi Tola, on 10 December 2026 at 09:30 (Africa/Lagos), Ade Bello (ade@clinic.com) switched Harbour Dental back on." then what happens, then the CRM line |
+| The DSO's team | Bell, kind `clinic_switched_on` | "Ade Bello switched Harbour Dental back on. Its appointments are syncing again, starting with the changes made while it was off. Anything booked or changed in GoHighLevel while it was off was not received: save it again in GoHighLevel to sync it." |
+| The clinic's team | Bell, kind `clinic_switched_on` | "Your DSO (Ade Bello) switched Harbour Dental back on. ..." with the same words |
+
+Both logs record `clinic_enabled`. The answer, `dso_clinic_enabled_out`, carries `sync` and the
+same `message`. **The frontend** must offer the button (replacing "contact support" in the
+switch-off pop-up) and show the new bell kind.
+
+**Not checked against a real OpenDental yet:** that a new subscription given a start up to 30 days
+back sends every change since then. OpenDental's guide limits only a failing subscription's replay
+(three days); try it on a test clinic before relying on it.
+
+### Your name, and clearing the bell
+
+- **Your name:** `PATCH /me/profile` with `{"full_name": "..."}` changes your own name, with the
+  sign-up rules (2 to 80 characters, spaces tidied, no link or email address: names go into emails
+  to others). It answers `{"full_name", "email"}`; a name that breaks a rule is 422. Pages read the
+  name from the user's row, so it shows everywhere at once; audit logs keep the name a person had
+  when they acted. Your email does not change here; your password changes through the emailed code.
+- **Clearing the bell** (owner, 2026-12-09): `DELETE /notifications/{id}` takes one notice out of
+  your own bell (204; 404 when it is not yours to see), `DELETE /notifications` empties it and
+  answers `{"cleared": n}`. Only your bell changes: a clinic's problem stays open on its page. A
+  problem still open does not come back once cleared; a new one, after it was fixed, does. Notices
+  from a team you have left stay hidden, as before, and are not cleared.
+
+### Team members: changing a role, removing someone
+
+The same rules for a DSO's team and a clinic's (owner, 2026-12-09):
+
+```
+PATCH  /dsos/{dso_id}/team/{user_id}           {"role": "manager" | "staff"}   the member's row
+DELETE /dsos/{dso_id}/team/{user_id}                                           204
+PATCH  /clinics/{clinic_id}/team/{user_id}     {"role": "manager" | "staff"}   the member's row
+DELETE /clinics/{clinic_id}/team/{user_id}                                     204
+```
+
+- The team's **admin** (who set it up) changes a manager's or a staff member's role, between
+  those two. Nobody else changes roles.
+- The admin removes a manager or a staff member; a **manager** removes staff only, as a manager
+  invites staff only. Staff remove nobody.
+- Nobody changes or removes the admin, or changes or removes themselves: a team always keeps
+  the one who runs it. A refusal is 403 with the reason; someone not on the team is 404.
+- Each team on its own: removing someone from a DSO's team leaves them on its clinics' teams,
+  and a DSO role changes no clinic's team.
+- Removing someone switches their role off. Every request reads the role again, so their access
+  ends at their next click; being invited back gives them a new role.
+- Sent again after a timeout, a change gives the same answer: the same role is no change, and a
+  member removed already is 204 again. Each change is one row in the team's audit log
+  ("Changed sade (sade@example.com) from Staff to Manager", "Removed …, who was Staff").
+
+### Wallet activity: each wallet its own
+
+The DSO's wallet page lists the treasury's own entries; each clinic's page lists its own wallet's
+(owner, 2026-12-09). A transfer shows once on each side: "Funded Harbour" on the treasury, the
+allocation received on Harbour's page, each with that wallet's balance.
+
 ### Audit logs
 
 Each DSO and each clinic has its own audit log: who did what, newest first. The whole team
@@ -501,7 +1157,7 @@ GET /clinics/{clinic_id}/audit-log
 {"items": [{"id": "…", "at": "2026-12-03T09:00:00Z",
             "who": "tola", "who_email": "tola@example.com", "who_kind": "person",
             "action": "transfer_sent", "category": "money",
-            "summary": "Sent 250.00 USD to Harbour", "target": "Harbour", "result": "success"}],
+            "summary": "Sending 250.00 USD to Harbour", "target": "Harbour", "result": "success"}],
  "next_cursor": "eyJhdCI6…"}
 ```
 
@@ -511,7 +1167,7 @@ GET /clinics/{clinic_id}/audit-log
   and why, is kept encrypted for us). A row written after its person's account is gone says
   "A removed member".
 - **Summary** says what happened, without who: the frontend shows them side by side, such as
-  "tola · Sent 250.00 USD to Harbour". `result` is `success`, `failed` or `refused`.
+  "tola · Sending 250.00 USD to Harbour". `result` is `success`, `failed` or `refused`.
 - **Pages**: pass `next_cursor` back as `cursor` until it is `null`. The cursor is the time and
   id of the page's last row, so a row written meanwhile never shifts a page or shows twice.
 
@@ -522,7 +1178,9 @@ What each log shows:
 | DSO created | `dso_created` | yes | |
 | Clinic registered | `clinic_created` | yes, for its clinics | yes |
 | Clinic switched off | `clinic_disabled` | yes | yes |
-| Money sent to a clinic (a second row only if it fails) | `transfer_sent`, `transfer_failed` | yes | |
+| Clinic switched back on | `clinic_enabled` | yes | yes |
+| The shared OpenDental sending moved to another clinic's keys, or stopped with no clinic left (FumiSync) | `shared_sending_moved`, `shared_sending_stopped` | yes | |
+| Money sent to a clinic: "Sending ..." by the sender, then "... reached Harbour" or "Sending ... failed: ..." by FumiSync (our support when settled by hand); a transfer closed as not sent that arrives later | `transfer_sent`, then `transfer_completed` or `transfer_failed`; `transfer_arrived_late` | yes | |
 | Team invite sent, sent again, accepted | `invite_sent`, `invite_resent`, `invite_accepted` | DSO invites | clinic invites |
 | Wallet created | `wallet_created` | the DSO's wallet | the clinic's wallet |
 | KYC opened, refused, verified | `kyc_started`, `kyc_refused`, `kyc_verified` | the DSO's wallet | a stand-alone clinic's wallet |
@@ -533,8 +1191,7 @@ What each log shows:
 | Chair map changed | `chair_map_changed` | | yes |
 | Clinic renamed (old and new name) | `clinic_renamed` | | yes |
 | Timezone changed (old and new), or refused | `clinic_timezone_changed` | | yes |
-| New webhook secret | `webhook_secret_rotated` | | yes |
-| Old webhook secret stopped (by a person, or by FumiSync once the CRM sends the new one) | `webhook_secret_previous_stopped` | | yes |
+| New webhook secret (the old one stopped at once) | `webhook_secret_rotated` | | yes |
 | Syncing restarted after new OpenDental keys | `practice_keys_resumed` | | yes |
 | Failed changes resent to OpenDental (our team) | `changes_resent` | | yes |
 
@@ -578,8 +1235,7 @@ PUT    /clinics/{clinic_id}/settings/dental-keys         {"developer_key", "cust
 PUT    /clinics/{clinic_id}/settings/crm-connection      {"api_key", "location_id", "calendar_id"}
 PUT    /clinics/{clinic_id}/settings/chair-map           {"chair_map": {"Scheduled": [{"calendar_id", "operatories": [1, 2]}]}}
 PATCH  /clinics/{clinic_id}/settings                     {"clinic_name"?, "clinic_timezone"?}
-POST   /clinics/{clinic_id}/settings/webhook-secret      {"stop_old_now": false}
-DELETE /clinics/{clinic_id}/settings/webhook-secret/old
+POST   /clinics/{clinic_id}/settings/webhook-secret      (no body)
 ```
 
 - **Keys are never shown back.** Once saved, a key never leaves the server. The page says whether
@@ -601,9 +1257,12 @@ DELETE /clinics/{clinic_id}/settings/webhook-secret/old
   calendar ids (they are not keys); the log names what changed ("Changed the GoHighLevel
   location from A to B, calendar from C to D and key"). Saving the same values again changes
   nothing.
-- **New OpenDental keys restart a waiting line.** If OpenDental had rejected the old keys, the
-  line starts again at once (`clinic_line.resume_after_new_keys`) and the answer has
-  `"sync_restarted": true`.
+- **New dental-system keys restart a waiting line.** If the dental system had rejected the old
+  keys, the line starts again at once and the answer has `"sync_restarted": true`. The keys and
+  the restart are saved in one commit (`clinic_line.restart_after_new_keys`), and the worker is
+  woken after it: saved apart, a stop between them left the keys saved and the line waiting for
+  good (the recovery sweep skips a line waiting for keys). The clinic is read again after the
+  keys are checked, so a line that rejected the old keys during the check is restarted too.
 - **A new CRM location on another clock is still saved**, with a warning in the answer: a clinic
   moving to such a location changes both, and neither may block the other. Until the clocks
   agree, the line holds the clinic's changes (none are lost).
@@ -611,11 +1270,37 @@ DELETE /clinics/{clinic_id}/settings/webhook-secret/old
   registration; allowed when the CRM cannot say). Appointments already booked are not touched.
 - **The chair map** follows registration's rules. Changes held for a calendar with no chair go
   through at their next retry (one already in the dead queue needs `tools.sync_line replay`).
-- **A new webhook secret** is shown once, in the answer, to paste into the CRM workflow. The old
-  one keeps working for 24 hours, so webhooks are not refused while the workflow is updated; it
-  stops sooner once the CRM sends the new one (FumiSync writes that row), or at once with
-  `stop_old_now` or `DELETE .../webhook-secret/old` (it leaked). Rotating again stops the
-  secret before the old one.
+- **The webhook secret** is on the clinic's webhook setup page (`GET /webhook/{clinic_id}/webhook-config`):
+  the URL, the header name and the current secret, for the clinic's whole team, staff included.
+  Each view is in the clinic's log ("Viewed the webhook secret"); no DSO role opens it.
+- **A new webhook secret stops the old one at once** (the owner's decision of 2026-12-06): a
+  secret still accepted after it is replaced is a way in. The answer has the new secret and a
+  `message` to show with it ("The old secret has stopped working. Paste this one into your
+  GoHighLevel workflow now: until you do, appointments booked in GoHighLevel won't sync to
+  OpenDental."). Until it is pasted, the CRM's webhooks are refused (403, counted on the clinic
+  as before).
+- **The whole clinic team is told in the app** when the secret changes, staff included, no DSO
+  role, nobody emailed (the person who rotated already knows): a notification, problem
+  `webhook_secret_changed`, "Kemi made a new webhook secret on 06 Dec 14:05 (Africa/Lagos). The
+  old one has stopped working. Paste the new secret into your GoHighLevel workflow now, or
+  appointments booked in GoHighLevel won't sync to OpenDental." It is saved in the same commit as
+  the new secret, so the secret never changes without the team hearing of it. It stays open (and
+  shows on the DSO's clinic list) until the CRM sends a webhook with the new secret, which closes
+  it; rotating again closes it and tells everyone afresh (`sync_alerts.tell_team`). A webhook
+  closes it only if the secret it was let in with is still the clinic's current one, checked in
+  the statement that closes it (`sync_alerts.resolve_code_while`): one let in just before a
+  rotation does not close the notice about the newer secret, which the CRM does not have yet.
+- **Pages already open are not updated** (the owner's choice): a page opened after a rotation
+  shows the new secret; one already open shows it after a refresh. The frontend drops its own
+  cached webhook config after its rotate.
+- **A switched-off clinic's settings cannot change**, also when the DSO switches it off while the
+  dental system or CRM is being asked about new keys, a new location or a new timezone (Codex,
+  2026-12-06). "Switched on" is checked first, and again right before the save, on the clinic
+  read again and locked until the save commits (`clinic_settings._still_on`, `SELECT ... FOR
+  UPDATE`): a switch-off at that moment waits for the save. Refused, nothing is saved or logged.
+- **A webhook secret with an accent or other non-ASCII character in it is a wrong secret** (403,
+  counted on the clinic like any other), not a crash: the two secrets are compared as bytes
+  (`security/webhook_secret.py`; Codex, 2026-12-06).
 - **Every change is in the clinic's log** (category `settings`): who changed what. Keys and
   secrets never; plain settings show the old and new value ("Changed the timezone from UTC to
   America/New_York").
@@ -623,7 +1308,7 @@ DELETE /clinics/{clinic_id}/settings/webhook-secret/old
 Where the keys live: `clinic_integrations`, one row per clinic and connection (`practice`,
 `crm`), so another CRM or dental system is a new provider name and new credential names, not
 new columns (`services/clinic_connections.CREDENTIAL_NAMES`). Each credential is encrypted on
-its own; the CRM's row also holds the webhook secret and, after a rotation, the previous one.
+its own; the CRM's row also holds the webhook secret (only the current one).
 The clinic is loaded with its rows (`RegisteredClinics.integrations`, one more query per
 query), so `clinic.connection("practice")` works anywhere, also in async code.
 
@@ -631,16 +1316,27 @@ Revision `f4a100000007` creates the table and copies every clinic's encrypted ke
 they are (no encryption key needed). The old columns on `registered_clinics` stay, may be empty
 from now on, and are no longer read: the code still on Render keeps working between the
 migration and the deploy. A later migration drops them. A clinic the old code registers in that
-window has no connections: its team saves its keys on the settings page, which creates them.
-Readiness reports "upgrade required" without the table. Apply `f4a100000002` to `f4a100000007`
-in order.
+window has its keys only in the old columns, so the copy runs again once the new code is live:
+
+```
+alembic upgrade head                                 # f4a100000002 .. f4a100000008, in order
+# deploy the new code (backend and frontend together: the clinic form sends emr_type)
+python -m tools.copy_clinic_connections              # how many clinics registered in between
+python -m tools.copy_clinic_connections --apply      # copy them
+```
+
+Each copy skips clinics that already have their connection, so it can run any number of times;
+the tool runs the migration's own statements, so the two cannot drift apart. Readiness reports
+"upgrade required" without the table.
 
 `tests/test_mvc_architecture.py` fails if an `async def` never awaits or a session call
 (`commit`, `execute`, ...) is not awaited.
 
 Billing controllers share `controllers/billing/dependencies.py` (per-request ToroForge
 clients) and `controllers/billing/errors.py` (provider-error mapping); the sync-log
-streams share `controllers/sync_logs/streaming.py`.
+streams share `controllers/sync_logs/streaming.py`. A live update arrives as the SSE event
+`sync_logs_changed`, and the JSON in it has the same `type` (one constant,
+`sync_log_events.SYNC_LOGS_CHANGED`). Until 2026-12-07 the JSON said `sync_logs_chnaged`.
 
 For example, edit `app/controllers/auth/login.py` for login behavior. The old
 `auth/login.py` path aliases that same module for existing imports. Old queued
@@ -653,6 +1349,63 @@ The single continuously updated teaching document is
 `docs/FumiSync_Junior_Developer_Guide.docx`, generated from
 `docs/junior_developer_guide.md`. It includes before/after examples, decision
 tradeoffs, tests and independent debugging exercises.
+
+### Emails: sign-up codes, password reset, invites, new clinics
+
+The owner's rules (2026-12-08): **no code, no account**. A 6-digit code works once and dies after 10
+minutes (checked once the code's row is ours: a check that waited for another one of the same
+address cannot slip in late) or 5 wrong tries; one address gets at most one code email a minute and five an hour.
+Google sign-ups, and every account that existed before, count as verified.
+
+**The API never sends an email.** It saves the email in an outbox (`outbound_emails`) in the same
+commit as what it is about, then rings the worker; the worker sends it (`services/account_emails.py`)
+on its own queue (`account_emails`). The worker's queues take turns (Codex review, 2026-12-09:
+`LineWorker` is RQ's round-robin worker): after a job from one queue it serves the next one that
+has work, so a long burst of clinic changes never keeps a sign-up code waiting, and the other way
+round. On start it serves account emails first, because a person is waiting for their code. A failed delivery is tried again after 30 s, 1, 2, 5 and 15 min, then 1 and 3 h,
+until its deadline (a code's own 10 minutes, an invite's expiry; two days otherwise): an email not
+sent by then is dropped. A newer email to the same person of the same kind (a new code, a new
+invite to the same team) replaces one still waiting. Once sent, an email's content (codes,
+links) is emptied. The recovery sweep rings the worker for retries and lost rings, and removes
+sign-ups older than a day, dead codes, and emails finished 30 days ago.
+
+| Email | When | Sent to |
+| --- | --- | --- |
+| Verification code | `POST /register`, `/register/resend-code`, a login before the code was entered | The address signing up |
+| Password reset code (or, for a Google account, "use Continue with Google") | `POST /password/forgot` | The account's address |
+| Password changed | `POST /password/reset` | The account's address |
+| Invite (link to `/accept-invite?token=…&email=…`) | A DSO or clinic invite | The invited address |
+| Clinic registered (link to `/clinic/{id}/settings`) | A new clinic | Who registered it, and the DSO's owner |
+
+Every email uses one layout (`app/emails/layout.html`, the FumiSync wordmark on the site's colours)
+with a plain-text copy, and ends with "FumiSync never asks for your password, codes or card
+details". The wording lives in `app/emails/messages.py`. What people typed is escaped, and a
+person's full name may hold no link or email address (2 to 80 characters): names reach other
+people's inboxes ("{name} invited you").
+
+**Sign-up flow, for the frontend:**
+
+1. `POST /register` with `full_name` (was `username`), `email`, `password` answers **202**
+   `{message, email, code_expires_in, resend_after}`. No account exists yet: show the code screen.
+2. `POST /register/verify` with `email`, `code` and the same `password` answers **201** with the
+   login tokens and cookies, as login does. The password is asked again so that someone who signs
+   up again with the same email (and their own password) can never get the account when the real
+   owner types the code; keep it in memory from step 1.
+3. `POST /register/resend-code` with `email` (429 within a minute of the last code, with the wait).
+4. `POST /login` answers **403** "Finish signing up…" for a sign-up still waiting for its code
+   (the right password); a new code is emailed. Show the code screen.
+5. `POST /register/google`: `full_name` is optional (Google's name is used); a sign-up waiting for
+   a code with that email is dropped, since Google has proved the email.
+6. `POST /password/forgot` with `email` always answers **202** the same; `POST /password/reset`
+   with `email`, `code`, `new_password` changes it and signs out every device. Every refused reset
+   (wrong, expired or used code, too many tries, no account, an account moved to Google since)
+   answers **400** with the same words, so the answer never tells whether an email has an account
+   (Codex review, 2026-12-09). Show that message as it is.
+7. `GET /me/workspaces` returns `full_name` (was `username`).
+
+**Deploying:** revision `f4a100000009` renames `users.username` to `full_name` and adds
+`pending_signups`, `email_codes` and `outbound_emails`; apply it with the new code (the old code reads
+`username`). The worker must run, or no code arrives. Only the worker needs the SMTP key.
 
 ## Prerequisites
 
@@ -772,9 +1525,11 @@ Core groups:
 - Database: `DATABASE_USERNAME`, `DATABASE_PASSWORD`, `DATABASE_HOSTNAME`, `DATABASE_PORTNAME`, `DATABASE_NAME`
 - Auth/security: `SECRET_KEY`, `ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_DAYS`, `INVITE_TTL_HOURS`, `ENCRYPTION_KEY`, `HASH_KEY`
 - Infrastructure: `REDIS_URL`, `BACKEND_BASE_URL`
-- Alert email (optional): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `ALERT_EMAIL_FROM`, `FRONTEND_BASE_URL`
+- Email (needed for email sign-up): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM`, `EMAIL_REPLY_TO`, `ALERT_EMAILS_ENABLED`, `FRONTEND_BASE_URL`
+- OpenDental pace (optional): `OPENDENTAL_PACE_SECONDS`
 - Google auth: `GOOGLE_CLIENT_ID`
 - ToroForge/Toronet: `TOROFORGE_NETWORK`, `TOROFORGE_BASE_URL`, `TOROFORGE_CONNECTW_URL`, `TOROFORGE_DEPLOYER_URL`, `TOROFORGE_ADMIN`, `TOROFORGE_ADMINPWD`
+- FumiSync's top-up fee (optional, off until set): `FUNDING_CARD_FEE_RATE`, `FUNDING_BANK_FEE_USD`
 
 Required values:
 
@@ -801,11 +1556,16 @@ Required values:
 | `TOROFORGE_DEPLOYER_URL` | Yes | ToroForge deployer URL |
 | `TOROFORGE_ADMIN` | Yes | ToroForge admin credential |
 | `TOROFORGE_ADMINPWD` | Yes | ToroForge admin password |
-| `SMTP_HOST` | No | SMTP server for clinic alert emails (any provider). Unset: no email is sent |
+| `SMTP_HOST` | For email sign-up | SMTP server for every FumiSync email (any provider; Resend: `smtp.resend.com`). Unset: no email is sent, so nobody can finish an email sign-up. Only the worker sends email |
 | `SMTP_PORT` | No | `587` (STARTTLS, the default) or `465` (TLS) |
-| `SMTP_USERNAME`, `SMTP_PASSWORD` | No | SMTP login, if the server needs one |
-| `ALERT_EMAIL_FROM` | No | Sender address for alert emails; required for email to be sent |
-| `FRONTEND_BASE_URL` | No | App link in alert emails; defaults to `https://www.fumisync.com` |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | No | SMTP login, if the server needs one (Resend: `resend` and a sending-only API key) |
+| `EMAIL_FROM` | For email sign-up | Sender, e.g. `FumiSync <notifications@notify.fumisync.com>`; falls back to `ALERT_EMAIL_FROM` (its old name) |
+| `EMAIL_REPLY_TO` | No | Where replies go, e.g. `support@fumisync.com` |
+| `ALERT_EMAILS_ENABLED` | No | `true` to email clinic managers about sync alerts; off by default (in-app alerts are always on) |
+| `FRONTEND_BASE_URL` | No | The app's address in emails (invite links, settings links); defaults to `https://www.fumisync.com` |
+| `FUNDING_CARD_FEE_RATE` | No | FumiSync's fee on a card top-up, as a fraction of the amount: `0.003` is 0.3%. Defaults to `0` (no fee). See "FumiSync's fee on a top-up" |
+| `FUNDING_BANK_FEE_USD` | No | FumiSync's flat fee on a USD bank-transfer top-up, in dollars: `1.00`. Defaults to `0` (no fee) |
+| `OPENDENTAL_PACE_SECONDS` | No | Seconds between two calls to one OpenDental database, across every FumiSync process; defaults to `1` (OpenDental's limit; `0.5` with its Enterprise plan). `0` is for the tests only |
 
 ## ToroForge / Toronet Usage
 
@@ -848,10 +1608,136 @@ POST /toroforge/dsos/{dso_id}/wallet
 POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet
 POST /toroforge/wallets/{wallet_id}/kyc
 GET  /toroforge/wallets/{wallet_id}/kyc-status
+GET  /toroforge/wallets/{wallet_id}/funding/fee?amount=1000&payment_type=card
 POST /toroforge/wallets/{wallet_id}/funding
 POST /toroforge/wallets/{wallet_id}/funding/{payment_transaction_id}/verify-deposit
 POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet-transfer
 ```
+
+### FumiSync's fee on a top-up
+
+Adding money to a wallet (a "top-up") costs the customer a small FumiSync fee on top of the
+amount (owner, 2026-12-09). The wallet receives the full amount; the fee is ours. Moving money
+between wallets (a DSO to its clinic) has no fee.
+
+| Paid by | Fee | Setting |
+| --- | --- | --- |
+| Card | 0.3% of the amount ($3 on $1,000) | `FUNDING_CARD_FEE_RATE=0.003` |
+| Bank transfer | $1 flat, USD wallets only | `FUNDING_BANK_FEE_USD=1.00` |
+
+Both settings are `0` (no fee) until set. Wire is not offered.
+
+**How it is collected.** ToroForge's `paymentinitialize` takes a `commissionrate` from 0 to 1:
+"the commission the merchant wants to have on this transaction", added to what the customer
+pays. A card top-up sends the card rate as it is. The field only takes a percentage, so a bank
+top-up sends the rate that comes to $1 for that amount ($1 on $500 is `0.002`), rounded up at
+ten decimals so ToroForge's amount × rate never falls a cent short. A bank top-up must be more
+than its $1 fee. The code is `app/services/billing/funding_fees.py`.
+
+**What the customer sees first.** `GET /toroforge/wallets/{wallet_id}/funding/fee` (same access
+as starting a top-up) answers the amount that reaches the wallet and our fee:
+
+```json
+{
+  "payment_type": "card",
+  "currency": "USD",
+  "amount_minor": 100000,
+  "fee_minor": 300,
+  "amount_display": "$1,000",
+  "fee_display": "$3"
+}
+```
+
+There is **no total**, on purpose. ToroForge adds its own processing fee on its payment page
+(we send `feetype` 0, "the customer is charged the fee as a service charge") and does not say
+how much beforehand, so any total we showed would not match what the customer pays. The page
+should say so: "The payment provider's processing fee is added on the payment page."
+
+**What is kept.** Each top-up saves its fee (`payment_transactions.fee_minor`, migration
+`f4a100000015`; older rows read 0) and the rate sent (`details.commission_rate`). Starting a
+top-up answers `fee_minor` too, and the `funding_started` audit row ends ", plus a 3.00 USD fee".
+
+**Finding the payment afterwards.** ToroForge's docs do not say whether a payment record's
+`TX_Amount` is the amount or the amount with our commission. Confirming a deposit (and the
+worker's check on an unfinished top-up) accepts either, and only the amount is credited.
+
+**Before switching it on**, do one real $1 card top-up and one real $3 bank top-up with the fees
+set, and check: where the commission lands, what `TX_Amount` shows, how ToroForge rounds, and
+whether the bank instructions include our $1.
+
+### A top-up's receipt
+
+When a top-up succeeds (its deposit is confirmed and the wallet credited), FumiSync tells people
+about it (owner, 2026-12-10). The code is `app/services/billing/funding_receipts.py`.
+
+| Who | What they get |
+| --- | --- |
+| Whoever started the top-up | An email receipt (`funding_receipt`), with the same receipt attached as a PDF |
+| Everyone else who can see the wallet | A bell notice, kind `wallet_topped_up`: "The DSO's wallet was topped up with $500.00 by Tola Adeyemi." |
+
+- **"Can see the wallet"** follows `security/wallet_access.py`. For the DSO's own wallet, that
+  is the DSO's team. For a stand-alone clinic's wallet, it is that clinic's team.
+- **Only the person who paid gets the email.** Someone else may confirm the deposit; the
+  receipt still goes to whoever started the top-up (`payment_transactions.started_by_user_id`).
+- **A failed top-up sends nothing.**
+
+**What the receipt shows.**
+- The total paid, made of three parts:
+  - the amount added to the wallet;
+  - FumiSync's fee;
+  - ToroForge's processing fee, which the customer paid on ToroForge's payment page.
+- The receipt number, which is the payment's own id.
+- The date paid, the payment method, who paid, and which wallet was paid into.
+- The wallet's balance after the top-up, and ToroForge's reference.
+
+There is no company registration number, as the owner asked. Times are in the clinic's own time
+zone. A DSO has no time zone, so its receipts use UTC.
+
+**Where the processing fee comes from.** ToroForge's payment record reports its fee (`TX_Fee`).
+It is saved on the payment as `payment_transactions.provider_fee_minor` (migration
+`f4a100000017`), so the accounts can find it. When the record has no fee, the receipt says
+"Not reported", and its total is labelled "Total, without the processing fee". **Check this in
+the real $1 card test:** look at what `TX_Fee` holds.
+
+**How it is sent.**
+- The receipt and the notices are saved in the same transaction that credits the wallet.
+- They are saved under a savepoint, so a failure in them is logged and never stops the credit.
+- A deposit confirmed twice is credited once, so people are told once.
+- The worker builds the PDF and sends the email; the API never sends email.
+- If the PDF cannot be built, the email still goes without it, because the email itself is a
+  full receipt.
+
+**How the PDF is made.** It is one A4 page in the app's colours. The text is Inter, cut down to
+the Latin letters, and its license is in `app/emails/fonts/OFL.txt`. The libraries are fpdf2,
+with uharfbuzz for text shaping, so Yoruba names print with their tone marks over the right
+letters (Ọlọ́ṣẹ). Characters the font lacks, such as emoji, are left out.
+
+**What the frontend must do.** The bell has a new kind, `wallet_topped_up`. A notice about the
+DSO's own wallet has `dso_id` set and `clinic_id` and `clinic_name` null: link it to the DSO's
+wallet. A notice about a stand-alone clinic's wallet has `clinic_id` set.
+
+### Money from the DSO, in the clinic's bell
+
+When money the DSO sends reaches one of its clinics, everyone on that clinic's team gets a notice
+in the bell (owner, 2026-12-10): "Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet." The
+person who sent it is skipped if they are on the clinic's team. There is no email. The code is
+`app/services/billing/transfer_notices.py`.
+
+- **Told when the money lands, never when it is sent.** If ToroForge does not confirm a
+  transfer at once, the transfer waits and may still fail. A team told at sending would count
+  money that never came. So the notice is written where the clinic's wallet is credited:
+  - ToroForge confirmed the transfer at once;
+  - the worker, or our team, confirmed it later;
+  - it was marked not sent, then found made after all.
+- **A transfer that fails tells the clinic nothing.**
+- **Each transfer is credited once, so the team is told once.**
+- **It never stops the credit.** As with receipts, the notices are saved with the credit under a
+  savepoint, and a failure in them is only logged.
+
+The notice uses the same kind as a top-up's notice, `wallet_topped_up` ("money came into a
+wallet you can see"), with `clinic_id` set. The bell already links that kind to the clinic's
+wallet, so the frontend needs no change. The DSO's own team still hears about a slow transfer
+through `transfer_update`, as before.
 
 ### Wallet passwords: custodial
 
@@ -1047,7 +1933,8 @@ Example response:
     "result": true,
     "TX_ID": "TORO_TX_123"
   },
-  "amount_minor": 10000
+  "amount_minor": 10000,
+  "fee_minor": 30
 }
 ```
 
@@ -1117,6 +2004,11 @@ Example response:
 }
 ```
 
+When ToroForge does not answer, the same request answers **202** with `"status": "pending"`
+and a `message` saying it is being confirmed; the worker settles it from Toronet and the DSO is
+told (see "A transfer ToroForge does not answer"). Another transfer to the same clinic meanwhile
+answers 409 with the reason; other clinics are not affected.
+
 9. Inspect wallet center and ledger records:
 
 ```http
@@ -1151,6 +2043,14 @@ https://fumisync-project.vercel.app/
 ## Security Notes
 
 - Never commit real `.env` files or production secrets.
+- **Rate limits** (`infrastructure/middleware.py`): 100 requests a minute per bucket. A signed-in
+  person has their own bucket; anyone else, their IP's. Health checks (`/`, `/health/...`) have
+  their own per IP, and each webhook feed (a clinic's CRM, a clinic's dental system, a DSO's
+  shared database) its own per sender IP (Codex review #4, 2026-12-09): clinics sharing an IP
+  never hold up each other's changes, a busy clinic never makes the API look down, and someone who
+  learns a webhook address cannot fill its bucket from elsewhere.
+- The CSRF check compares the cookie and header as bytes, so a token with other characters is
+  refused (403), not a crash.
 - Rotate any secret that has ever been pushed to a public repository.
 - Use separate ToroForge credentials for local, staging, and production environments.
 - Use HTTPS-only deployments for cookie-based authentication.
@@ -1191,7 +2091,25 @@ python -B -m unittest discover -s tests -v
 
 The tests install dummy settings in their process and mock/guard service boundaries;
 they do not execute migrations or real provider transactions. On macOS/Linux, use
-`.venv/bin/python` explicitly if the environment is not activated.
+`.venv/bin/python` explicitly if the environment is not activated. Install
+`requirements-dev.txt` (the app's requirements plus `fakeredis[lua]`): without it, the pace's
+Redis rules are skipped.
+
+A few things only the real services can prove: the lock that lets one process at a time set up a
+dental system's sending (a PostgreSQL advisory lock, checked directly and through a transaction
+pooler, as production reaches Supabase), the OpenDental pace in a real Redis, across two
+processes, and migration `f4a100000012` run by Alembic up and back down (in a schema of its own,
+dropped after). `tests/test_real_services.py` runs them against throwaway local containers (never
+Supabase or Render), and is skipped without them:
+
+```bash
+docker compose -f docker-compose.test.yml up -d --wait
+FUMISYNC_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:55432/fumisync_test \
+FUMISYNC_TEST_POOLER_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:56432/fumisync_test \
+FUMISYNC_TEST_REDIS_URL=redis://127.0.0.1:56379/0 \
+.venv/bin/python -m unittest discover -s tests -p test_real_services.py
+docker compose -f docker-compose.test.yml down
+```
 
 ## Deployment Notes
 

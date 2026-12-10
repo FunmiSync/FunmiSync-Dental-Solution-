@@ -1,4 +1,5 @@
-"""A clinic's settings page: its keys, its chair map, its webhook secret, its name and timezone.
+"""A clinic's settings page: its keys, its chair map, its webhook secret, its name and timezone,
+and the computer that sends its dental system's changes.
 
 The clinic's whole team sees the page; its admins and managers change it (the controller
 checks: rbac.require_clinic_manage). No DSO role opens it: the DSO runs the business, the
@@ -10,12 +11,22 @@ says they were not checked: a wrong key then only holds the clinic's changes, as
 have before. Saved keys never leave the server again: the page shows who changed them and
 when, nothing of the key.
 
-New OpenDental keys restart a line that was waiting for them (clinic_line.resume_after_new_keys).
+New keys start again a first load that was waiting for them (services.first_load): it tests them,
+then copies the clinic's coming appointments. Saved in the same commit as the keys.
+
+New keys for the clinic's dental system restart a line that was waiting for them, in the same commit
+(clinic_line.restart_after_new_keys). If the dental system sends its changes to FumiSync, what the
+old keys set up is stopped and set up again with the new ones: the old keys are kept for that in
+the same commit too (practice_changes.keys_replaced), so a dental system down at that moment
+still has it stopped later, by the worker's sweep.
 
 The timezone can only be changed to the clock the CRM location keeps (as at registration):
 otherwise every appointment would be booked hours off. A new CRM location is saved even when
 its clock differs, so a clinic moving to a location on another clock can change both; the
 answer warns, and the line holds the clinic's changes until the two agree.
+
+A clinic whose DSO shares one dental-system database has no computer of its own: the page shows
+the DSO's sending (shared_practice_changes), and the computer is changed on the DSO's settings.
 
 Every change, and every key a provider refused, goes in the clinic's audit log (category
 settings) as who changed what. Never a key or a secret; plain settings show old and new.
@@ -36,23 +47,23 @@ from app.domain.errors import CredentialsRejected, IntegrationError, NotFound as
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
 from app.infrastructure.cache.sync_log_cache import invalidate_hot_sync_log_cache
 from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_scope
+from app.infrastructure import line_queue
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
-from app.integrations.crm.registry import crm_adapter_for
-from app.integrations.practice.registry import practice_system_for, practice_system_name
+from app.integrations.crm.registry import crm_adapter_for, crm_name
+from app.integrations.practice.registry import practice_keys, practice_provider, practice_system_for, practice_system_name
 from app.models.entities import ClinicIntegrations, RegisteredClinics, Users
 from app.security.encryption import encrypt_secret
 from app.security.webhook_secret import WEBHOOK_SECRET_HEADER
-from app.services import crm_clock
+from app.services import crm_clock, first_load, practice_changes, shared_practice_changes, sync_alerts
 from app.services.audit_logs import person, record_event
 from app.services.clinic_connections import (
-    CRM, PRACTICE, PREVIOUS_SECRET_WORKS, connection_for, credential, encrypted, is_complete,
-    new_webhook_secret, previous_secret_works,
+    CRM, PRACTICE, connection_for, credential, encrypted, is_complete, new_webhook_secret,
 )
 from app.services.clinic_health import KEYS_REJECTED
-from app.services.clinic_line import resume_after_new_keys
+from app.services.clinic_line import restart_after_new_keys
 from app.services.clinic_time import format_local, is_timezone, same_clock
-from app.services.crm_webhook_service import webhook_url
-from app.services.errors import Conflict, InvalidRequest, PermissionDenied
+from app.services.crm_webhook_service import WEBHOOK_SECRET_CHANGED, webhook_url
+from app.services.errors import Conflict, InvalidRequest, NotFound, PermissionDenied
 
 logger = logging.getLogger(__name__)
 
@@ -65,21 +76,28 @@ def _now() -> datetime:
 
 # ------------------------------------------------------------------ the page
 
+async def _changes_status(db, clinic: RegisteredClinics) -> dict:
+    """The clinic's own sending, or its DSO's when the DSO shares one database."""
+    if not await practice_changes.shares_database(db, clinic):
+        return practice_changes.changes_status(clinic)
+    return shared_practice_changes.clinic_changes_status(clinic, await shared_practice_changes.feed_of(db, clinic.dso_id))
+
+
 async def settings_page(db, clinic: RegisteredClinics, *, can_edit: bool) -> dict:
     practice, crm = clinic.connection(PRACTICE), clinic.connection(CRM)
     adapter = crm_adapter_for(clinic.crm_type)
-    old_works = crm is not None and previous_secret_works(crm, _now())
     return {
         "clinic_id": clinic.id,
         "clinic_name": clinic.clinic_name,
         "clinic_timezone": clinic.clinic_timezone,
         "can_edit": can_edit,
         "dental_system": {
-            "provider": practice.provider if practice else "opendental",
+            "provider": practice_provider(clinic),
             "name": practice_system_name(clinic),
             "keys_saved": is_complete(practice),
             "keys_changed_at": practice.keys_changed_at if practice else None,
             "keys_changed_by": await _who(db, practice.keys_changed_by if practice else None),
+            "changes": await _changes_status(db, clinic),
         },
         "crm": {
             "provider": crm.provider if crm else (clinic.crm_type or "").lower(),
@@ -92,9 +110,9 @@ async def settings_page(db, clinic: RegisteredClinics, *, can_edit: bool) -> dic
             "webhook_url": webhook_url(clinic),
             "webhook_secret_changed_at": crm.secret_changed_at if crm else None,
             "webhook_secret_changed_by": await _who(db, crm.secret_changed_by if crm else None),
-            "old_webhook_secret_works_until": crm.previous_secret_until if old_works else None,
         },
         "chair_map": clinic.operatory_calendar_map or {},
+        "first_load": await first_load.status(db, clinic),
     }
 
 
@@ -104,7 +122,7 @@ async def _who(db, user_id: UUID | None) -> dict | None:
     if user_id is None:
         return None
     user = await db.get(Users, user_id)
-    return {"name": user.username, "email": user.email} if user is not None else None
+    return {"name": user.full_name, "email": user.email} if user is not None else None
 
 
 # ------------------------------------------------------------------ keys
@@ -127,19 +145,36 @@ async def change_dental_keys(db, clinic: RegisteredClinics, *, developer_key: st
         _unchecked(clinic, system, exc)
         checked = False
 
+    # Read again: the line may have rejected the old keys while the new ones were being checked,
+    # and the DSO may have switched the clinic off.
+    clinic = await _still_on(db, clinic)
+    old_keys = practice_keys(clinic)  # read locked: keys another manager saved meanwhile are the old ones
     connection = connection_for(clinic, PRACTICE)
     connection.credentials = encrypted(keys)
     _keys_changed(connection, by)
+    await practice_changes.keys_replaced(db, clinic, old_keys=old_keys)  # in the same commit as the keys
+    start_again = await first_load.keys_saved(db, clinic)  # a first load waiting for keys: tested again
     record_event(db, by=who, action="practice_keys_changed", category="settings",
                  summary=f"Changed the {system} keys" + ("" if checked else f" ({system} could not check them)"),
                  clinic_id=clinic.id, entity_type="clinic", entity_id=clinic.id)
-    waiting = clinic.od_health_status == KEYS_REJECTED  # read before the commit below
-    await db.commit()
+    waiting = clinic.od_health_status == KEYS_REJECTED
     if waiting:
         # Unchecked keys restart it too: the line's next event is the check, and wrong keys
         # only start its key checks again. Not restarting would leave it waiting for good.
-        await resume_after_new_keys(db, clinic.id, by=who)
+        # In the same commit as the keys: saved apart, a stop between them left the keys saved
+        # and the line waiting for good (the recovery sweep skips a line waiting for keys).
+        restart_after_new_keys(db, clinic, by=who)
+    await db.commit()
+    if waiting:
+        await line_queue.wake_clinic(clinic.id)
+    if start_again:
+        await line_queue.ring_first_load(clinic.id)
     await _pages_changed(clinic)
+    try:
+        await practice_changes.after_new_keys(db, clinic.id)
+    except Exception:  # saved with the keys: the stop owed, and the sending due at the next sweep
+        await db.rollback()
+        logger.exception("Could not move the dental system's changes to the new keys", extra={"clinic_id": str(clinic.id)})
     message = (f"{system} accepted the keys." if checked else
                f"Saved, but {system} could not be asked to check the keys. If they are wrong, the clinic's "
                "changes are held and an alert says so.")
@@ -182,6 +217,7 @@ async def change_crm_connection(db, clinic: RegisteredClinics, *, api_key: str, 
         checked = await _calendar_is_the_locations(adapter, clinic, refuse, api_key=api_key, location_id=location_id,
                                                    calendar_id=calendar_id)
 
+    clinic = await _still_on(db, clinic)
     connection = connection_for(clinic, CRM)
     old_location, old_calendar = connection.account_ref, credential(connection, "calendar_id")
     changed = []
@@ -192,6 +228,11 @@ async def change_crm_connection(db, clinic: RegisteredClinics, *, api_key: str, 
     if credential(connection, "api_key") != api_key:
         changed.append("key")
     if not changed:
+        # The same key, location and calendar, saved again once set right in the CRM itself: a
+        # first load waiting for them is tested again.
+        if checked and await first_load.keys_saved(db, clinic):
+            await db.commit()
+            await line_queue.ring_first_load(clinic.id)
         return {"checked": checked, "message": "Nothing changed."}
 
     connection.credentials = {**(connection.credentials or {}),
@@ -200,11 +241,14 @@ async def change_crm_connection(db, clinic: RegisteredClinics, *, api_key: str, 
     if not connection.webhook_secret:
         connection.webhook_secret = encrypt_secret(new_webhook_secret())
     _keys_changed(connection, by)
+    start_again = await first_load.keys_saved(db, clinic)
     what = changed[0] if len(changed) == 1 else ", ".join(changed[:-1]) + " and " + changed[-1]
     record_event(db, by=who, action="crm_connection_changed", category="settings",
                  summary=f"Changed the {crm} {what}" + ("" if checked else f" ({crm} could not check it)"),
                  target=location_id, clinic_id=clinic.id, entity_type="clinic", entity_id=clinic.id)
     await db.commit()
+    if start_again:
+        await line_queue.ring_first_load(clinic.id)
     await _pages_changed(clinic)
 
     message = (f"{crm} accepted the key, location {location_id} and calendar {calendar_id}." if checked else
@@ -271,6 +315,59 @@ async def change_chair_map(db, clinic: RegisteredClinics, *, chair_map: dict, by
     await _pages_changed(clinic)
 
 
+# ------------------------------------------------------------------ the dental system's changes
+
+async def change_computer_name(db, clinic: RegisteredClinics, *, computer_name: str | None, by: Users) -> dict:
+    """The computer that sends the dental system's changes to FumiSync (OpenDental: the server
+    running its API Service), typed by the clinic (owner, 2026-12-08). FumiSync tells the system
+    to send them from it once the clinic's first load is finished; saving the same name again
+    asks again. None removes it, and the system stops sending."""
+    _must_be_on(clinic)
+    system = practice_system_name(clinic)
+    if await practice_changes.shares_database(db, clinic):
+        raise InvalidRequest(f"Your DSO's clinics share one {system} database: the DSO's owner sets the computer "
+                             "that sends its changes, on the DSO's settings.")
+    clinic = await _still_on(db, clinic)
+    practice = connection_for(clinic, PRACTICE)
+    old, was_connected = practice.computer_name, practice.changes_connected_at is not None
+    if computer_name != old:
+        practice.computer_name = computer_name
+        practice.changes_check_at = None
+        if computer_name is None:
+            summary = f"Removed the computer that sends {system}'s changes ({old})"
+            await practice_changes.computer_removed(db, clinic)  # a stop owed, saved with the removal
+        elif old is None:
+            summary = f"Set the computer that sends {system}'s changes to {computer_name}"
+        else:
+            summary = f"Changed the computer that sends {system}'s changes from {old} to {computer_name}"
+        record_event(db, by=person(by), action="practice_computer_changed", category="settings", summary=summary,
+                     target=computer_name or old, clinic_id=clinic.id, entity_type="clinic", entity_id=clinic.id)
+    await db.commit()
+
+    if computer_name is None:
+        if old is not None and not await practice_changes.after_computer_removed(db, clinic.id,
+                                                                                 was_connected=was_connected):
+            return {"connected": False, "message": f"Removed. {system} could not be reached to stop sending its "
+                                                   "changes: FumiSync stops them within the hour."}
+        return {"connected": False, "message": f"Removed. {system} does not send its changes to FumiSync."}
+    outcome = await practice_changes.connect(db, clinic.id)
+    if outcome is None:
+        message = (f"Saved. {system} starts sending its appointment changes to FumiSync once the clinic's first "
+                   "load is finished.")
+    elif outcome.connected is None and outcome.busy:
+        message = f"Saved, but {system} is busy right now. FumiSync tries again within minutes."
+    elif outcome.connected is None:
+        message = f"Saved, but {system} could not be reached. FumiSync tries again within the hour."
+    elif not outcome.connected:
+        message = f"Saved, but {outcome.problem}"
+    elif outcome.problem:
+        message = f"Saved. {outcome.problem}"
+    else:
+        message = (f"Saved. {system} now sends its appointment changes to FumiSync from {computer_name}. Change any "
+                   f"appointment in {system} to check: this page then shows when the change arrived.")
+    return {"connected": bool(outcome and outcome.connected), "message": message}
+
+
 # ------------------------------------------------------------------ name and timezone
 
 async def change_clinic_details(db, clinic: RegisteredClinics, *, by: Users, clinic_name: str | None = None,
@@ -288,6 +385,7 @@ async def change_clinic_details(db, clinic: RegisteredClinics, *, by: Users, cli
     if moved:
         await _check_crm_clock(db, clinic, clinic_timezone, who)
 
+    clinic = await _still_on(db, clinic)
     old_name, old_timezone = clinic.clinic_name, clinic.clinic_timezone
     if renamed:
         clinic.clinic_name = clinic_name
@@ -332,44 +430,32 @@ async def _check_crm_clock(db, clinic: RegisteredClinics, clinic_timezone: str, 
 
 # ------------------------------------------------------------------ webhook secret
 
-async def rotate_webhook_secret(db, clinic: RegisteredClinics, *, stop_old_now: bool, by: Users) -> dict:
-    """A new webhook secret, shown once here for pasting into the CRM workflow. The old one
-    works for PREVIOUS_SECRET_WORKS more, or until the CRM first sends the new one; with
-    stop_old_now (it leaked) it stops at once. A secret older than the old one stops now."""
+async def rotate_webhook_secret(db, clinic: RegisteredClinics, *, by: Users) -> dict:
+    """A new webhook secret, to paste into the CRM workflow (the webhook setup page shows it
+    too). The old one stops at once: a secret still accepted after it is replaced is a way in
+    (the owner's decision of 2026-12-06). Until the new one is pasted, the CRM's webhooks are
+    refused, so the whole team is told in the app, in the same commit as the new secret: the
+    secret never changes without the team hearing of it. The notice closes once the CRM sends
+    the new secret (crm_webhook_service.secret_accepted)."""
     _must_be_on(clinic)
     connection = connection_for(clinic, CRM)
     now, secret = _now(), new_webhook_secret()
-    keep_old = not stop_old_now and bool(connection.webhook_secret)
-    until = now + PREVIOUS_SECRET_WORKS if keep_old else None
-    connection.previous_webhook_secret = connection.webhook_secret if keep_old else None
-    connection.previous_secret_until = until
     connection.webhook_secret = encrypt_secret(secret)
     connection.secret_changed_at = now
     connection.secret_changed_by = by.id
-    summary = (f"Made a new webhook secret; the old one works until {format_local(until, clinic.clinic_timezone)}"
-               if keep_old else "Made a new webhook secret and stopped the old one at once")
-    record_event(db, by=person(by), action="webhook_secret_rotated", category="settings", summary=summary,
-                 clinic_id=clinic.id, entity_type="clinic", entity_id=clinic.id)
+    crm, system = crm_name(clinic.crm_type), practice_system_name(clinic)
+    record_event(db, by=person(by), action="webhook_secret_rotated", category="settings",
+                 summary="Made a new webhook secret; the old one stopped working", clinic_id=clinic.id,
+                 entity_type="clinic", entity_id=clinic.id)
+    await sync_alerts.tell_team(db, clinic, code=WEBHOOK_SECRET_CHANGED, message=(
+        f"{by.full_name} made a new webhook secret on {format_local(now, clinic.clinic_timezone)}. The old one has "
+        f"stopped working. Paste the new secret into your {crm} workflow now, or appointments booked in {crm} "
+        f"won't sync to {system}."))
     await db.commit()
-    await _pages_changed(clinic)
+    await _pages_changed(clinic)  # the DSO's clinic list shows the open notice
     return {"webhook_url": webhook_url(clinic), "header_name": WEBHOOK_SECRET_HEADER, "header_value": secret,
-            "old_secret_works_until": until}
-
-
-async def stop_old_webhook_secret(db, clinic: RegisteredClinics, *, by: Users) -> dict:
-    """The old secret, still working after a rotation, stops now (it leaked, say)."""
-    _must_be_on(clinic)
-    connection = clinic.connection(CRM)
-    if connection is None or not previous_secret_works(connection, _now()):
-        return {"stopped": False}
-    connection.previous_webhook_secret = None
-    connection.previous_secret_until = None
-    record_event(db, by=person(by), action="webhook_secret_previous_stopped", category="settings",
-                 summary="Stopped the old webhook secret", clinic_id=clinic.id, entity_type="clinic",
-                 entity_id=clinic.id)
-    await db.commit()
-    await _pages_changed(clinic)
-    return {"stopped": True}
+            "message": f"The old secret has stopped working. Paste this one into your {crm} workflow now: until "
+                       f"you do, appointments booked in {crm} won't sync to {system}."}
 
 
 # ------------------------------------------------------------------ shared
@@ -377,6 +463,19 @@ async def stop_old_webhook_secret(db, clinic: RegisteredClinics, *, by: Users) -
 def _must_be_on(clinic: RegisteredClinics) -> None:
     if clinic.is_disabled:
         raise PermissionDenied("This clinic is switched off. Ask your DSO to switch it on before changing its settings.")
+
+
+async def _still_on(db, clinic: RegisteredClinics) -> RegisteredClinics:
+    """The clinic read again right before a save, and locked until that save commits (SELECT ...
+    FOR UPDATE), refused if it was switched off meanwhile. "Switched on" is first checked before
+    the provider is asked, and the transaction ends while it is asked: a DSO switching the clinic
+    off then would not stop the save without this second look. With the lock, a switch-off that
+    comes now waits for the save to finish."""
+    fresh = await db.get(RegisteredClinics, clinic.id, populate_existing=True, with_for_update=True)
+    if fresh is None:
+        raise NotFound("Clinic not found")
+    _must_be_on(fresh)
+    return fresh
 
 
 async def _pages_changed(clinic: RegisteredClinics, *, shown_everywhere: bool = False) -> None:

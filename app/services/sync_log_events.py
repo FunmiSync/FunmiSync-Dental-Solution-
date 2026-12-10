@@ -12,6 +12,10 @@ from app.models.entities import RegisteredClinics
 
 logger = logging.getLogger(__name__)
 
+# The live update's name: the SSE event's name (controllers/sync_logs/streaming.py) and the
+# "type" inside it, so a page may check either. One name, written once.
+SYNC_LOGS_CHANGED = "sync_logs_changed"
+
 
 def dso_sync_logs_channel(dso_id: UUID) -> str:
     return f"sync_logs:dso:{dso_id}"
@@ -35,7 +39,7 @@ async def publish_sync_log_changed(
         return
 
     payload = json.dumps({
-        "type": "sync_logs_chnaged",
+        "type": SYNC_LOGS_CHANGED,
         "clinic_id": str(clinic_id),
         "sync_log_id": str(sync_log_id),
         "dso_id": str(clinic.dso_id) if clinic.dso_id else None

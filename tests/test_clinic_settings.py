@@ -3,12 +3,14 @@
 1. On the page: the dental system's keys, the CRM key and location, the chair map, the
    webhook secret, the clinic's name and timezone.
 2. Keys live in clinic_integrations, one row per connection.
-3. The clinic's admins and managers change them; its whole team sees the page; no DSO role.
+3. The clinic's admins and managers change them; its whole team sees the page and, since
+   2026-12-06, the webhook secret itself; no DSO role.
 4. Keys are checked first: refused keys are not saved; keys are saved unchecked when the
    provider cannot answer. New OpenDental keys restart a line waiting for them.
 5. Saved keys are never shown: only who changed them and when.
-6. A rotated webhook secret: the old one works 24 hours, or until the CRM sends the new one;
-   "stop it now" ends it at once.
+6. A rotated webhook secret: the old one stops at once (the owner's decision of 2026-12-06,
+   replacing the 24 hours), and the whole team is told in the app to paste the new one into
+   the CRM; the notice closes once the CRM sends it.
 7. The timezone can change, but only to the clock the CRM location keeps.
 8. Every change is in the clinic's log as who changed what: never a key; plain settings old -> new.
 """
@@ -25,8 +27,9 @@ configure_test_environment()
 
 from fastapi import HTTPException
 from pydantic import ValidationError
-from sqlalchemy import select
+from sqlalchemy import select, update
 
+from app.controllers.webhooks import webhook_config as webhook_config_routes
 from app.controllers.workspaces import clinic_settings as routes
 from app.domain.errors import CredentialsRejected
 from app.infrastructure import line_queue
@@ -34,12 +37,14 @@ from app.integrations.crm.ghl.adapter import GhlCrm
 from app.integrations.crm.ghl.client import GhlAuthError, GhlNotFoundError, GhlNotReachedError, GhlRequestError
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from app.integrations.practice.opendental.client import OpenDentalAuthError, OpenDentalUnavailableError, openDentalApi
-from app.models.entities import Audit_logs, ClinicIntegrations, RegisteredClinics
-from app.schemas.api import (chair_map_in, clinic_details_in, crm_connection_in, dental_keys_in,
-                             webhook_secret_rotate_in)
+from app.models.entities import (
+    AlertEmail, Audit_logs, ClinicFirstLoad, ClinicIntegrations, RegisteredClinics, SyncAlert, UserNotification,
+)
+from app.schemas.api import chair_map_in, clinic_details_in, clinic_settings_out, crm_connection_in, dental_keys_in
 from app.security.encryption import decode_json_secret, decode_secret, encrypt_secret
-from app.services import clinic_line, clinic_settings, crm_webhook_service
-from app.services.clinic_connections import webhook_secrets_now
+from app.services import clinic_line, clinic_settings, crm_webhook_service, notification_service, sync_alerts
+from app.services.clinic_time import format_local
+from app.services.crm_webhook_service import WEBHOOK_SECRET_CHANGED
 from app.services.clinic_health import KEY_CHECKS, KEYS_REJECTED
 from app.services.dso_clinic_page_service import has_invalid_clinic_config
 from app.services.errors import Conflict, InvalidRequest, PermissionDenied
@@ -106,9 +111,8 @@ class SettingsTestCase(ClinicTeamTestCase):
         await routes.change_clinic_details((clinic or self.harbour).id, clinic_details_in(**details),
                                            current_user=user or self.kemi, db=self.db)
 
-    async def rotate(self, stop_old_now=False):
-        return await routes.rotate_webhook_secret(self.harbour.id, webhook_secret_rotate_in(stop_old_now=stop_old_now),
-                                                  current_user=self.kemi, db=self.db)
+    async def rotate(self, user=None):
+        return await routes.rotate_webhook_secret(self.harbour.id, current_user=user or self.kemi, db=self.db)
 
 
 class WhoSeesAndChangesSettingsTests(SettingsTestCase):
@@ -120,21 +124,91 @@ class WhoSeesAndChangesSettingsTests(SettingsTestCase):
         self.assertEqual(refused.exception.status_code, 403)
         self.check_keys.assert_not_awaited()
 
+    async def test_the_whole_team_sees_the_webhook_secret_and_only_admins_and_managers_rotate_it(self):
+        # The owner's decision of 2026-12-06: every member may open the webhook setup page,
+        # secret included; each view is still in the clinic's log.
+        secret = decode_secret(self.connection("crm").webhook_secret)
+        config = await self.webhook_config(self.sade)
+        self.assertEqual(config["header_value"], secret)
+        self.assertEqual(await self.log(), [("sade", "Viewed the webhook secret", "success")])
+        with self.assertRaises(HTTPException) as refused:
+            await self.rotate_as(self.sade)
+        self.assertEqual(refused.exception.status_code, 403)
+        self.assertEqual(decode_secret(self.connection("crm").webhook_secret), secret)
+
     async def test_the_dso_owner_neither_sees_nor_changes_a_clinics_settings(self):
-        for attempt in (self.page(self.tola), self.save_dental_keys(user=self.tola), self.rotate_as(self.tola)):
+        for attempt in (self.page(self.tola), self.save_dental_keys(user=self.tola), self.rotate_as(self.tola),
+                        self.webhook_config(self.tola)):
             with self.subTest(), self.assertRaises(HTTPException) as refused:
                 await attempt
             self.assertEqual(refused.exception.status_code, 403)
 
+    async def webhook_config(self, user):
+        return await webhook_config_routes.get_clinic_webhook_config(self.harbour.id, current_user=user, db=self.db)
+
     async def rotate_as(self, user):
-        return await routes.rotate_webhook_secret(self.harbour.id, webhook_secret_rotate_in(), current_user=user, db=self.db)
+        return await self.rotate(user)
 
     async def test_a_switched_off_clinics_settings_cannot_change(self):
         self.harbour.is_disabled = True
         await self.db.commit()
+        secret = self.connection("crm").webhook_secret
+        for attempt in (self.save_dental_keys(), self.rotate()):
+            with self.subTest(), self.assertRaises(PermissionDenied):
+                await attempt
+        self.check_keys.assert_not_awaited()
+        self.assertEqual(self.connection("crm").webhook_secret, secret)
+
+
+class SwitchedOffWhileTheProviderIsAskedTests(SettingsTestCase):
+    """Codex, 2026-12-06: "switched on?" was checked before the provider was asked, and not again
+    before saving, so a clinic the DSO switched off meanwhile still got the change. Now the clinic
+    is read again, locked until the save commits, and checked again."""
+
+    async def switch_off(self, **_):
+        # The DSO, in another request, while the provider is being asked.
+        await self.db.execute(update(RegisteredClinics).where(RegisteredClinics.id == self.harbour.id)
+                              .values(is_disabled=True).execution_options(synchronize_session=False))
+        await self.db.commit()
+        return "UTC"
+
+    async def saved(self, column, kind="crm"):
+        return await self.db.scalar(select(column).where(ClinicIntegrations.clinic_id == self.harbour.id,
+                                                         ClinicIntegrations.kind == kind))
+
+    async def test_dental_keys(self):
+        old = await self.saved(ClinicIntegrations.credentials, "practice")
+        self.check_keys.side_effect = self.switch_off
         with self.assertRaises(PermissionDenied):
             await self.save_dental_keys()
-        self.check_keys.assert_not_awaited()
+        self.assertEqual(await self.saved(ClinicIntegrations.credentials, "practice"), old)
+        self.assertEqual(await self.log(), [])
+
+    async def test_the_crm_connection(self):
+        self.crm_timezone.side_effect = self.switch_off
+        with self.assertRaises(PermissionDenied):
+            await self.save_crm(location="another-location")
+        self.assertEqual(await self.saved(ClinicIntegrations.account_ref), "location")
+        self.assertEqual(await self.log(), [])
+
+    async def test_the_timezone(self):
+        self.crm_timezone.side_effect = self.switch_off
+        with self.assertRaises(PermissionDenied):
+            await self.change(clinic_timezone="Etc/UTC")  # the CRM's clock: only being switched off stops it
+        self.assertEqual(await self.db.scalar(select(RegisteredClinics.clinic_timezone).where(
+            RegisteredClinics.id == self.harbour.id)), "UTC")
+        self.assertEqual(await self.log(), [])
+
+    async def test_the_clinic_is_locked_until_the_save_commits(self):
+        # SQLite has no row locks: what is checked here is that the save asks for one, so a DSO
+        # switching the clinic off at that moment waits for the save to finish.
+        with patch.object(self.db, "get", wraps=self.db.get) as get:
+            await self.save_dental_keys()
+            await self.save_crm(location="another-location")
+            await self.change(clinic_timezone="Etc/UTC")
+        locked = [call for call in get.call_args_list
+                  if call.args[0] is RegisteredClinics and call.kwargs.get("with_for_update")]
+        self.assertEqual(len(locked), 3)
 
 
 class KeysAreNeverShownTests(SettingsTestCase):
@@ -201,6 +275,41 @@ class DentalKeysTests(SettingsTestCase):
         self.wake.assert_awaited_once_with(self.harbour.id)
         self.assertEqual(await self.log(), [("kemi", "Changed the OpenDental keys", "success"),
                                             ("kemi", "Restarted syncing after new OpenDental keys", "success")])
+
+    async def test_new_keys_and_the_restart_are_saved_together(self):
+        # Codex, 2026-12-06: saved in two commits, a stop between them left the new keys saved
+        # and the line waiting for new keys for good (the recovery sweep skips such a clinic).
+        self.harbour.od_health_status, self.harbour.practice_key_checks = KEYS_REJECTED, KEY_CHECKS
+        await self.db.commit()
+        clinic_id, old = self.harbour.id, dict(self.connection("practice").credentials)
+        real = clinic_settings.restart_after_new_keys
+
+        def restart_then_stop(*args, **kwargs):
+            real(*args, **kwargs)
+            raise RuntimeError("the server stopped")
+        with patch.object(clinic_settings, "restart_after_new_keys", restart_then_stop), self.assertRaises(RuntimeError):
+            await self.save_dental_keys()
+        await self.db.rollback()
+        saved = await self.db.scalar(select(ClinicIntegrations.credentials).where(
+            ClinicIntegrations.clinic_id == clinic_id, ClinicIntegrations.kind == "practice"))
+        status = await self.db.scalar(select(RegisteredClinics.od_health_status).where(RegisteredClinics.id == clinic_id))
+        self.assertEqual((saved, status), (old, KEYS_REJECTED))  # neither, rather than one without the other
+        self.wake.assert_not_awaited()
+
+    async def test_a_line_that_stopped_for_the_old_keys_during_the_check_restarts(self):
+        # The line rejects the old keys while the new ones are being checked: what it wrote is
+        # read again after the check, so the new keys restart it.
+        async def line_rejects_old_keys():
+            await self.db.execute(update(RegisteredClinics).where(RegisteredClinics.id == self.harbour.id)
+                                  .values(od_health_status=KEYS_REJECTED, practice_key_checks=KEY_CHECKS)
+                                  .execution_options(synchronize_session=False))  # as another session would
+            await self.db.commit()
+        self.check_keys.side_effect = line_rejects_old_keys
+        answer = await self.save_dental_keys()
+        self.assertTrue(answer["sync_restarted"])
+        self.assertIsNone(await self.db.scalar(select(RegisteredClinics.od_health_status).where(
+            RegisteredClinics.id == self.harbour.id)))
+        self.wake.assert_awaited_once_with(self.harbour.id)
 
     async def test_a_line_that_is_not_waiting_is_left_alone(self):
         await self.save_dental_keys()
@@ -315,6 +424,72 @@ class CrmConnectionTests(SettingsTestCase):
         self.assertEqual(decode_secret(self.connection("crm").credentials["api_key"]), "new-crm-key")
 
 
+class FirstLoadWaitingForKeysTests(SettingsTestCase):
+    """A clinic's first load waits for keys a system said are not correct (services.first_load):
+    saving keys tests them again at once. One already copying, or done, is left as it is."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.ring = AsyncMock()
+        ring = patch.object(line_queue, "ring_first_load", self.ring)
+        ring.start()
+        self.addCleanup(ring.stop)
+
+    async def started(self, stage):
+        self.db.add(ClinicFirstLoad(clinic_id=self.harbour.id, stage=stage))
+        await self.db.commit()
+
+    async def load(self):
+        return await self.db.scalar(select(ClinicFirstLoad).where(ClinicFirstLoad.clinic_id == self.harbour.id)
+                                    .execution_options(populate_existing=True))
+
+    async def test_new_dental_keys_test_it_again(self):
+        await self.started("keys_wrong")
+        await self.save_dental_keys()
+        self.assertEqual((await self.load()).stage, "testing_keys")
+        self.ring.assert_awaited_once_with(self.harbour.id)
+
+    async def test_a_new_crm_key_tests_it_again(self):
+        await self.started("keys_wrong")
+        await self.save_crm()
+        self.assertEqual((await self.load()).stage, "testing_keys")
+        self.ring.assert_awaited_once_with(self.harbour.id)
+
+    async def test_the_same_crm_key_saved_again_tests_it_again(self):
+        await self.started("keys_wrong")  # set right in GoHighLevel itself, nothing to change here
+        answer = await self.save_crm(api_key="key")
+        self.assertEqual(answer["message"], "Nothing changed.")
+        self.assertEqual((await self.load()).stage, "testing_keys")
+        self.ring.assert_awaited_once_with(self.harbour.id)
+
+    async def test_a_clinic_registered_before_starts_with_its_keys_saved_again(self):
+        await self.save_dental_keys()
+        self.assertEqual((await self.load()).stage, "testing_keys")
+        self.ring.assert_awaited_once()
+
+    async def test_one_copying_or_done_is_left_as_it_is(self):
+        await self.started("loading")
+        await self.save_dental_keys()
+        self.assertEqual((await self.load()).stage, "loading")
+        self.ring.assert_not_awaited()
+
+    async def test_a_clinic_whose_first_load_is_done_is_not_started_again(self):
+        self.connection("practice").first_load_done_at = datetime.now(timezone.utc)
+        await self.db.commit()
+        await self.save_dental_keys()
+        self.assertIsNone(await self.load())
+        self.ring.assert_not_awaited()
+
+    async def test_the_page_shows_it(self):
+        await self.started("keys_wrong")
+        load = await self.load()
+        load.problem = "OpenDental says the clinic's OpenDental keys are not correct."
+        await self.db.commit()
+        page = clinic_settings_out.model_validate(await self.page(self.sade))  # as the route answers it
+        self.assertEqual((page.first_load.stage, page.first_load.message),
+                         ("keys_wrong", "OpenDental says the clinic's OpenDental keys are not correct."))
+
+
 class ChairMapTests(SettingsTestCase):
     async def test_a_new_chair_map_is_saved_and_logged(self):
         new = {"Scheduled": [{"calendar_id": "calendar", "operatories": [3]}],
@@ -377,67 +552,129 @@ class NameAndTimezoneTests(SettingsTestCase):
 
 
 class WebhookSecretTests(SettingsTestCase):
-    def accepted(self, secret, at=None):
-        """Which secret the webhook carried (0 current, 1 the old one), or None when refused:
-        GoHighLevel's adapter, given the secrets that work at that moment."""
-        secrets = webhook_secrets_now(self.connection("crm"), at or datetime.now(timezone.utc))
-        try:
-            return GhlCrm().check_sender(headers={"X-Webhook-Secret": secret}, body=b"{}", secrets=secrets)
-        except HTTPException:
-            return None
+    """A new secret stops the old one at once: a secret still accepted after it is replaced is
+    a way in. Until the new one is in the CRM's workflow, the CRM's webhooks are refused, so the
+    whole team is told in the app (2026-12-06)."""
 
-    async def test_the_old_secret_keeps_working_for_24_hours(self):
+    PASTE = ("The old one has stopped working. Paste the new secret into your GoHighLevel workflow now, "
+             "or appointments booked in GoHighLevel won't sync to OpenDental.")
+
+    def accepted(self, secret) -> bool:
+        """Whether GoHighLevel's adapter lets a webhook carrying this secret in now."""
+        try:
+            GhlCrm().check_sender(headers={"X-Webhook-Secret": secret}, body=b"{}",
+                                  stored_secret=self.connection("crm").webhook_secret)
+        except HTTPException:
+            return False
+        return True
+
+    async def notices(self):
+        """The clinic's webhook-secret notices, oldest first."""
+        return (await self.db.scalars(select(SyncAlert).where(
+            SyncAlert.clinic_id == self.harbour.id, SyncAlert.code == WEBHOOK_SECRET_CHANGED)
+            .order_by(SyncAlert.created_at).execution_options(populate_existing=True))).all()
+
+    async def told(self, notice) -> set[str]:
+        """Who got the notice in the app, by name."""
+        notified = (await self.db.scalars(select(UserNotification.user_id).where(
+            UserNotification.alert_id == notice.id))).all()
+        names = {user.id: name for name, user in (("kemi", self.kemi), ("sade", self.sade), ("tola", self.tola),
+                                                   ("femi", self.femi))}
+        return {names[user_id] for user_id in notified}
+
+    async def test_a_new_secret_stops_the_old_one_at_once(self):
         old = decode_secret(self.connection("crm").webhook_secret)
         answer = await self.rotate()
         new = answer["header_value"]
         self.assertNotEqual(new, old)
-        self.assertEqual((self.accepted(new), self.accepted(old)), (0, 1))
-        later = answer["old_secret_works_until"] + timedelta(seconds=1)
-        self.assertEqual((self.accepted(new, later), self.accepted(old, later)), (0, None))
-        # The owner's 24 hours, written out: comparing with PREVIOUS_SECRET_WORKS would pass whatever it says.
-        self.assertEqual(answer["old_secret_works_until"] - self.connection("crm").secret_changed_at,
-                         timedelta(hours=24))
-        [(who, summary, result)] = await self.log()
-        self.assertTrue(summary.startswith("Made a new webhook secret; the old one works until "), summary)
-        self.assertNotIn(new, await self.everything_logged())
-        self.assertNotIn(old, await self.everything_logged())
+        self.assertEqual((self.accepted(new), self.accepted(old)), (True, False))
+        self.assertEqual(answer["message"], "The old secret has stopped working. Paste this one into your "
+                                            "GoHighLevel workflow now: until you do, appointments booked in "
+                                            "GoHighLevel won't sync to OpenDental.")
+        self.assertNotIn("old_secret_works_until", answer)
+        self.assertEqual(await self.log(), [("kemi", "Made a new webhook secret; the old one stopped working", "success")])
+        logged = await self.everything_logged()
+        self.assertNotIn(new, logged)
+        self.assertNotIn(old, logged)
 
-    async def test_the_old_secret_stops_once_the_crm_sends_the_new_one(self):
-        old = decode_secret(self.connection("crm").webhook_secret)
-        new = (await self.rotate())["header_value"]
-        await crm_webhook_service.note_secret_used(self.db, self.harbour, 1)  # still the old one: nothing stops
-        self.assertEqual(self.accepted(old), 1)
-        await crm_webhook_service.note_secret_used(self.db, self.harbour, 0)  # the new one arrived
-        self.assertEqual((self.accepted(new), self.accepted(old)), (0, None))
-        self.assertEqual((await self.log())[-1], ("FumiSync (automatic)", "The old webhook secret stopped working: the "
-                                                  "CRM is sending the new one", "success"))
-
-    async def test_a_leaked_secret_stops_at_once(self):
-        old = decode_secret(self.connection("crm").webhook_secret)
-        answer = await self.rotate(stop_old_now=True)
-        self.assertIsNone(answer["old_secret_works_until"])
-        self.assertEqual((self.accepted(answer["header_value"]), self.accepted(old)), (0, None))
-        self.assertEqual(await self.log(), [("kemi", "Made a new webhook secret and stopped the old one at once", "success")])
-
-    async def test_the_old_secret_can_be_stopped_later(self):
-        old = decode_secret(self.connection("crm").webhook_secret)
+    async def test_the_whole_team_is_told_in_the_app_to_paste_it_into_the_crm(self):
         await self.rotate()
-        stop = lambda: routes.stop_old_webhook_secret(self.harbour.id, current_user=self.kemi, db=self.db)
-        self.assertEqual(await stop(), {"stopped": True})
-        self.assertIsNone(self.accepted(old))
-        self.assertEqual(await stop(), {"stopped": False})  # nothing left to stop: no second row
-        self.assertEqual([summary for _, summary, _ in await self.log()][1:], ["Stopped the old webhook secret"])
+        [notice] = await self.notices()
+        when = format_local(self.connection("crm").secret_changed_at, self.harbour.clinic_timezone)
+        self.assertEqual(notice.message, f"kemi made a new webhook secret on {when}. {self.PASTE}")
+        self.assertEqual((notice.audience, notice.resolved_at), ("clinic", None))
+        self.assertEqual(await self.told(notice), {"kemi", "sade"})  # staff too; not Tola, the DSO's owner
+        page = await notification_service.list_notifications(self.db, user_id=self.sade.id, unread_only=True, limit=10)
+        self.assertEqual([(item.problem, item.message) for item in page.items], [(WEBHOOK_SECRET_CHANGED, notice.message)])
+        # In the app only: nobody is emailed.
+        self.assertIsNone(await self.db.scalar(select(AlertEmail.id).where(AlertEmail.alert_id == notice.id)))
+        self.assertIsNone(notice.email_error)
 
-    async def test_a_second_rotation_stops_the_secret_before_the_old_one(self):
-        first = decode_secret(self.connection("crm").webhook_secret)
-        second = (await self.rotate())["header_value"]
-        third = (await self.rotate())["header_value"]
-        self.assertEqual((self.accepted(third), self.accepted(second), self.accepted(first)), (0, 1, None))
+    async def test_the_notice_names_the_clinics_own_crm_and_dental_system(self):
+        # Nothing in it is fixed: both names come from what the clinic registered with.
+        from app.integrations.crm import registry as crm_registry
+        from app.integrations.practice import registry as practice_registry
+        self.harbour.crm_type = self.connection("crm").provider = "hubspot"  # as registration saves both
+        self.connection("practice").provider = "dentrix"
+        await self.db.commit()
+        hubspot = MagicMock(display_name="HubSpot")
+        dentrix = MagicMock()
+        dentrix.name = "Dentrix"
+        with patch.dict(crm_registry._ADAPTERS, {"hubspot": hubspot}), \
+             patch.dict(practice_registry._SYSTEMS, {"dentrix": dentrix}):
+            answer = await self.rotate()
+            page = await self.page(self.kemi)
+        [notice] = await self.notices()
+        self.assertTrue(notice.message.endswith("Paste the new secret into your HubSpot workflow now, or appointments "
+                                                "booked in HubSpot won't sync to Dentrix."), notice.message)
+        self.assertTrue(answer["message"].endswith("won't sync to Dentrix."), answer["message"])
+        self.assertEqual((page["dental_system"]["provider"], page["dental_system"]["name"]), ("dentrix", "Dentrix"))
+        self.assertEqual((page["crm"]["provider"], page["crm"]["name"]), ("hubspot", "HubSpot"))
+
+    async def test_the_notice_closes_once_the_crm_sends_the_new_secret(self):
+        await self.rotate()
+        await crm_webhook_service.secret_accepted(self.db, self.harbour, self.connection("crm").webhook_secret)
+        [notice] = await self.notices()
+        self.assertIsNotNone(notice.resolved_at)
+        # Later webhooks: nothing left to close.
+        await crm_webhook_service.secret_accepted(self.db, self.harbour, self.connection("crm").webhook_secret)
+
+    async def test_a_webhook_let_in_with_the_old_secret_does_not_close_the_new_notice(self):
+        # Codex's race, 2026-12-06: a webhook checked against secret A just before Kemi rotates to
+        # B must not close "paste B into the CRM": GoHighLevel still has A.
+        checked_against = self.connection("crm").webhook_secret  # loaded when the webhook arrived
+        await self.rotate()
+        await crm_webhook_service.secret_accepted(self.db, self.harbour, checked_against)
+        [notice] = await self.notices()
+        self.assertIsNone(notice.resolved_at)
+
+    async def test_each_new_secret_tells_the_team_again(self):
+        await self.rotate()
+        await notification_service.mark_all_read(self.db, user_id=self.sade.id)
+        await self.rotate()
+        first, second = await self.notices()
+        self.assertIsNotNone(first.resolved_at)  # about a secret that is gone
+        self.assertIsNone(second.resolved_at)
+        self.assertEqual(await self.told(second), {"kemi", "sade"})
+        page = await notification_service.list_notifications(self.db, user_id=self.sade.id, unread_only=True, limit=10)
+        self.assertEqual(len(page.items), 1)
+
+    async def test_the_secret_and_the_notice_are_saved_together(self):
+        old, clinic_id = self.connection("crm").webhook_secret, self.harbour.id  # read before the rollback expires them
+        with patch.object(sync_alerts, "_notify_team", AsyncMock(side_effect=RuntimeError("the database went away"))):
+            with self.assertRaises(RuntimeError):
+                await self.rotate()
+        await self.db.rollback()
+        saved = await self.db.scalar(select(ClinicIntegrations.webhook_secret).where(
+            ClinicIntegrations.clinic_id == clinic_id, ClinicIntegrations.kind == "crm"))
+        self.assertEqual(saved, old)
+        self.assertIsNone(await self.db.scalar(select(Audit_logs.id).where(Audit_logs.clinic_id == clinic_id)))
+        self.assertIsNone(await self.db.scalar(select(SyncAlert.id).where(SyncAlert.clinic_id == clinic_id)))
 
     async def test_the_page_and_the_webhook_config_follow_the_rotation(self):
         new = (await self.rotate())["header_value"]
         page = await self.page(self.kemi)
-        self.assertIsNotNone(page["crm"]["old_webhook_secret_works_until"])
+        self.assertNotIn("old_webhook_secret_works_until", page["crm"])
         self.assertEqual(page["crm"]["webhook_secret_changed_by"]["name"], "kemi")
         self.assertEqual(crm_webhook_service.webhook_config_for(self.harbour)["header_value"], new)
 

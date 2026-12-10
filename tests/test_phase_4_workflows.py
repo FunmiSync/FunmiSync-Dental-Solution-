@@ -188,7 +188,7 @@ class RegistrationAndValidationTests(unittest.IsolatedAsyncioTestCase):
         db,engine=await local_session()
         count=lambda model: db.scalar(select(func.count()).select_from(model))
         try:
-            founder=Users(id=uuid4(),username="tola",email="tola@example.com",password="x")
+            founder=Users(id=uuid4(),full_name="tola",email="tola@example.com",password="x")
             db.add(founder);await db.commit();user=founder.id
             with patch.object(db,"commit",side_effect=RuntimeError("failure")), self.assertRaises(RuntimeError):
                 await create_dso(db,user_id=user,name="Test")
@@ -202,9 +202,20 @@ class RegistrationAndValidationTests(unittest.IsolatedAsyncioTestCase):
         finally:await close_local_session(db,engine)
 
     def test_password_bcrypt_limit_uses_bytes_and_names_cannot_be_blank(self):
-        for data in ({"username":" ","password":"password"},{"username":"name","password":" "},
-                     {"username":"name","password":"é"*37}):
+        for data in ({"full_name":" ","password":"password"},{"full_name":"name","password":" "},
+                     {"full_name":"name","password":"é"*37}):
             with self.assertRaises(ValidationError):usercreate(email="x@example.com",**data)
+
+    def test_a_full_name_is_2_to_80_characters_with_no_link_or_email_inside(self):
+        # Names go into emails to other people ("{name} invited you"): no link may ride along.
+        for name in ("A", "x"*81, "Claim your refund at evil.com", "www.evil", "https://evil", "ade@gmail.com",
+                     "<b>Ade</b>", "Visit Evil.Co today"):
+            with self.subTest(name=name), self.assertRaises(ValidationError):
+                usercreate(email="x@example.com", full_name=name, password="password")
+        for typed, kept in (("  Oluwaseun   Adebayo-Ogunleye ", "Oluwaseun Adebayo-Ogunleye"), ("Dr. Ada O'Neil", "Dr. Ada O'Neil"),
+                            ("J. R. Smith", "J. R. Smith"), ("Adébáyọ̀ Ọlá", "Adébáyọ̀ Ọlá"), ("Li", "Li")):
+            with self.subTest(name=typed):
+                self.assertEqual(usercreate(email="x@example.com", full_name=typed, password="password").full_name, kept)
 
 
 def lock_session(lock_free=True):
@@ -309,6 +320,38 @@ class ReadinessAndStreamTests(unittest.IsolatedAsyncioTestCase):
         pubsub.subscribe.assert_not_called()
 
 
+    async def test_a_sync_log_change_reaches_the_browser_named_the_same_in_both_places(self):
+        # Codex, 2026-12-07: the published payload said "sync_logs_chnaged" while the SSE event is
+        # "sync_logs_changed", so a page checking data.type ignored every live update.
+        from app.controllers.sync_logs import streaming
+        from app.services import sync_log_events
+        clinic_id, dso_id, log_id = uuid4(), uuid4(), uuid4()
+        db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
+            first=lambda: SimpleNamespace(id=clinic_id, dso_id=dso_id))))
+        redis = SimpleNamespace(publish=AsyncMock())
+        with patch.object(sync_log_events, "async_redis", redis), \
+             patch.object(sync_log_events, "invalidate_hot_sync_log_cache", AsyncMock()):
+            await sync_log_events.publish_sync_log_changed(db, clinic_id=clinic_id, sync_log_id=log_id)
+
+        channels = [call.args[0] for call in redis.publish.await_args_list]
+        self.assertEqual(channels, [f"sync_logs:dso:{dso_id}", f"sync_logs:clinic:{clinic_id}"])
+        published = redis.publish.await_args_list[1].args[1]
+        self.assertEqual(json.loads(published), {"type": "sync_logs_changed", "clinic_id": str(clinic_id),
+                                                 "sync_log_id": str(log_id), "dso_id": str(dso_id)})
+
+        # What the browser receives: the event's name and the type inside it agree.
+        request = SimpleNamespace(is_disconnected=AsyncMock(side_effect=[False, True]))
+        pubsub = SimpleNamespace(subscribe=AsyncMock(), unsubscribe=AsyncMock(), aclose=AsyncMock(),
+                                 get_message=AsyncMock(return_value={"type": "message", "data": published}))
+        with patch.object(streaming, "async_redis", SimpleNamespace(pubsub=lambda: pubsub)), \
+             patch.object(streaming, "THROTTLE_SECONDS", 0):
+            frames = [frame async for frame in streaming._sync_log_events(request, channel="c", revalidate=AsyncMock())]
+        [update] = [frame for frame in frames if frame.startswith("event: sync_logs_changed")]
+        name, data = update.strip().split("\n")
+        self.assertEqual(name, "event: sync_logs_changed")
+        self.assertEqual(json.loads(data.removeprefix("data: "))["type"], "sync_logs_changed")
+
+
 class ProviderBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_ghl_decodes_json_and_never_retries_unknown_writes(self):
         import httpx
@@ -387,7 +430,17 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000007"])
+        self.assertEqual(script.get_heads(),["f4a100000017"])
+        self.assertEqual(script.get_revision("f4a100000017").down_revision,"f4a100000016")
+        self.assertEqual(script.get_revision("f4a100000016").down_revision,"f4a100000015")
+        self.assertEqual(script.get_revision("f4a100000015").down_revision,"f4a100000014")
+        self.assertEqual(script.get_revision("f4a100000014").down_revision,"f4a100000013")
+        self.assertEqual(script.get_revision("f4a100000013").down_revision,"f4a100000012")
+        self.assertEqual(script.get_revision("f4a100000012").down_revision,"f4a100000011")
+        self.assertEqual(script.get_revision("f4a100000011").down_revision,"f4a100000010")
+        self.assertEqual(script.get_revision("f4a100000010").down_revision,"f4a100000009")
+        self.assertEqual(script.get_revision("f4a100000009").down_revision,"f4a100000008")
+        self.assertEqual(script.get_revision("f4a100000008").down_revision,"f4a100000007")
         self.assertEqual(script.get_revision("f4a100000007").down_revision,"f4a100000006")
         self.assertEqual(script.get_revision("f4a100000006").down_revision,"f4a100000005")
         self.assertEqual(script.get_revision("f4a100000005").down_revision,"f4a100000004")
@@ -511,11 +564,15 @@ class MigrationPreparationTests(unittest.TestCase):
             self.assertEqual((column.type.compile(dialect),column.nullable),(model.type.compile(dialect),model.nullable),name)
         import sqlalchemy as sa
         from sqlalchemy.schema import CreateTable
+        # The bell's notices came later (f4a100000012): its columns, and alert_id made optional.
+        later={"user_notifications":{"kind","clinic_id","dso_id","message"}}
+        made_optional={("user_notifications","alert_id")}
         for call in fake.create_table.call_args_list:  # the two new tables, column for column
             table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
             model=Base.metadata.tables[call.args[0]]
             self.assertEqual({c.name:(c.type.compile(dialect),c.nullable) for c in table.columns},
-                             {c.name:(c.type.compile(dialect),c.nullable) for c in model.columns},call.args[0])
+                             {c.name:(c.type.compile(dialect),c.nullable and (call.args[0],c.name) not in made_optional)
+                              for c in model.columns if c.name not in later.get(call.args[0],())},call.args[0])
         self.assertEqual(sorted(call.args[0] for call in fake.create_table.call_args_list),["sync_alerts","user_notifications"])
         for index in fake.create_index.call_args_list:
             model_index=next(i for i in Base.metadata.tables[index.args[1]].indexes if i.name==index.args[0])
@@ -523,6 +580,153 @@ class MigrationPreparationTests(unittest.TestCase):
             self.assertEqual(index.kwargs.get("unique",False),bool(model_index.unique),index.args[0])
             where=model_index.dialect_options["postgresql"]["where"]
             self.assertEqual(str(index.kwargs.get("postgresql_where")),str(where) if where is not None else "None",index.args[0])
+    def test_funding_receipts_migration_adds_what_the_model_declares(self):
+        # f4a100000017: who started a top-up (they get its receipt), ToroForge's fee, and notices about a DSO's wallet.
+        import importlib.util
+        from sqlalchemy import CheckConstraint
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import PaymentTransaction, UserNotification
+        spec=importlib.util.spec_from_file_location("funding_receipts_migration","alembic/versions/f4a100000017_funding_receipts.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        for call in fake.add_column.call_args_list:
+            table,column=call.args;model=PaymentTransaction.__table__.c[column.name]
+            self.assertEqual(table,"payment_transactions")
+            self.assertEqual((column.type.compile(dialect),column.nullable,column.server_default),
+                             (model.type.compile(dialect),model.nullable,model.server_default),column.name)
+            self.assertEqual({(fk.target_fullname,fk.ondelete) for fk in column.foreign_keys},
+                             {(fk.target_fullname,fk.ondelete) for fk in model.foreign_keys},column.name)
+        self.assertEqual(sorted(call.args[1].name for call in fake.add_column.call_args_list),
+                         ["provider_fee_minor","started_by_user_id"])
+        fake.drop_constraint.assert_called_once_with("ck_user_notification_about","user_notifications",type_="check")
+        [check]=[c for c in UserNotification.__table__.constraints
+                 if isinstance(c,CheckConstraint) and c.name=="ck_user_notification_about"]
+        fake.create_check_constraint.assert_called_once_with("ck_user_notification_about","user_notifications",
+                                                             str(check.sqltext))
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args for c in down.drop_column.call_args_list],
+                         [("payment_transactions","provider_fee_minor"),("payment_transactions","started_by_user_id")])
+        self.assertIn("clinic_id IS NULL",down.execute.call_args.args[0])  # notices about a DSO's wallet go first
+    def test_switch_back_on_migration_adds_what_the_model_declares(self):
+        # f4a100000016: a clinic switched back on sends its changes again from its switch-off (clinic_switch_on).
+        import importlib.util
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ClinicIntegrations
+        spec=importlib.util.spec_from_file_location("switch_back_on_migration","alembic/versions/f4a100000016_switch_back_on.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        [call]=fake.add_column.call_args_list
+        table,column=call.args;model=ClinicIntegrations.__table__.c.changes_resend_from;dialect=postgresql.dialect()
+        self.assertEqual((table,column.name),("clinic_integrations","changes_resend_from"))
+        self.assertEqual((column.type.compile(dialect),column.nullable,column.server_default),
+                         (model.type.compile(dialect),model.nullable,model.server_default))
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        down.drop_column.assert_called_once_with("clinic_integrations","changes_resend_from")
+    def test_funding_fee_migration_adds_what_the_model_declares(self):
+        # f4a100000015: FumiSync's fee on a wallet top-up (billing.funding_fees); old rows read 0.
+        import importlib.util
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import PaymentTransaction
+        spec=importlib.util.spec_from_file_location("funding_fee_migration","alembic/versions/f4a100000015_funding_fee.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        [call]=fake.add_column.call_args_list
+        table,column=call.args;model=PaymentTransaction.__table__.c.fee_minor;dialect=postgresql.dialect()
+        self.assertEqual((table,column.name),("payment_transactions","fee_minor"))
+        self.assertEqual((column.type.compile(dialect),column.nullable,column.server_default.arg),
+                         (model.type.compile(dialect),model.nullable,model.server_default.arg))
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        down.drop_column.assert_called_once_with("payment_transactions","fee_minor")
+    def test_transfer_confirmation_migration_adds_what_the_model_declares(self):
+        # f4a100000014: a treasury transfer ToroForge never answered (billing.transfer_confirmation).
+        import importlib.util
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import WalletTransfer
+        spec=importlib.util.spec_from_file_location("transfer_confirmation_migration",
+                                                    "alembic/versions/f4a100000014_transfer_confirmation.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        model=WalletTransfer.__table__;dialect=postgresql.dialect()
+        added={call.args[1].name:call.args[1] for call in fake.add_column.call_args_list}
+        self.assertEqual({call.args[0] for call in fake.add_column.call_args_list},{"wallet_transfers"})
+        self.assertEqual(set(added),{"next_check_at","person_told_at"})
+        for name,column in added.items():
+            self.assertEqual((column.type.compile(dialect),column.nullable,column.server_default),
+                             (model.c[name].type.compile(dialect),model.c[name].nullable,model.c[name].server_default),name)
+        [index]=[index for index in model.indexes if index.name=="ix_wallet_transfers_next_check_at"]
+        fake.create_index.assert_called_once_with(index.name,"wallet_transfers",[c.name for c in index.columns])
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        down.drop_index.assert_called_once_with("ix_wallet_transfers_next_check_at",table_name="wallet_transfers")
+        self.assertEqual({call.args for call in down.drop_column.call_args_list},
+                         {("wallet_transfers","next_check_at"),("wallet_transfers","person_told_at")})
+    def test_first_load_migration_adds_what_the_model_declares(self):
+        # f4a100000013: each clinic's start (services.first_load), and the first load's mark on line events.
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ClinicFirstLoad, InboundEvent
+        spec=importlib.util.spec_from_file_location("first_load_migration","alembic/versions/f4a100000013_first_load.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    {(fk.target_fullname,fk.ondelete) for fk in column.foreign_keys})
+        [call]=fake.create_table.call_args_list
+        table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
+        model=ClinicFirstLoad.__table__
+        self.assertEqual(table.name,model.name)
+        self.assertEqual({c.name:described(c) for c in table.columns if c.name!="id"},
+                         {c.name:described(c) for c in model.columns if c.name!="id"})
+        self.assertEqual({tuple(c.name for c in u.columns) for u in table.constraints if isinstance(u,sa.UniqueConstraint)},
+                         {tuple(c.name for c in u.columns) for u in model.constraints if isinstance(u,sa.UniqueConstraint)}
+                         |{(c.name,) for c in model.columns if c.unique and c.name!="id"})  # id: its own unique index
+        self.assertEqual(fake.create_index.call_args.args,("ix_clinic_first_loads_id","clinic_first_loads",["id"]))
+        [added]=fake.add_column.call_args_list
+        self.assertEqual(added.args[0],"inbound_events")
+        self.assertEqual(described(added.args[1]),described(InboundEvent.__table__.c.first_load))
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        down.drop_table.assert_called_once_with("clinic_first_loads")
+        down.drop_column.assert_called_once_with("inbound_events","first_load")
+    def test_notice_migration_adds_what_the_model_declares(self):
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import UserNotification
+        spec=importlib.util.spec_from_file_location("notice_migration","alembic/versions/f4a100000012_clinic_notices.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        model=UserNotification.__table__;dialect=postgresql.dialect()
+        added={call.args[1].name:call.args[1] for call in fake.add_column.call_args_list}
+        self.assertTrue(all(call.args[0]=="user_notifications" for call in fake.add_column.call_args_list))
+        self.assertEqual(set(added),{"kind","clinic_id","dso_id","message"})
+        for name,column in added.items():
+            self.assertEqual((column.type.compile(dialect),column.nullable,str(column.server_default.arg) if column.server_default else None),
+                             (model.c[name].type.compile(dialect),model.c[name].nullable,
+                              str(model.c[name].server_default.arg) if model.c[name].server_default else None),name)
+            self.assertEqual({(fk.target_fullname,fk.ondelete) for fk in column.foreign_keys},
+                             {(fk.target_fullname,fk.ondelete) for fk in model.c[name].foreign_keys},name)
+        fake.alter_column.assert_called_once()
+        self.assertEqual(fake.alter_column.call_args.args,("user_notifications","alert_id"))
+        self.assertIs(fake.alter_column.call_args.kwargs["nullable"],model.c.alert_id.nullable)
+        indexes={call.args[0]:call.args[2] for call in fake.create_index.call_args_list}
+        self.assertEqual(indexes,{i.name:[c.name for c in i.columns] for i in model.indexes
+                                  if i.name in ("ix_user_notifications_clinic_id","ix_user_notifications_dso_id")})
+        self.assertEqual(len(indexes),2)
+        # Its rule is the one f4a100000017 replaces (a notice may now be about a DSO's wallet, with no
+        # clinic); that migration's test checks the replacement against the model.
+        check=next(c for c in model.constraints if isinstance(c,sa.CheckConstraint))
+        later=importlib.util.spec_from_file_location("funding_receipts_migration","alembic/versions/f4a100000017_funding_receipts.py")
+        receipts=importlib.util.module_from_spec(later);later.loader.exec_module(receipts)
+        self.assertEqual(fake.create_check_constraint.call_args.args,(check.name,"user_notifications",receipts.ABOUT_BEFORE))
     def test_migration_declares_journal_columns_and_partial_indexes(self):
         import sqlalchemy as sa
         from app.models.entities import ExternalOperation

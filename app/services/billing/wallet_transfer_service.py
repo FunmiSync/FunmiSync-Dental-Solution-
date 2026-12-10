@@ -1,24 +1,51 @@
+"""A DSO's treasury sends money to one of its clinics' wallets, through ToroForge.
+
+The money really moves on Toronet, from the treasury's address to the clinic's; our ledger records
+what moved. The transfer and both pending ledger entries are saved before ToroForge is asked, so a
+crash can never lose one.
+
+When ToroForge never answers (owner, 2026-12-09), nobody knows whether the money moved, and
+ToroForge has no reference or idempotency key that would let us send it again safely. So it is
+never sent again from here: the DSO is told it is being confirmed, the worker finds out from
+Toronet (billing.transfer_confirmation), and meanwhile its amount is held, not the treasury:
+transfers to the other clinics go ahead out of what is left. Only another transfer to the same
+clinic waits, as two alike could not be told apart on Toronet.
+"""
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.security.encryption import decode_secret, decode_json_secret, encrypt_json_secret, hash_lookup
 from app.infrastructure.providers.toroforge.exceptions import ToroForgeError, ToroForgeValidationError
 from app.services.billing.money import coerce_amount_decimal, to_amount_minor, to_provider_amount_string, MAX_MINOR
 from app.services.external_operations import ExternalOperations, ReconciliationRequired, DefinitiveRejection, RequestNotSent
-from app.services.audit_logs import Actor, money, person_by_id, record_event
+from app.services.audit_logs import FUMISYNC, Actor, money, person_by_id, record_event
+from app.services.billing import transfer_notices
+from app.services.errors import Conflict
+from app.infrastructure import line_queue
 from app.infrastructure.providers.toroforge.wallet_transfer_client import ToroForgeWalletTransferClient
 from app.models.entities import LedgerDirection, LedgerEntryType, LedgerStatus, PaymentProvider, RegisteredClinics, Wallet, WalletLedgerEntry, WalletStatus, WalletTransfer, WalletTransferStatus, WalletType
 
 logger = logging.getLogger(__name__)
 from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_scope
+
+# ToroForge did not answer: the worker first asks Toronet this long after it was sent.
+FIRST_CHECK_AFTER = timedelta(minutes=1)
+CONFIRMING = ("ToroForge has not confirmed this transfer yet. We are checking with it and will tell you when it "
+              "arrives; its amount stays set aside in the treasury until then.")
+# A transfer ToroForge shows was not made, found made after all (transfer_confirmation.watch_late).
+ARRIVED_LATE_STAGE = "provider_transfer_arrived_late"
+
+
+class TransferStillConfirming(Conflict):
+    """Another transfer to this clinic is still being confirmed with ToroForge (HTTP 409)."""
 
 class ToroForgeWalletTransferService:
     def __init__(
@@ -113,19 +140,28 @@ class ToroForgeWalletTransferService:
                 operation = await self.operations.get(f"wallet-transfer:{existing_transfer.id}")
                 if operation and operation.state == "succeeded":
                     return await self.post_confirmed_transfer(existing_transfer.id, decode_json_secret(operation.result_encrypted), reused=True)
+                return {**self.transfer_result(existing_transfer, reused=True), "message": CONFIRMING}
             return self.transfer_result(existing_transfer, reused=True)
 
+        # Its transfers still being confirmed hold their amounts; the treasury is never blocked.
         self.validate_transfer_wallets(
             sender_wallet=sender_wallet, receiver_wallet=receiver_wallet,
             dso_id=dso_id, clinic_id=clinic_id,
             currency=normalized_currency, amount_minor=amount_minor,
+            held_minor=await self.held_minor(sender_wallet.id),
         )
-        pending = await self.db.scalar(select(WalletTransfer).filter(
+        waiting = await self.db.scalar(select(WalletTransfer).filter(
             WalletTransfer.from_wallet_id == sender_wallet.id,
+            WalletTransfer.to_wallet_id == receiver_wallet.id,
             WalletTransfer.status == WalletTransferStatus.PENDING,
         ).limit(1))
-        if pending:
-            raise ReconciliationRequired("A pending treasury transfer requires reconciliation")
+        if waiting:
+            # On Toronet a transfer is only "from, to, amount, time": two to the same clinic could
+            # not be told apart, so the second waits for the first to be settled.
+            name = clinic.clinic_name
+            raise TransferStillConfirming(
+                f"Your {money(waiting.amount_minor, waiting.currency)} to {name} is still being confirmed with "
+                f"ToroForge. You can send to {name} again once it is settled; your other clinics are not affected.")
 
         sender_password = decode_secret(sender_wallet.external_wallet_password_encrypted)
         if not sender_password:
@@ -162,9 +198,11 @@ class ToroForgeWalletTransferService:
         transfer_id = transfer.id  # still readable after a rollback expires the row
         operation_key = f"wallet-transfer:{transfer_id}"
         # The journal's intent is saved in the same commit as the transfer and its ledger entries,
-        # so a pending transfer always has the entry the recovery tool finds and settles it by.
+        # so a pending transfer always has the entry the recovery tool finds and settles it by. Its
+        # resource is the receiving wallet: the journal (and its unique index) then allow one
+        # unknown transfer per clinic, the rule above, never one per treasury (owner, 2026-12-09).
         intent = await self.operations.prepare(
-            key=operation_key, resource_id=sender_wallet.id, action="wallet_transfer",
+            key=operation_key, resource_id=receiver_wallet.id, action="wallet_transfer",
             request={"to": receiver_wallet.id, "amount_minor": amount_minor, "currency": normalized_currency})
         self.db.add(transfer)
 
@@ -257,19 +295,51 @@ class ToroForgeWalletTransferService:
             raise
         except Exception:
             await self.db.rollback()
-            # The committed pending intent deliberately remains. A different key
-            # cannot spend this treasury again until the outcome is reconciled.
-            raise
+            # ToroForge's answer is unknown: the money may have moved. The pending transfer and its
+            # intent stay, holding the amount; it is never sent again from here. The worker finds
+            # out from Toronet, and the DSO is told.
+            logger.warning("ToroForge did not confirm the transfer; checking with Toronet",
+                           extra={"wallet_transfer_id": str(transfer_id)}, exc_info=True)
+            return await self.confirming(transfer_id)
+
+    async def confirming(self, transfer_id: UUID) -> dict[str, Any]:
+        """The answer when ToroForge's is unknown: pending, being confirmed. Books the worker's first
+        check (transfer_confirmation); the recovery sweep finds it should Redis lose the ring."""
+        transfer = await self.db.scalar(select(WalletTransfer).filter(WalletTransfer.id == transfer_id)
+                                        .with_for_update().execution_options(populate_existing=True).limit(1))
+        if transfer is not None and transfer.status == WalletTransferStatus.PENDING and transfer.next_check_at is None:
+            transfer.next_check_at = self.utcnow() + FIRST_CHECK_AFTER
+            await self.db.commit()
+            await line_queue.ring_transfer_check(transfer.id, at=transfer.next_check_at)
+            await self.drop_pages(transfer)  # the treasury's page shows the amount set aside
+        if transfer is None or transfer.status != WalletTransferStatus.PENDING:
+            raise ReconciliationRequired("The transfer's outcome requires reconciliation")
+        return {**self.transfer_result(transfer, reused=False), "message": CONFIRMING}
+
+    async def drop_pages(self, transfer: WalletTransfer) -> None:
+        sender = await self.db.get(Wallet, transfer.from_wallet_id)
+        receiver = await self.db.get(Wallet, transfer.to_wallet_id)
+        await invalidate_billing_scope(clinic_id=receiver.clinic_id if receiver else None,
+                                       dso_id=sender.dso_id if sender else None)
+
+    async def held_minor(self, wallet_id: UUID) -> int:
+        """What the wallet's transfers still being confirmed hold: they may have moved on Toronet."""
+        return int(await self.db.scalar(select(func.coalesce(func.sum(WalletTransfer.amount_minor), 0)).where(
+            WalletTransfer.from_wallet_id == wallet_id,
+            WalletTransfer.status == WalletTransferStatus.PENDING)) or 0)
 
     async def record_transfer_event(self, transfer: WalletTransfer, action: str, *, reason: str | None = None,
                                     by: Actor | None = None) -> None:
-        """One row when it is sent, one more only if it fails; in the DSO's log only. The DSO's log
-        shows who sent how much to which clinic; the clinic's wallet ledger already shows what
-        reached it. Named after the person who sent it; `by` when FumiSync or our team closed it."""
+        """One row when it is sent ("Sending ..."), one more when it arrives or fails; in the DSO's log
+        only. The DSO's log shows who sent how much to which clinic; the clinic's wallet ledger
+        already shows what reached it. Named after the person who sent it; `by` when FumiSync or
+        our team settled it."""
         receiver = await self.db.get(Wallet, transfer.to_wallet_id)
         name = await self.db.scalar(select(RegisteredClinics.clinic_name).where(RegisteredClinics.id == receiver.clinic_id))
         amount = money(transfer.amount_minor, transfer.currency)
-        summary = {"transfer_sent": f"Sent {amount} to {name}",
+        summary = {"transfer_sent": f"Sending {amount} to {name}",
+                   "transfer_completed": f"{amount} reached {name}",
+                   "transfer_arrived_late": f"{amount} reached {name} after it was marked not sent",
                    "transfer_failed": f"Sending {amount} to {name} failed: {reason}"}[action]
         record_event(self.db, by=by or await person_by_id(self.db, transfer.initiated_by_user_id), action=action,
                      category="money", status="failed" if action == "transfer_failed" else "success", summary=summary,
@@ -281,7 +351,7 @@ class ToroForgeWalletTransferService:
                 "external_transaction_id": transfer.external_transaction_id,
                 "amount_minor": transfer.amount_minor, "currency": transfer.currency, "reused": reused}
 
-    async def post_confirmed_transfer(self, transfer_id, response, *, reused):
+    async def post_confirmed_transfer(self, transfer_id, response, *, reused, by: Actor = FUMISYNC):
         try:
             transfer = await self.db.scalar(select(WalletTransfer).filter(WalletTransfer.id == transfer_id).with_for_update().execution_options(populate_existing=True).limit(1))
             if not transfer:
@@ -332,6 +402,8 @@ class ToroForgeWalletTransferService:
                 ledger.details = {**(ledger.details or {}), "stage": "provider_transfer_completed",
                                   "provider_response_encrypted": encrypt_json_secret(response)}
             await self.operations.mark_applied(operation_key)
+            await self.record_transfer_event(transfer, "transfer_completed", by=by)
+            await transfer_notices.tell_clinic(self.db, transfer, receiver)  # the clinic's team, in the bell
             await self.db.commit()
             await invalidate_billing_scope(clinic_id=receiver.clinic_id, dso_id=sender.dso_id)
             debit = next(entry for entry in ledgers if entry.wallet_id == sender.id)
@@ -354,6 +426,7 @@ class ToroForgeWalletTransferService:
         clinic_id: UUID,
         currency: str,
         amount_minor: int,
+        held_minor: int = 0,
     ) -> None:
         if sender_wallet.wallet_type != WalletType.DSO_TREASURY:
             raise ToroForgeValidationError(
@@ -411,7 +484,13 @@ class ToroForgeWalletTransferService:
                 "Clinic wallet currency does not match transfer currency"
             )
 
-        if sender_wallet.cached_balance_minor < amount_minor:
+        if sender_wallet.cached_balance_minor - held_minor < amount_minor:
+            if held_minor:
+                available = max(sender_wallet.cached_balance_minor - held_minor, 0)
+                raise ToroForgeValidationError(
+                    f"Insufficient balance: the treasury has {money(available, currency)} available; "
+                    f"{money(held_minor, currency)} is set aside for transfers still being confirmed with ToroForge"
+                )
             raise ToroForgeValidationError(
                 "DSO treasury wallet has insufficient cached balance"
             )
@@ -482,6 +561,7 @@ class ToroForgeWalletTransferService:
             await self.record_transfer_event(transfer, "transfer_failed", reason=reason)
 
             await self.db.commit()
+            await self.drop_pages(transfer)  # its amount is no longer set aside
 
         except SQLAlchemyError:
             await self.db.rollback()
@@ -489,6 +569,56 @@ class ToroForgeWalletTransferService:
                 "Failed to mark wallet transfer as failed",
                 extra={"wallet_transfer_id": str(transfer_id)},
             )
+
+    async def post_late_arrival(self, transfer_id: UUID, txid: str, *, evidence: str) -> dict[str, Any]:
+        """A transfer closed as not sent, found made on Toronet after all (transfer_confirmation):
+        posted now, as it really moved, with its TX_ID. Commits. Raises ReconciliationRequired when
+        our records cannot take it as it is (a person checks)."""
+        try:
+            transfer = await self.db.scalar(select(WalletTransfer).filter(WalletTransfer.id == transfer_id)
+                                            .with_for_update().execution_options(populate_existing=True).limit(1))
+            if transfer is None or transfer.status != WalletTransferStatus.FAILED:
+                raise ReconciliationRequired("Only a transfer closed as not sent can arrive late")
+            wallets = (await self.db.scalars(select(Wallet).filter(Wallet.id.in_([transfer.from_wallet_id, transfer.to_wallet_id]))
+                                             .order_by(Wallet.id).with_for_update().execution_options(populate_existing=True))).all()
+            by_id = {wallet.id: wallet for wallet in wallets}
+            sender, receiver = by_id[transfer.from_wallet_id], by_id[transfer.to_wallet_id]
+            new_sender = sender.cached_balance_minor - transfer.amount_minor
+            new_receiver = receiver.cached_balance_minor + transfer.amount_minor
+            if new_sender < 0 or new_receiver > MAX_MINOR:
+                raise ReconciliationRequired("The late transfer does not fit the recorded balances")
+            ledgers = (await self.db.scalars(select(WalletLedgerEntry).filter(
+                WalletLedgerEntry.reference_type == "wallet_transfer",
+                WalletLedgerEntry.reference_id == str(transfer.id),
+            ).with_for_update().execution_options(populate_existing=True))).all()
+            if (len(ledgers) != 2
+                    or {(entry.wallet_id, entry.direction) for entry in ledgers}
+                    != {(sender.id, LedgerDirection.DEBIT), (receiver.id, LedgerDirection.CREDIT)}
+                    or any(entry.status != LedgerStatus.FAILED for entry in ledgers)):
+                raise ReconciliationRequired("The late transfer's ledger pair requires reconciliation")
+            now = self.utcnow()
+            transfer.status = WalletTransferStatus.COMPLETED
+            transfer.completed_at = now
+            transfer.external_transaction_id = txid
+            transfer.failure_reason = None  # it was sent after all; the audit log keeps the story
+            sender.cached_balance_minor, receiver.cached_balance_minor = new_sender, new_receiver
+            sender.last_balance_sync_at = receiver.last_balance_sync_at = now
+            for ledger in ledgers:
+                ledger.status = LedgerStatus.POSTED
+                ledger.posted_at = now
+                ledger.external_transaction_id = txid
+                ledger.failure_reason = None
+                ledger.balance_after_minor = new_sender if ledger.wallet_id == sender.id else new_receiver
+                ledger.details = {**(ledger.details or {}), "stage": ARRIVED_LATE_STAGE, "evidence": evidence}
+            await self.record_transfer_event(transfer, "transfer_arrived_late", by=FUMISYNC)
+            await transfer_notices.tell_clinic(self.db, transfer, receiver)  # the clinic's team, in the bell
+            await self.db.commit()
+            await invalidate_billing_scope(clinic_id=receiver.clinic_id, dso_id=sender.dso_id)
+            return {**self.transfer_result(transfer, reused=False),
+                    "sender_new_cached_balance_minor": new_sender, "receiver_new_cached_balance_minor": new_receiver}
+        except Exception:
+            await self.db.rollback()
+            raise
 
     def utcnow(self) -> datetime:
         return datetime.now(timezone.utc)

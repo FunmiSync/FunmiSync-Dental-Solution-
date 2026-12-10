@@ -3,16 +3,18 @@
 When ToroForge or OpenDental does not answer, ExternalOperations parks the action as
 "uncertain" (or leaves it "in_flight" if the process died mid-call) and refuses to
 repeat it, so a retry can never pay or book twice. Funding starts whose checkout link
-never came back are parked the same way, as pending payments with no provider id. A pending
-transfer blocks its treasury, so every one is listed: through its journal entry while the
-call's outcome is unknown, or as an unfinished transfer when the journal has no such entry.
+never came back are parked the same way, as pending payments with no provider id. Every pending
+transfer is listed: through its journal entry while the call's outcome is unknown, or as an
+unfinished transfer when the journal has no such entry.
 
-An operator checks the provider, then records here what really happened:
+It is settled automatically (owner, 2026-12-09: no command to run): the worker's sweep runs
+auto_resolve() every few minutes from read-only provider checks (reconciliation_checks), and a
+treasury transfer is checked by itself from a minute after it was sent
+(billing.transfer_confirmation). What stays unclear is left for a person, who checks the provider
+and records here what really happened:
 - happened:  the stored result is reused, so nothing is sent again;
 - not done:  the action is closed as failed, and a fresh attempt is allowed.
-auto_resolve() does the same from read-only provider checks (reconciliation_checks)
-and leaves anything unclear for a person. Every resolution is written to the audit
-log with who checked and why.
+Every resolution is written to the audit log with who checked and why.
 """
 import json
 import logging
@@ -41,6 +43,8 @@ from app.services.reconciliation_checks import HAPPENED, UNCLEAR, WAITING, Findi
 logger = logging.getLogger(__name__)
 
 UNKNOWN_STATES = ("in_flight", "uncertain")
+# A transfer closed because ToroForge shows it was not made (automatically or by our team).
+NOT_SENT_AT_TOROFORGE = "Confirmed not sent at ToroForge"
 # A call younger than this may still be running; resolving it could race the real reply.
 STILL_RUNNING = timedelta(minutes=10)
 
@@ -53,6 +57,8 @@ SUCCESS_FIELDS: dict[str, tuple[str, ...]] = {
     "wallet_password_rotation": (),
     "patient_create": ("PatNum",),
     "appointment_create": ("AptNum",),
+    "crm_contact_create": ("contact_ref",),
+    "crm_appointment_create": ("appointment_ref",),
     "commslog": (),
     "popup": (),
     "funding_start": ("TX_ID",),
@@ -66,6 +72,9 @@ WHERE_TO_CHECK = {
     "wallet_password_rotation": "ToroForge: does the wallet accept the new password?",
     "patient_create": "OpenDental: was the patient created? Note the PatNum.",
     "appointment_create": "OpenDental: was the appointment created? Note the AptNum.",
+    "crm_contact_create": "The clinic's CRM: was the patient added as a contact? Note the contact's id.",
+    "crm_appointment_create": ("The clinic's CRM: was the appointment booked for this contact? Staff may have moved "
+                               "it since. Note the appointment's id."),
     "commslog": "OpenDental: was the comm log added to the patient?",
     "popup": "OpenDental: was the popup added to the patient?",
     "funding_start": "ToroForge: does a payment exist for this wallet and amount? Usually not; the payer never got a link.",
@@ -97,7 +106,8 @@ def _age(created_at: datetime, now: datetime) -> timedelta:
     return now - created_at
 
 
-def _transfer_id(operation_key: str) -> UUID:
+def transfer_id_in(operation_key: str) -> UUID:
+    """The transfer a wallet_transfer journal entry is for."""
     return UUID(operation_key.split("#", 1)[0].split(":", 1)[1])
 
 
@@ -148,18 +158,35 @@ async def list_unknown_outcomes(db: AsyncSession, *, now: datetime | None = None
         operation = await journal.get(transfer_key(transfer))
         if operation is not None and operation.state in UNKNOWN_STATES:
             continue  # listed above, through its journal entry
-        items.append(StuckItem(
-            kind="unfinished_transfer", id=transfer.id, action="wallet_transfer",
-            state=f"pending; journal: {operation.state if operation else 'no entry'}",
-            age=_age(transfer.created_at, now), may_still_be_running=False, context=await _transfer_context(db, transfer),
-        ))
+        items.append(await transfer_item(db, transfer, now=now, operation=operation))
     return items
+
+
+_NO_ENTRY = object()
+
+
+async def transfer_item(db: AsyncSession, transfer: WalletTransfer, *, now: datetime | None = None,
+                        operation=_NO_ENTRY) -> StuckItem:
+    """One pending transfer, as the list shows it: through its journal entry while ToroForge's
+    answer is unknown, or as an unfinished transfer (no entry, or an answer never applied)."""
+    now = now or _now()
+    if operation is _NO_ENTRY:
+        operation = await ExternalOperations(db).get(transfer_key(transfer))
+    if operation is not None and operation.state in UNKNOWN_STATES:
+        age = _age(operation.created_at, now)
+        return StuckItem(kind="operation", id=operation.id, action=operation.action, state=operation.state, age=age,
+                         may_still_be_running=operation.state == "in_flight" and age < STILL_RUNNING,
+                         context=await _operation_context(db, operation))
+    return StuckItem(
+        kind="unfinished_transfer", id=transfer.id, action="wallet_transfer",
+        state=f"pending; journal: {operation.state if operation else 'no entry'}",
+        age=_age(transfer.created_at, now), may_still_be_running=False, context=await _transfer_context(db, transfer))
 
 
 async def _operation_context(db: AsyncSession, operation: ExternalOperation) -> dict[str, str]:
     context = {"failure": operation.failure_code or "-"}
     if operation.action == "wallet_transfer":
-        transfer = await db.get(WalletTransfer, _transfer_id(operation.operation_key))
+        transfer = await db.get(WalletTransfer, transfer_id_in(operation.operation_key))
         if transfer:
             context.update(await _transfer_context(db, transfer))
     elif operation.action.startswith("wallet_"):
@@ -171,7 +198,7 @@ async def _operation_context(db: AsyncSession, operation: ExternalOperation) -> 
         patient = await db.get(Patients, operation.resource_id)
         if patient:
             context["clinic"] = str(patient.clinic_id)
-    else:  # appointment_create, commslog, popup: key is "<action>:<clinic id>:<event hash>"
+    else:  # appointment_create, commslog, popup, crm_*: key is "<action>:<clinic id>:<...>"
         parts = operation.operation_key.split(":")
         if len(parts) >= 2:
             context["clinic"] = parts[1]
@@ -255,7 +282,7 @@ async def _resolve_operation(db: AsyncSession, operation: ExternalOperation, *, 
     action, key = operation.action, operation.operation_key
     transfer = None
     if action == "wallet_transfer":
-        transfer = await db.scalar(select(WalletTransfer).where(WalletTransfer.id == _transfer_id(key)).with_for_update().limit(1))
+        transfer = await db.scalar(select(WalletTransfer).where(WalletTransfer.id == transfer_id_in(key)).with_for_update().limit(1))
         if transfer is None or transfer.status != WalletTransferStatus.PENDING:
             raise Conflict("The transfer behind this operation is not pending; check it before resolving")
 
@@ -269,7 +296,7 @@ async def _resolve_operation(db: AsyncSession, operation: ExternalOperation, *, 
     else:
         ExternalOperations.retire(operation, failure_code="operator_confirmed_not_done")
         if transfer is not None:
-            await _fail_transfer(db, transfer, reason="Confirmed not sent at ToroForge",
+            await _fail_transfer(db, transfer, reason=NOT_SENT_AT_TOROFORGE,
                                  by=_closed_by(resolved_by, note))
 
     record_audit(db, entity_type="external_operation", entity_id=operation.id,
@@ -282,7 +309,7 @@ async def _resolve_operation(db: AsyncSession, operation: ExternalOperation, *, 
     if happened and transfer is not None:
         # Post the balances now from the confirmed result; nothing is sent to ToroForge again.
         await ToroForgeWalletTransferService(db, transfer_client=None).post_confirmed_transfer(
-            transfer.id, result, reused=False)
+            transfer.id, result, reused=False, by=_closed_by(resolved_by, note))
         return "Transfer recorded as completed; both wallet balances are updated."
     if happened:
         return "Recorded as done. The next retry of this action reuses the result instead of calling the provider."
@@ -302,7 +329,7 @@ async def _resolve_unfinished_transfer(db: AsyncSession, transfer: WalletTransfe
         # Nothing records whether ToroForge was called. Add the entry as "outcome unknown", and
         # settle it like any other transfer: Toronet, or a person, says whether money moved.
         request = {"to": transfer.to_wallet_id, "amount_minor": transfer.amount_minor, "currency": transfer.currency}
-        operation = ExternalOperation(id=uuid4(), operation_key=transfer_key(transfer), resource_id=transfer.from_wallet_id,
+        operation = ExternalOperation(id=uuid4(), operation_key=transfer_key(transfer), resource_id=transfer.to_wallet_id,
                                       action="wallet_transfer", request_hash=request_fingerprint(request),
                                       state="uncertain", failure_code="no_journal_entry",
                                       request_encrypted=encrypt_json_secret(json.loads(json.dumps(request, default=str))))
@@ -323,7 +350,7 @@ async def _resolve_unfinished_transfer(db: AsyncSession, transfer: WalletTransfe
     if confirmed:
         await db.commit()
         await ToroForgeWalletTransferService(db, transfer_client=None).post_confirmed_transfer(
-            transfer.id, decode_json_secret(operation.result_encrypted), reused=False)
+            transfer.id, decode_json_secret(operation.result_encrypted), reused=False, by=_closed_by(resolved_by, note))
         return "Transfer recorded as completed from ToroForge's confirmation; both wallet balances are updated."
     await _fail_transfer(db, transfer, reason="Refused by ToroForge", by=_closed_by(resolved_by, note))
     await db.commit()
@@ -413,18 +440,22 @@ AUTOMATIC_CHECK = "automatic check"
 class AutoResult:
     item: StuckItem
     finding: Finding
-    outcome: str  # "resolved", "would resolve" (dry run), "waiting", "needs a person" or "error"
+    outcome: str  # "resolved", "waiting", "needs a person" or "error"
     summary: str
 
 
-async def auto_resolve(db: AsyncSession, checks, *, dry_run: bool = False) -> list[AutoResult]:
-    """Check every stuck action with its provider and resolve the clear ones.
+async def auto_resolve(db: AsyncSession, checks) -> list[AutoResult]:
+    """Check every stuck action with its provider and resolve the clear ones. The worker's sweep
+    runs it every few minutes. Treasury transfers are not among them: each is checked on its
+    own schedule, and the DSO is told (billing.transfer_confirmation).
 
     Unclear answers, provider errors and calls that may still be running are left
-    untouched for the next run or for a person. dry_run reports without changing anything.
+    untouched for the next run or for a person.
     """
     results = []
     for item in await list_unknown_outcomes(db):
+        if item.action == "wallet_transfer":
+            continue
         if item.age < STILL_RUNNING:
             finding = Finding(WAITING, "Started less than 10 minutes ago; it may still be running")
             results.append(AutoResult(item, finding, "waiting", finding.evidence))
@@ -440,9 +471,6 @@ async def auto_resolve(db: AsyncSession, checks, *, dry_run: bool = False) -> li
         if finding.outcome in (WAITING, UNCLEAR):
             label = "waiting" if finding.outcome == WAITING else "needs a person"
             results.append(AutoResult(item, finding, label, finding.evidence))
-            continue
-        if dry_run:
-            results.append(AutoResult(item, finding, "would resolve", finding.evidence))
             continue
         try:
             summary = await resolve(db, item.id, happened=finding.outcome == HAPPENED,
