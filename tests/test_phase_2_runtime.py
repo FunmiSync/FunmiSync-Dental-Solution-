@@ -423,6 +423,9 @@ class ApiBehaviorTests(unittest.TestCase):
         receipts = additions["funding_receipts"]  # reviewed 2026-12-10: a top-up's receipt; bell notices without a clinic
         assert not receipts["openapi_paths"]
         expected["components"]["schemas"].update(receipts["openapi_schemas"])
+        expiry = additions["top_up_expiry"]  # reviewed 2026-12-10: an unpaid top-up expires; its bell notice
+        assert not expiry["openapi_paths"]
+        expected["components"]["schemas"].update(expiry["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):

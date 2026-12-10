@@ -79,6 +79,9 @@ class ApiContractTests(unittest.TestCase):
         receipts = additions["funding_receipts"]  # reviewed 2026-12-10: a top-up's receipt; bell notices without a clinic
         assert not receipts["contract_routes"]
         expected["schemas"].update(receipts["contract_schemas"])
+        expiry = additions["top_up_expiry"]  # reviewed 2026-12-10: an unpaid top-up expires; its bell notice
+        assert not expiry["contract_routes"]
+        expected["schemas"].update(expiry["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

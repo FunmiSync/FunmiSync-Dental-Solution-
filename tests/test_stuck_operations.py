@@ -2,6 +2,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -590,7 +591,10 @@ class FundingTestCase(ReconciliationTestCase):
                              external_wallet_address="0xabc", kyc_verified=True, currency="USD", cached_balance_minor=0)
         self.db.add(self.wallet)
         await self.db.commit()
-        self.client = SimpleNamespace(initialize_payment=AsyncMock(side_effect=TimeoutError("no answer")),
+        # The API stopped while waiting for ToroForge (a deploy restarting it): the start's row is
+        # saved, its answer never is. Any answer, or an error, settles a start at once (owner,
+        # 2026-12-10); only this leaves one pending, for the stuck-actions check.
+        self.client = SimpleNamespace(initialize_payment=AsyncMock(side_effect=asyncio.CancelledError()),
                                       client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
         self.service = ToroForgeFundingService(self.db, self.client)
 
@@ -600,7 +604,7 @@ class FundingTestCase(ReconciliationTestCase):
             success_url="https://example.com/ok", cancel_url="https://example.com/no", started_by=FUMISYNC)
 
     async def stuck_funding(self, *, old=True):
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(asyncio.CancelledError):
             await self.initialize()
         [item] = await reconciliation.list_unknown_outcomes(self.db)
         if old:
@@ -1176,7 +1180,10 @@ class StuckActionsWorkerTests(TransferTestCase):
 
 class AutomaticFundingTests(FundingTestCase):
     def payment_record(self, txid, amount="10"):
-        return {"TX_ID": txid, "TX_Address": "0xABC", "TX_Currency": "USD", "TX_Amount": amount}
+        # As ToroForge really shows it (test_toroforge_replies): what reaches the wallet is
+        # TX_AmountToken in dollars; TX_Amount is the card charge in cents, never matched.
+        return {"TX_ID": txid, "TX_Address": "0xABC", "TX_Currency": "usd", "TX_AmountToken": amount,
+                "TX_Amount": str(int(float(amount) * 100) + 33)}
 
     async def test_the_one_unlinked_payment_is_linked_but_not_credited(self):
         item = await self.stuck_funding()
@@ -1206,7 +1213,7 @@ class AutomaticFundingTests(FundingTestCase):
         self.assertEqual((closed.actor_name, closed.actor_kind), ("FumiSync (automatic)", "fumisync"))
 
     async def test_a_payment_shown_with_our_fee_is_still_found(self):
-        # ToroForge's docs do not say whether TX_Amount includes our fee (owner, 2026-12-09): either is found.
+        # ToroForge's docs do not say whether its amount includes our fee (owner, 2026-12-09): either is found.
         item = await self.stuck_funding()
         payment = await self.db.get(PaymentTransaction, item.id)
         payment.fee_minor = 3  # 0.3% of 10.00

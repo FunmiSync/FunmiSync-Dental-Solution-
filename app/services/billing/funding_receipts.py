@@ -9,8 +9,8 @@
 
 The receipt shows the total paid: what went into the wallet, FumiSync's fee, and ToroForge's
 processing fee, which the customer pays on ToroForge's payment page. ToroForge's payment record
-reports that fee (TX_Fee); funding_service saves it on the payment (provider_fee_minor), for the
-accounts. A record without it makes a receipt that says so, and leaves it out of the total.
+reports that fee (TX_Fee, in cents: billing.toroforge_records); funding_service saves it on the
+payment (provider_fee_minor), for the accounts. A record without it makes a receipt that says so, and leaves it out of the total.
 
 funding_service.record_verified_funding_success calls tell() in the transaction that credits the
 wallet, so the receipt is saved with the money; it commits, then rings the email worker. A top-up
@@ -18,15 +18,12 @@ is credited once (that path returns early when it already was), so it is told on
 """
 import logging
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from uuid import uuid4
 
 from app.config import settings
-from app.infrastructure.providers.toroforge.exceptions import ToroForgeValidationError
 from app.models.entities import Dso, PaymentTransaction, RegisteredClinics, UserNotification, Users, Wallet
 from app.services import account_emails
 from app.services.audit_logs import wallet_label
-from app.services.billing.money import checked_decimal, currency_decimals
 from app.services.billing_service import money_from_minor
 from app.services.clinic_notices import dso_team
 from app.services.clinic_time import zone
@@ -38,19 +35,6 @@ KIND = "wallet_topped_up"
 METHODS = {"card": "Card", "bank": "Bank transfer"}
 # A receipt waits this long for email to work (EMAIL_FROM unset, the server down), then is dropped.
 RECEIPT_DEADLINE = timedelta(days=7)
-
-
-def reported_fee_minor(record, currency: str) -> int | None:
-    """ToroForge's processing fee in its payment record (TX_Fee), in minor units (cents); None when
-    the record has none, or not a readable amount. Rounded to the cent, as a card is charged."""
-    value = record.get("TX_Fee") if isinstance(record, dict) else None
-    if value is None:
-        return None
-    try:  # blank or not a number: checked_decimal refuses it
-        fee = checked_decimal(value, allow_zero=True) * (Decimal(10) ** currency_decimals(currency))
-        return int(fee.quantize(Decimal(1), rounding=ROUND_HALF_UP))
-    except (ToroForgeValidationError, InvalidOperation, ValueError):
-        return None
 
 
 def shown(amount_minor: int, currency: str) -> str:

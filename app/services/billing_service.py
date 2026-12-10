@@ -238,6 +238,17 @@ def to_wallet_item(
     )
 
 
+# A top-up nobody paid in time, closed by the worker (billing.top_up_confirmation). Its ledger
+# row is failed (no money moved); the wallet's activity calls it "expired".
+EXPIRED_STAGE = "expired_unpaid"
+
+
+def ledger_row_status(entry: WalletLedgerEntry) -> str:
+    if entry.status == LedgerStatus.FAILED and (entry.details or {}).get("stage") == EXPIRED_STAGE:
+        return "expired"
+    return entry.status.value
+
+
 def to_ledger_row(
     *,
     entry: WalletLedgerEntry,
@@ -270,7 +281,7 @@ def to_ledger_row(
         ),
         event_subtitle=ledger_event_subtitle(entry),
         direction=entry.direction.value,
-        status=entry.status.value,
+        status=ledger_row_status(entry),
         amount_minor=entry.amount_minor,
         amount=money_amount_string(
             amount_minor=entry.amount_minor,

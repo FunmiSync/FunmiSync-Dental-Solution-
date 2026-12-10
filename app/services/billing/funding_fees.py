@@ -10,8 +10,9 @@ the merchant wants to have on this transaction", added to what the customer pays
   USD only: a flat fee in dollars means nothing for a naira wallet.
 
 Both settings are 0, so no fee, until switched on. ToroForge's docs do not say whether its
-payment record's TX_Amount is then the amount or the amount with the fee, so a top-up's record
-is matched on either (amounts_toroforge_may_report).
+payment record's TX_AmountToken (what goes into the wallet) is then the amount or the amount with
+the fee, so a top-up's record is matched on either (amounts_toroforge_may_report). The first real
+record had no fee of ours, so it could not tell.
 """
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
@@ -79,5 +80,6 @@ def quote(*, amount: str, payment_type: str, currency: str) -> toroforge_funding
 
 
 def amounts_toroforge_may_report(payment: PaymentTransaction) -> set[int]:
-    """The TX_Amount a top-up's payment record may show: the amount, or the amount with our fee."""
+    """What a top-up's payment record may show going into the wallet (TX_AmountToken,
+    toroforge_records): the amount, or the amount with our fee."""
     return {payment.amount_minor, payment.amount_minor + (payment.fee_minor or 0)}
