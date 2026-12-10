@@ -1,18 +1,16 @@
 {
   "wallets": {
-    "ddl": "\nCREATE TABLE wallets (\n\tdso_id UUID, \n\tclinic_id UUID, \n\tparent_wallet_id UUID, \n\twallet_type wallet_type_enum NOT NULL, \n\tstatus wallet_status_enum DEFAULT 'PENDING' NOT NULL, \n\texternal_wallet_username VARCHAR, \n\texternal_wallet_password_encrypted VARCHAR, \n\texternal_wallet_address VARCHAR, \n\tcurrency VARCHAR DEFAULT 'USD' NOT NULL, \n\tcached_balance_minor BIGINT DEFAULT '0' NOT NULL, \n\tauto_debit_enabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tlast_balance_sync_at TIMESTAMP WITH TIME ZONE, \n\tkyc_verified BOOLEAN DEFAULT 'false' NOT NULL, \n\tfailure_reason VARCHAR, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tupdated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_wallet_clinic_type UNIQUE (clinic_id, wallet_type), \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(parent_wallet_id) REFERENCES wallets (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE wallets (\n\tdso_id UUID, \n\tclinic_id UUID, \n\tparent_wallet_id UUID, \n\twallet_type wallet_type_enum NOT NULL, \n\tstatus wallet_status_enum DEFAULT 'ACTIVE' NOT NULL, \n\tname VARCHAR NOT NULL, \n\taddress VARCHAR(18) NOT NULL, \n\tcurrency VARCHAR DEFAULT 'USD' NOT NULL, \n\tcached_balance_minor BIGINT DEFAULT '0' NOT NULL, \n\tauto_debit_enabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tupdated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_wallet_clinic_type UNIQUE (clinic_id, wallet_type), \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(parent_wallet_id) REFERENCES wallets (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_wallets_auto_debit_enabled ON wallets (auto_debit_enabled)",
       "CREATE INDEX ix_wallets_clinic_id ON wallets (clinic_id)",
       "CREATE INDEX ix_wallets_dso_id ON wallets (dso_id)",
-      "CREATE INDEX ix_wallets_external_wallet_address ON wallets (external_wallet_address)",
-      "CREATE INDEX ix_wallets_external_wallet_username ON wallets (external_wallet_username)",
-      "CREATE INDEX ix_wallets_kyc_verified ON wallets (kyc_verified)",
       "CREATE INDEX ix_wallets_parent_wallet_id ON wallets (parent_wallet_id)",
       "CREATE INDEX ix_wallets_status ON wallets (status)",
       "CREATE INDEX ix_wallets_wallet_type ON wallets (wallet_type)",
       "CREATE INDEX ix_walletss_dso_clinic_parent ON wallets (dso_id, clinic_id, parent_wallet_id)",
       "CREATE UNIQUE INDEX ix_wallets_id ON wallets (id)",
+      "CREATE UNIQUE INDEX uq_wallet_address ON wallets (address)",
       "CREATE UNIQUE INDEX uq_wallet_dso_treasury ON wallets (dso_id) WHERE wallet_type = 'DSO_TREASURY'"
     ]
   },
@@ -157,12 +155,10 @@
     ]
   },
   "wallet_transfers": {
-    "ddl": "\nCREATE TABLE wallet_transfers (\n\tfrom_wallet_id UUID NOT NULL, \n\tto_wallet_id UUID NOT NULL, \n\tinitiated_by_user_id UUID, \n\tamount_minor BIGINT NOT NULL, \n\tcurrency VARCHAR DEFAULT 'USD' NOT NULL, \n\tstatus wallet_transfer_status_enum DEFAULT 'PENDING' NOT NULL, \n\texternal_transaction_id VARCHAR, \n\tidempotency_key VARCHAR NOT NULL, \n\tcompleted_at TIMESTAMP WITH TIME ZONE, \n\tfailure_reason VARCHAR, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tnext_check_at TIMESTAMP WITH TIME ZONE, \n\tperson_told_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(from_wallet_id) REFERENCES wallets (id) ON DELETE CASCADE, \n\tFOREIGN KEY(to_wallet_id) REFERENCES wallets (id) ON DELETE CASCADE, \n\tFOREIGN KEY(initiated_by_user_id) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE wallet_transfers (\n\tfrom_wallet_id UUID NOT NULL, \n\tto_wallet_id UUID NOT NULL, \n\tinitiated_by_user_id UUID, \n\tamount_minor BIGINT NOT NULL, \n\tcurrency VARCHAR DEFAULT 'USD' NOT NULL, \n\tstatus wallet_transfer_status_enum DEFAULT 'PENDING' NOT NULL, \n\tidempotency_key VARCHAR NOT NULL, \n\tcompleted_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tFOREIGN KEY(from_wallet_id) REFERENCES wallets (id) ON DELETE CASCADE, \n\tFOREIGN KEY(to_wallet_id) REFERENCES wallets (id) ON DELETE CASCADE, \n\tFOREIGN KEY(initiated_by_user_id) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
-      "CREATE INDEX ix_wallet_transfers_external_transaction_id ON wallet_transfers (external_transaction_id)",
       "CREATE INDEX ix_wallet_transfers_from_wallet_id ON wallet_transfers (from_wallet_id)",
       "CREATE INDEX ix_wallet_transfers_initiated_by_user_id ON wallet_transfers (initiated_by_user_id)",
-      "CREATE INDEX ix_wallet_transfers_next_check_at ON wallet_transfers (next_check_at)",
       "CREATE INDEX ix_wallet_transfers_status ON wallet_transfers (status)",
       "CREATE INDEX ix_wallet_transfers_to_wallet_id ON wallet_transfers (to_wallet_id)",
       "CREATE UNIQUE INDEX ix_wallet_transfers_id ON wallet_transfers (id)",

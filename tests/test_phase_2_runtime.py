@@ -300,13 +300,13 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
         for operation, expected in (("created", "Appointment Created"), ("updated", "Appointment Updated")):
             self.assertEqual(what_happened(SimpleNamespace(operation=operation, appointment_status="Scheduled")), expected)
 
-    async def test_wallet_commit_invalidates_clinic_and_dso_views(self):
-        from billing.toroforge.toroforge_service.wallet_service import ToroForgeWalletService
-        row = SimpleNamespace(clinic_id=uuid4(), dso_id=uuid4())
-        service = ToroForgeWalletService(fake_async_session(), MagicMock(), MagicMock())
+    async def test_opening_a_wallet_invalidates_its_views(self):
+        from billing.toroforge.toroforge_service.wallet_service import WalletService
+        dso_id = uuid4()
+        service = WalletService(fake_async_session(scalar=None))  # no wallet yet, the name is free
         with patch("billing.toroforge.toroforge_service.wallet_service.invalidate_billing_scope") as invalidate:
-            await service.commit_wallet(row, action="test", log_ctx={})
-        invalidate.assert_awaited_once_with(clinic_id=row.clinic_id, dso_id=row.dso_id)
+            await service.open_dso_wallet(dso_id=dso_id, name="Bright Smiles", by_user_id=uuid4())
+        invalidate.assert_awaited_once_with(clinic_id=None, dso_id=dso_id)
 
     async def test_funding_commit_invalidates_affected_scope(self):
         from billing.toroforge.toroforge_service.funding_service import ToroForgeFundingService
@@ -426,6 +426,16 @@ class ApiBehaviorTests(unittest.TestCase):
         expiry = additions["top_up_expiry"]  # reviewed 2026-12-10: an unpaid top-up expires; its bell notice
         assert not expiry["openapi_paths"]
         expected["components"]["schemas"].update(expiry["openapi_schemas"])
+        cancel = additions["top_up_cancel"]  # reviewed 2026-12-10: the payer cancels a top-up from ToroForge's page
+        expected["paths"].update(cancel["openapi_paths"])
+        expected["components"]["schemas"].update(cancel["openapi_schemas"])
+        wallets = additions["virtual_wallets"]  # reviewed 2026-12-10: wallets are FumiSync's own; no KYC
+        for path in wallets["openapi_removed_paths"]:
+            expected["paths"].pop(path)
+        expected["paths"].update(wallets["openapi_paths"])
+        expected["components"]["schemas"].update(wallets["openapi_schemas"])
+        for name in wallets["openapi_removed_schemas"]:
+            expected["components"]["schemas"].pop(name)
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):

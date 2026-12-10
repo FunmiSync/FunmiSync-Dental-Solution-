@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000018"])
+        self.assertEqual(script.get_heads(),["f4a100000019"])
+        self.assertEqual(script.get_revision("f4a100000019").down_revision,"f4a100000018")
         self.assertEqual(script.get_revision("f4a100000018").down_revision,"f4a100000017")
         self.assertEqual(script.get_revision("f4a100000017").down_revision,"f4a100000016")
         self.assertEqual(script.get_revision("f4a100000016").down_revision,"f4a100000015")
@@ -656,29 +657,83 @@ class MigrationPreparationTests(unittest.TestCase):
                          (model.type.compile(dialect),model.nullable,model.server_default.arg))
         with patch.object(module,"op",MagicMock()) as down:module.downgrade()
         down.drop_column.assert_called_once_with("payment_transactions","fee_minor")
-    def test_transfer_confirmation_migration_adds_what_the_model_declares(self):
-        # f4a100000014: a treasury transfer ToroForge never answered (billing.transfer_confirmation).
+    def test_transfer_confirmation_migration_adds_its_two_columns(self):
+        # f4a100000014: a treasury transfer ToroForge never answered. Both columns are gone since
+        # f4a100000019 (a transfer is a move in FumiSync's ledger), so this checks the revision alone.
         import importlib.util
-        from sqlalchemy.dialects import postgresql
-        from app.models.entities import WalletTransfer
         spec=importlib.util.spec_from_file_location("transfer_confirmation_migration",
                                                     "alembic/versions/f4a100000014_transfer_confirmation.py")
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
         fake=MagicMock()
         with patch.object(module,"op",fake):module.upgrade()
-        model=WalletTransfer.__table__;dialect=postgresql.dialect()
         added={call.args[1].name:call.args[1] for call in fake.add_column.call_args_list}
         self.assertEqual({call.args[0] for call in fake.add_column.call_args_list},{"wallet_transfers"})
         self.assertEqual(set(added),{"next_check_at","person_told_at"})
-        for name,column in added.items():
-            self.assertEqual((column.type.compile(dialect),column.nullable,column.server_default),
-                             (model.c[name].type.compile(dialect),model.c[name].nullable,model.c[name].server_default),name)
-        [index]=[index for index in model.indexes if index.name=="ix_wallet_transfers_next_check_at"]
-        fake.create_index.assert_called_once_with(index.name,"wallet_transfers",[c.name for c in index.columns])
+        self.assertTrue(all(column.nullable for column in added.values()))
+        fake.create_index.assert_called_once_with("ix_wallet_transfers_next_check_at","wallet_transfers",["next_check_at"])
         with patch.object(module,"op",MagicMock()) as down:module.downgrade()
         down.drop_index.assert_called_once_with("ix_wallet_transfers_next_check_at",table_name="wallet_transfers")
         self.assertEqual({call.args for call in down.drop_column.call_args_list},
                          {("wallet_transfers","next_check_at"),("wallet_transfers","person_told_at")})
+    def virtual_wallets_migration(self, pending=0):
+        import importlib.util
+        spec=importlib.util.spec_from_file_location("virtual_wallets_migration",
+                                                    "alembic/versions/f4a100000019_virtual_wallets.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        fake.get_bind.return_value.execute.return_value.scalar.return_value=pending  # transfers still pending
+        with patch.object(module,"op",fake):module.upgrade()
+        return fake
+    def test_virtual_wallets_migration_leaves_what_the_model_declares(self):
+        # f4a100000019: wallets are FumiSync's own, a name, an address and a balance (owner, 2026-12-10).
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import Base, Wallet, WalletTransfer
+        fake=self.virtual_wallets_migration()
+        dialect=postgresql.dialect()
+        added=[call.args for call in fake.add_column.call_args_list]
+        self.assertEqual([(table,column.name) for table,column in added],[("wallets","name"),("wallets","address")])
+        for table,column in added:
+            model=Wallet.__table__.c[column.name]
+            self.assertEqual(column.type.compile(dialect),model.type.compile(dialect),column.name)
+            fake.alter_column.assert_any_call("wallets",column.name,nullable=False)  # once every wallet has one
+            self.assertFalse(model.nullable)
+        # The address is unique; the name is not (owner, 2026-12-10).
+        [index]=[call for call in fake.create_index.call_args_list]
+        self.assertEqual((index.args,index.kwargs),(("uq_wallet_address","wallets",["address"]),{"unique":True}))
+        [model_index]=[i for i in Wallet.__table__.indexes if i.name=="uq_wallet_address"]
+        self.assertTrue(model_index.unique)
+        self.assertEqual([i.name for i in Wallet.__table__.indexes if "name" in {c.name for c in i.columns}],[])
+        fake.alter_column.assert_any_call("wallets","status",server_default="ACTIVE")
+        self.assertEqual(Wallet.__table__.c["status"].server_default.arg,"ACTIVE")
+        dropped={call.args for call in fake.drop_column.call_args_list}
+        self.assertEqual({column for table,column in dropped if table=="wallets"},
+                         {"external_wallet_username","external_wallet_password_encrypted","external_wallet_address",
+                          "last_balance_sync_at","kyc_verified","failure_reason","external_wallet_id"})
+        self.assertEqual({column for table,column in dropped if table=="wallet_transfers"},
+                         {"next_check_at","person_told_at","external_transaction_id","failure_reason"})
+        for table,column in dropped:
+            self.assertNotIn(column,{"wallets":Wallet,"wallet_transfers":WalletTransfer}[table].__table__.c,column)
+        fake.drop_table.assert_called_once_with("wallet_creation_requests")
+        self.assertNotIn("wallet_creation_requests",Base.metadata.tables)
+        executed=" ".join(str(call.args[0]) for call in fake.execute.call_args_list)
+        for words in ("wallet_creation_request_status_enum","DELETE FROM external_operations",
+                      "DELETE FROM outbound_emails","status = 'ACTIVE' WHERE status IN ('PENDING', 'FAILED')"):
+            self.assertIn(words,executed)
+    def test_virtual_wallets_migration_gives_addresses_the_app_accepts(self):
+        # The migration keeps its own copy of the address maker (a migration never imports the app,
+        # which changes after it): the copy's addresses must read as the app's.
+        import importlib.util
+        from app.domain.wallet_address import normalize_address
+        spec=importlib.util.spec_from_file_location("virtual_wallets_migration",
+                                                    "alembic/versions/f4a100000019_virtual_wallets.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        made={module.new_address() for _ in range(500)}
+        self.assertEqual(len(made),500)
+        for address in made:
+            self.assertEqual(normalize_address(address),address)
+    def test_virtual_wallets_migration_refuses_while_a_transfer_is_pending_at_toroforge(self):
+        with self.assertRaisesRegex(RuntimeError,"2 transfer\\(s\\) are still pending at ToroForge"):
+            self.virtual_wallets_migration(pending=2)
     def test_first_load_migration_adds_what_the_model_declares(self):
         # f4a100000013: each clinic's start (services.first_load), and the first load's mark on line events.
         import importlib.util

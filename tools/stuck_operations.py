@@ -1,21 +1,19 @@
 """See and resolve, by hand, outside actions whose outcome is unknown.
 
-When ToroForge or OpenDental does not answer, the app parks the action and refuses to repeat it
-until what really happened is known. The worker finds that out by itself (owner, 2026-12-09: no
+When ToroForge or a dental system does not answer, the app parks the action and refuses to repeat
+it until what really happened is known. The worker finds that out by itself (owner, 2026-12-09: no
 command to run): every few minutes it asks the provider, read-only, and settles what is clear
-(app.infrastructure.workers.stuck_actions); a treasury transfer is looked up on Toronet from a
-minute after it was sent. What it cannot tell (two transactions alike, a balance that does not add
-up) raises an alert for our team; check the provider, then record the answer here. Every
-resolution is written to the audit log; for a treasury transfer, the DSO is told as well.
+(app.infrastructure.workers.stuck_actions). What it cannot tell raises an alert for our team; check
+the provider, then record the answer here. Every resolution is written to the audit log.
 
     .venv/bin/python -m tools.stuck_operations list
-    .venv/bin/python -m tools.stuck_operations resolve <id> --happened --set TX_ID=abc123 --by "Funmi" --note "seen in ToroForge"
-    .venv/bin/python -m tools.stuck_operations resolve <id> --not-done --by "Funmi" --note "no transaction in ToroForge"
+    .venv/bin/python -m tools.stuck_operations resolve <id> --happened --set AptNum=123 --by "Funmi" --note "seen in OpenDental"
+    .venv/bin/python -m tools.stuck_operations resolve <id> --not-done --by "Funmi" --note "no payment in ToroForge"
 
 Values needed with --happened (read them off the provider):
-    wallet_transfer: TX_ID        appointment_create: AptNum     patient_create: PatNum
-    wallet_keystore: address      wallet_tns: address, username  funding_start: TX_ID
-    wallet_password_rotation, commslog, popup: nothing extra
+    appointment_create: AptNum     patient_create: PatNum         funding_start: TX_ID
+    crm_contact_create: contact_ref                               crm_appointment_create: appointment_ref
+    commslog, popup: nothing extra
 """
 import argparse
 import asyncio
@@ -24,7 +22,6 @@ from uuid import UUID
 
 from app.infrastructure.database import AsyncSessionLocal, engine
 from app.services import reconciliation_service as reconciliation
-from app.services.billing import transfer_confirmation
 from app.services.errors import ServiceError
 
 
@@ -70,8 +67,6 @@ async def run_resolve(args) -> int:
             await db.rollback()
             print(f"Not resolved: {exc.detail}")
             return 1
-        # A treasury transfer: the DSO hears what became of it, as when the worker settles one.
-        await transfer_confirmation.settled_by_hand(db, args.id)
     print(summary)
     return 0
 

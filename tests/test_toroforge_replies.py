@@ -61,6 +61,14 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(replies.records({"data": ["junk", REAL_RECORD]}), [REAL_RECORD])
         self.assertEqual(replies.records(None), [])
 
+    def test_only_a_reply_with_a_records_list_is_an_answer(self):
+        """A lookup that found nothing still sends its (empty) list; an error sends none."""
+        self.assertTrue(replies.answered(REAL_LOOKUP))
+        self.assertTrue(replies.answered({"result": True, "data": []}))
+        for failed in ({"result": False, "message": "No transaction found"}, {"data": None}, {"data": {}}, {}, None):
+            with self.subTest(failed=failed):
+                self.assertFalse(replies.answered(failed))
+
     def test_the_wallets_amount_is_tx_amount_token_in_dollars(self):
         self.assertEqual(replies.wallet_amount_minor(REAL_RECORD, "USD"), 500)
         self.assertEqual(replies.wallet_amount_minor({"TX_AmountToken": "12.50"}, "USD"), 1250)
@@ -91,6 +99,25 @@ class RecordTests(unittest.TestCase):
                 self.assertFalse(replies.unpaid({**REAL_RECORD, **change}))
         # A record without these fields cannot be called unpaid: it is never expired on a guess.
         self.assertFalse(replies.unpaid({"TX_ID": "TX1"}))
+
+    def test_a_paid_record_shows_every_sign_of_payment_and_its_chain_transaction(self):
+        minted = paid(ChainTXID="0xminted")
+        self.assertTrue(replies.paid(minted))
+        self.assertTrue(replies.paid({**paid(), "TX_ChainTXID": "0xminted"}))
+        # Paid at the checkout but not minted into the project wallet yet: it waits.
+        self.assertFalse(replies.paid(paid()))
+        for field in replies.PAID_FIELDS:
+            with self.subTest(at_zero=field):
+                self.assertFalse(replies.paid({**minted, field: 0}))
+            with self.subTest(left_out=field):
+                # A field ToroForge left out is no sign of payment: money is added on proof, never on a gap.
+                self.assertFalse(replies.paid({key: value for key, value in minted.items() if key != field}))
+        # A chain transaction alone, with nothing else, proves nothing about who paid.
+        self.assertFalse(replies.paid({"TX_ID": "TX1", "ChainTXID": "0xminted"}))
+        for bad in ("abc", "NaN", None):
+            with self.subTest(bad=bad):
+                self.assertFalse(replies.paid({**minted, "TX_PaidAmount": bad}))
+        self.assertFalse(replies.paid(None))
 
 
 if __name__ == "__main__":

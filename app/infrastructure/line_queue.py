@@ -26,7 +26,6 @@ STOP_CHANGES_JOB = "app.infrastructure.workers.appointments.stop_practice_change
 STOP_CHANGES_TIMEOUT = 2 * 60  # a few calls to the dental system, each waiting its turn
 RESEND_CHANGES_JOB = "app.infrastructure.workers.appointments.resend_practice_changes_job"
 FIRST_LOAD_JOB = "app.infrastructure.workers.appointments.first_load_job"
-TRANSFER_CHECK_JOB = "app.infrastructure.workers.stuck_actions.transfer_check_job"
 STUCK_ACTIONS_JOB = "app.infrastructure.workers.stuck_actions.stuck_actions_job"
 # Asking ToroForge and the dental systems about stuck actions: a few calls each, with timeouts.
 STUCK_ACTIONS_TIMEOUT = 10 * 60
@@ -123,17 +122,6 @@ async def ring_first_load(clinic_id: UUID) -> None:
                                 result_ttl=SWEEP_EVERY, failure_ttl=24 * 60 * 60)
     except Exception:
         logger.exception("Could not queue the clinic's first-load job", extra={"clinic_id": str(clinic_id)})
-
-
-async def ring_transfer_check(transfer_id: UUID, *, at: datetime) -> None:
-    """Book the worker's next look at Toronet for a transfer ToroForge never answered
-    (billing.transfer_confirmation). Best effort: if Redis fails, the transfer's next_check_at waits
-    in Postgres and the recovery sweep finds it within SWEEP_EVERY."""
-    try:
-        await asyncio.to_thread(appointments_queue.enqueue_at, at, TRANSFER_CHECK_JOB, transfer_id,
-                                job_timeout=STUCK_ACTIONS_TIMEOUT, result_ttl=SWEEP_EVERY, failure_ttl=24 * 60 * 60)
-    except Exception:
-        logger.exception("Could not book the transfer's next check", extra={"wallet_transfer_id": str(transfer_id)})
 
 
 async def ring_stuck_actions() -> None:

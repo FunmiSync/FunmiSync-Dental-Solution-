@@ -1,7 +1,9 @@
 from __future__ import annotations
 import logging 
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -12,7 +14,8 @@ from app.models.entities import LedgerDirection, LedgerEntryType, LedgerStatus, 
 from app.infrastructure import line_queue
 from app.services.billing import funding_receipts, toroforge_records
 from app.services.billing.funding_fees import amounts_toroforge_may_report, funding_fee
-from app.services.billing.money import coerce_amount_decimal, to_amount_minor, to_provider_amount_string, extract_address_balance_minor
+from app.services.billing.money import coerce_amount_decimal, currency_decimals, to_amount_minor, to_provider_amount_string
+from app.services.billing.project_wallet import pay_to_address
 
 logger = logging.getLogger(__name__)
 from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_scope
@@ -29,6 +32,15 @@ class StartWithoutId(ToroForgeError):
     """ToroForge answered a payment's start without its id. It gives one whenever it takes a
     payment (owner, 2026-12-10), so it did not: the start is failed at once, its link never shown.
     Not a ToroForgeValidationError: the API answers 502, ToroForge's fault and not the form's."""
+
+
+def returning_to(url: str, payment_id: UUID) -> str:
+    """The page ToroForge's checkout sends the payer back to, naming this payment ("payment=<id>"),
+    so the page works on the payment it came from: someone with two top-ups open never checks, or
+    cancels, the other one. The link's other parameters are kept."""
+    parts = urlsplit(url)
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "payment"]
+    return urlunsplit(parts._replace(query=urlencode([*query, ("payment", str(payment_id))])))
 
 
 class ToroForgeFundingService:
@@ -79,10 +91,6 @@ class ToroForgeFundingService:
             amount=amount_decimal,
             currency=normalized_currency,
         )
-        provider_amount = to_provider_amount_string(
-            amount=amount_decimal,
-            currency=normalized_currency,
-        )
 
 
         if normalized_payment_type not in {"card", "bank"}:
@@ -95,18 +103,19 @@ class ToroForgeFundingService:
         if  wallet.status  != WalletStatus.ACTIVE:
             raise ToroForgeValidationError("Wallet must be active before funding")
         
-        if not wallet.external_wallet_address:
-            raise ToroForgeValidationError("Wallet has no external ToroForge address")
-        
-        if wallet.kyc_verified is not True:
-            raise ToroForgeValidationError("Wallet Kyc has not been Verified")
-
         if normalized_currency != wallet.currency.strip().upper() or normalized_currency not in {"USD", "NGN"}:
             raise ToroForgeValidationError("Funding currency must match the wallet and support verification")
 
-        # FumiSync's fee, paid on top; ToroForge collects it with the payment (funding_fees).
+        # FumiSync's fee, paid on top (funding_fees). The payer is charged the amount and the fee as
+        # one payment into FumiSync's project wallet, so the fee lands there with the rest; the
+        # wallet's balance in our ledger gets the amount only.
         fee = funding_fee(payment_type=normalized_payment_type, amount_minor=amount_minor,
                           currency=normalized_currency)
+        paid_to = pay_to_address()
+        provider_amount = to_provider_amount_string(
+            amount=Decimal(amount_minor + fee.fee_minor) / 10 ** currency_decimals(normalized_currency),
+            currency=normalized_currency,
+        )
 
         
         idempotency_key = f"funding:{wallet_id}:{hash_lookup(request_id)}"
@@ -193,10 +202,9 @@ class ToroForgeFundingService:
                 "stage": "local_pending_created",
                 "request_fingerprint": fingerprint,
                 "request_id": request_id,
-                "wallet_address": wallet.external_wallet_address,
+                "paid_to": paid_to,  # checked against ToroForge's record of the payment
                 "payment_type": normalized_payment_type,
                 "provider_amount": provider_amount,
-                "commission_rate": fee.commission_rate,
             },
             succeeded_at = None,
             failed_at = None
@@ -257,12 +265,11 @@ class ToroForgeFundingService:
                 adminpwd=self.payment_client.client.config.adminpwd,
                 currency=normalized_currency,
                 token=normalized_token,
-                address=wallet.external_wallet_address,
+                address=paid_to,
                 amount=provider_amount,
-                success_url=success_url,
-                cancel_url=cancel_url,
+                success_url=returning_to(success_url, payment.id),
+                cancel_url=returning_to(cancel_url, payment.id),
                 payment_type=normalized_payment_type,
-                commission_rate=fee.commission_rate,
                 payer_name=payer_name,
                 payer_address=payer_address,
                 payer_city=payer_city,
@@ -411,10 +418,11 @@ class ToroForgeFundingService:
         if wallet.status != WalletStatus.ACTIVE:
             raise ToroForgeValidationError("Wallet must be active before verifying deposit")
 
-        external_wallet_address = wallet.external_wallet_address
-        if not external_wallet_address:
-            raise ToroForgeValidationError("Wallet has no external ToroForge address")
-        
+        if payment.status == PaymentTransactionStatus.SUCCEEDED:
+            # Already added (by the worker, or an earlier check): our own records answer, so the
+            # payer is told the money is there even while ToroForge is down.
+            return await self.already_added(payment, wallet, normalized_txid)
+
         provider_response = await self.payment_client.get_payment_by_txid(
         admin=self.payment_client.client.config.admin,
         adminpwd=self.payment_client.client.config.adminpwd,
@@ -430,7 +438,6 @@ class ToroForgeFundingService:
         matched_record = self.find_matching_fiat_transaction(
             records=records,
             payment=payment,
-            wallet=wallet,
             txid=normalized_txid,
         )
 
@@ -438,21 +445,11 @@ class ToroForgeFundingService:
             raise ToroForgeValidationError(
                 "Deposit transaction does not match this funding request"
             )
-        if toroforge_records.unpaid(matched_record):
+        if not toroforge_records.paid(matched_record):
             raise ToroForgeValidationError("ToroForge says this payment has not been paid yet")
         
         if wallet.currency.strip().upper() != payment.currency.strip().upper():
             raise ToroForgeValidationError("Wallet currency does not match payment currency")
-
-        # Second, independent check: the deposit must already be in the wallet on
-        # Toronet, not only logged by the payment gateway. Compared under row lock below.
-        onchain_balance_minor = None
-        if payment.status != PaymentTransactionStatus.SUCCEEDED:
-            balance_response = await self.payment_client.get_address_balance(address=external_wallet_address)
-            onchain_balance_minor = extract_address_balance_minor(
-                balance_response=balance_response,
-                currency=payment.currency,
-            )
 
         posted = await self.record_verified_funding_success(
                 by=checked_by,
@@ -461,7 +458,6 @@ class ToroForgeFundingService:
                     **provider_response,
                     "matched_record": matched_record,
                 },
-                onchain_balance_minor=onchain_balance_minor,
             )
 
         return {
@@ -474,17 +470,39 @@ class ToroForgeFundingService:
     
 
 
+    async def already_added(self, payment: PaymentTransaction, wallet: Wallet, txid: str) -> dict[str, Any]:
+        """A top-up already in the wallet, as a check of it answers: from our records alone, for
+        the ToroForge id it was added with and no other."""
+        if (payment.external_payment_id or "").strip() != txid:
+            raise ToroForgeValidationError("Deposit transaction does not match this funding request")
+        ledger = await self.get_ledger_for_payment(payment.id)
+        if ledger is None or ledger.status != LedgerStatus.POSTED:
+            raise ReconciliationRequired("Funding ledger requires reconciliation")
+        return {
+            "payment_transaction_id": str(payment.id),
+            "ledger_entry_id": str(ledger.id),
+            "wallet_id": str(wallet.id),
+            "new_cached_balance_minor": wallet.cached_balance_minor,
+            "status": PaymentTransactionStatus.SUCCEEDED.value,
+            "currency": payment.currency,
+            "txid": txid,
+            "provider_response": self.extract_provider_response(payment.details or {}),
+        }
+
+
     def find_matching_fiat_transaction(
         self,
         *,
         records: list[dict[str, Any]],
         payment: PaymentTransaction,
-        wallet: Wallet,
         txid: str,
     ) -> dict[str, Any] | None:
-        
+        """ToroForge's record of this top-up: its id, currency and amount, paid into the address
+        the payment was started with (FumiSync's project wallet; before 2026-12-10, the
+        customer's own ToroForge wallet)."""
         expected_currency = payment.currency.strip().upper()
-        expected_address = (wallet.external_wallet_address or "").strip().lower()
+        details = payment.details or {}
+        expected_address = str(details.get("paid_to") or details.get("wallet_address") or "").strip().lower()
         expected_txid = (payment.external_payment_id or "").strip()
         if not expected_txid or expected_txid != txid.strip() or not expected_address:
             return None
@@ -508,7 +526,6 @@ class ToroForgeFundingService:
             *,
             payment_transaction_id: UUID,
             provider_response: dict[str, Any],
-            onchain_balance_minor: int | None,
             by: Actor,
             succeeded_at: datetime | None = None
     ) -> dict[str, Any]:
@@ -572,18 +589,14 @@ class ToroForgeFundingService:
             if not external_payment_id:
                 raise ToroForgeValidationError("Verified success payload is missing txid")
             record = provider_response.get("matched_record")
-            if (not record or toroforge_records.unpaid(record) or not self.find_matching_fiat_transaction(
-                    records=[record], payment=payment, wallet=wallet, txid=external_payment_id)):
+            if (not record or not toroforge_records.paid(record) or not self.find_matching_fiat_transaction(
+                    records=[record], payment=payment, txid=external_payment_id)):
                 raise ToroForgeValidationError("Deposit lacks a successful provider response with matching transaction details")
             
             payment.external_payment_id = external_payment_id
             new_balance_minor = wallet.cached_balance_minor + payment.amount_minor
             if new_balance_minor > MAX_MINOR:
                 raise ToroForgeValidationError("Wallet balance exceeds supported limits")
-            # Compared against the locked wallet row, so two deposits verified at the same
-            # moment cannot both pass against the same on-chain balance.
-            if onchain_balance_minor is None or onchain_balance_minor < new_balance_minor:
-                raise ToroForgeValidationError("ToroForge wallet balance does not show this deposit yet")
 
             payment.status = PaymentTransactionStatus.SUCCEEDED
             payment.failure_reason = None
@@ -609,7 +622,6 @@ class ToroForgeFundingService:
             }
 
             wallet.cached_balance_minor = new_balance_minor
-            wallet.last_balance_sync_at = succeeded_at
             label = await wallet_label(self.db, wallet)
             record_event(self.db, by=by, action="funding_succeeded", category="money",
                          summary=f"{money(payment.amount_minor, payment.currency)} added to {label}",

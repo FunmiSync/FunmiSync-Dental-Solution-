@@ -3,12 +3,11 @@
 When a transfer from the DSO's wallet is credited to one of its clinics, everyone on that clinic's
 team gets a notice in the bell: "Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet." No email.
 
-They are told when the money lands, never when it is sent. A transfer ToroForge does not confirm at
-once waits, and may still fail: told at sending, the team would count money that never came. So the
-notice is written where the clinic's wallet is credited, in the same transaction:
-wallet_transfer_service.post_confirmed_transfer (ToroForge confirmed it at once, or the worker or our
-team confirmed it later) and post_late_arrival (marked not sent, then found made after all). Each
-credits a transfer once, so the team is told once.
+They are told when the money lands, which is the moment the transfer is saved: a transfer is a
+move in FumiSync's ledger (owner, 2026-12-10). So the notice is written in the same transaction,
+by wallet_transfer_service.transfer_from_dso_to_clinic; a retry with the same key answers with the
+transfer already made and writes nothing, so the team is told once. A refused transfer tells
+nobody.
 
 The notice has the kind of a top-up's (funding_receipts.KIND, "wallet_topped_up"): money came into
 a wallet the reader can see. The bell links it to the clinic's wallet.

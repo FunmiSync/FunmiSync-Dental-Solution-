@@ -1,4 +1,4 @@
-"""Who may view, manage, fund or create a ToroForge wallet.
+"""Who may view, fund or create a wallet.
 
 These guards sit beside app/security/rbac.py and, like it, raise
 HTTPException so controllers can call them before any provider work starts.
@@ -24,7 +24,7 @@ async def get_wallet_for_access_check(*, db: AsyncSession, wallet_id: UUID) -> W
     # Load the whole row. Services later in the same request get this same object back
     # from the session, and refresh() reloads only the columns of its first load; with
     # load_only here, a refreshed wallet lost its other columns, and reading one made the
-    # async session fail with MissingGreenlet (seen on /kyc-status?refresh=true).
+    # async session fail with MissingGreenlet.
     wallet = await db.scalar(select(Wallet).where(Wallet.id == wallet_id).limit(1))
 
     if not wallet:
@@ -43,25 +43,6 @@ async def require_wallet_view_access(*, db: AsyncSession, user_id: UUID, wallet:
 
     if wallet.dso_id is not None:
         await require_dso_access(db=db, user_id=user_id, dso_id=wallet.dso_id)
-        return
-
-    raise _unlinked_wallet()
-
-
-async def require_wallet_manage_access(*, db: AsyncSession, user_id: UUID, wallet: Wallet) -> None:
-    """KYC and password changes: standalone clinic or DSO treasury wallets only."""
-    if wallet.clinic_id is not None and wallet.dso_id is not None:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="KYC for clinics under a DSO must be completed at the DSO level",
-        )
-
-    if wallet.clinic_id is not None:
-        await require_clinic_manage(db=db, user_id=user_id, clinic_id=wallet.clinic_id)
-        return
-
-    if wallet.dso_id is not None:
-        await require_dso_manage(db=db, user_id=user_id, dso_id=wallet.dso_id)
         return
 
     raise _unlinked_wallet()

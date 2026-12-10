@@ -31,14 +31,6 @@ class ToroForgeValidationError(ToroForgeError):
     pass
 
 
-class ToroForgeDuplicateNameError(ToroForgeValidationError):
-    pass
-
-
-class ToroForgeWalletCreationError(ToroForgeError):
-    pass
-
-
 class DefinitiveRejection(ToroForgeValidationError, _DefinitiveRejection):
     """A well-formed provider response explicitly rejects a write.
 

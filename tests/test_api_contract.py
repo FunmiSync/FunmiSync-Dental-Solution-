@@ -82,6 +82,17 @@ class ApiContractTests(unittest.TestCase):
         expiry = additions["top_up_expiry"]  # reviewed 2026-12-10: an unpaid top-up expires; its bell notice
         assert not expiry["contract_routes"]
         expected["schemas"].update(expiry["contract_schemas"])
+        cancel = additions["top_up_cancel"]  # reviewed 2026-12-10: the payer cancels a top-up from ToroForge's page
+        expected["routes"].extend(cancel["contract_routes"])
+        expected["schemas"].update(cancel["contract_schemas"])
+        wallets = additions["virtual_wallets"]  # reviewed 2026-12-10: wallets are FumiSync's own; no KYC
+        removed = {(r["method"], r["path"]) for r in wallets["removed_routes"]}
+        changed = {(r["method"], r["path"]): r for r in wallets["contract_routes"]}
+        expected["routes"] = [changed.get((r["method"], r["path"]), r) for r in expected["routes"]
+                              if (r["method"], r["path"]) not in removed]
+        expected["schemas"].update(wallets["contract_schemas"])
+        for name in wallets["contract_removed_schemas"]:
+            expected["schemas"].pop(name)
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

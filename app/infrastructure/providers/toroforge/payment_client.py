@@ -7,9 +7,10 @@ from app.infrastructure.providers.toroforge.client import ToroForgeClient
 from app.infrastructure.providers.toroforge.exceptions import DefinitiveRejection
 
 
-# paymentinitialize's exchange: 72 mints the top-up straight into the customer's wallet, so our
-# admin wallet no longer fronts it (enabled for us by ToroForge, owner 2026-12-10). 0 was
-# "dispensed to the customer's address from the merchant address".
+# paymentinitialize's exchange: 72 mints the top-up straight into the address paid, FumiSync's
+# project wallet (billing.project_wallet), so no wallet of ours fronts it (enabled for us by
+# ToroForge, owner 2026-12-10). 0 was "dispensed to the customer's address from the merchant
+# address".
 MINT = "72"
 
 

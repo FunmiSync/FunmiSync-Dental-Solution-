@@ -9,10 +9,10 @@ tab was closed) left it pending for good.
 Now the worker's sweep asks ToroForge about each one, every few minutes, from FIRST_CHECK_AFTER
 (the payer may still be on the checkout page before that) (workers.stuck_actions):
 
-- ToroForge's record shows it paid and Toronet shows the money in the wallet: added, the same way
-  the payer's own check adds it (funding_service.record_verified_funding_success), receipt and
-  notices included;
-- paid, but Toronet does not show it yet: asked again, never expired;
+- ToroForge's record shows it paid and minted into FumiSync's project wallet
+  (toroforge_records.paid): added to the wallet's balance, the same way the payer's own check adds
+  it (funding_service.record_verified_funding_success), receipt and notices included;
+- paid by its record, but not minted yet: asked again, never expired;
 - not paid (no record, or the record says so) EXPIRE_AFTER after it started (an hour, the owner's
   choice): closed as expired, no money taken, and whoever started it gets a notice in the bell
   (`top_up_expired`). Nobody else was waiting for it, so nobody else is told;
@@ -20,8 +20,12 @@ Now the worker's sweep asks ToroForge about each one, every few minutes, from FI
 - a record for this id that does not match the top-up (another wallet or amount): left pending
   for a person, with an error in the log.
 
-A link paid after it expired is still credited: an expired top-up is asked about once every
-LATE_CHECK_EVERY for LATE_FOR more, and added should the payment show up ("arrived late").
+The payer can also close it at once: ToroForge's checkout page has a cancel button, which brings
+them back to FumiSync's "Payment cancelled" page, and that page cancels it (cancel, owner
+2026-12-10). FumiSync asks ToroForge first: a payment already there is added, never cancelled.
+
+A link paid after it expired or was cancelled is still credited: such a top-up is asked about once
+every LATE_CHECK_EVERY for LATE_FOR more, and added should the payment show up ("arrived late").
 """
 import logging
 from datetime import datetime, timedelta, timezone
@@ -36,11 +40,11 @@ from app.models.entities import (
     LedgerStatus, PaymentTransaction, PaymentTransactionStatus, RegisteredClinics, UserNotification, Users, Wallet,
 )
 from app.security.encryption import encrypt_json_secret
-from app.services.audit_logs import FUMISYNC, money, money_log, record_event, wallet_label
+from app.services.audit_logs import FUMISYNC, money, money_log, person, record_event, wallet_label
 from app.services.billing import funding_receipts, toroforge_records
 from app.services.billing.funding_service import ToroForgeFundingService
-from app.services.billing.money import extract_address_balance_minor
-from app.services.billing_service import EXPIRED_STAGE
+from app.services.billing_service import CANCELLED_STAGE, EXPIRED_STAGE
+from app.services.errors import NotFound, PermissionDenied
 from app.services.reconciliation_checks import as_utc
 
 logger = logging.getLogger(__name__)
@@ -50,22 +54,27 @@ EXPIRE_AFTER = timedelta(hours=1)  # the owner's choice, 2026-12-10
 LATE_FOR = timedelta(days=7)
 LATE_CHECK_EVERY = timedelta(hours=1)
 
-# The payment's and the ledger's failure reason; the wallet's activity says "Expired".
+# The payment's and the ledger's failure reason; the wallet's activity says "Expired" or "Cancelled".
 EXPIRED = "No payment reached ToroForge within an hour; no money was taken"
+CANCELLED = "Cancelled on ToroForge's checkout page; no money was taken"
 NOTICE = "top_up_expired"  # the bell's kind
 
 # What a check comes to (the sweep counts them).
 ADDED, ARRIVED_LATE, EXPIRED_NOW, STILL_EXPIRED = "added", "arrived late", "expired", "still expired"
 WAITING, NEEDS_PERSON, ERROR, SETTLED = "waiting", "needs a person", "error", "settled"
+# What cancelling comes to (the payer's page shows it): closed with no money taken (now, or
+# before: cancelled, expired or failed), added (ToroForge has the payment), or left pending.
+CANCELLED_NOW, STILL_PENDING = "cancelled", "pending"
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _is_expired(payment: PaymentTransaction) -> bool:
+def _closed_unpaid(payment: PaymentTransaction) -> bool:
+    """Expired, or cancelled by the payer: watched for a late payment."""
     return (payment.status == PaymentTransactionStatus.CANCELED
-            and (payment.details or {}).get("stage") == EXPIRED_STAGE)
+            and (payment.details or {}).get("stage") in (EXPIRED_STAGE, CANCELLED_STAGE))
 
 
 def _last_asked(payment: PaymentTransaction) -> datetime:
@@ -77,8 +86,8 @@ def _last_asked(payment: PaymentTransaction) -> datetime:
 
 
 async def due(db: AsyncSession, *, now: datetime | None = None) -> list[UUID]:
-    """Top-ups to ask ToroForge about now: pending ones whose checkout link came back, and expired
-    ones still watched for a late payment whose hourly look is due."""
+    """Top-ups to ask ToroForge about now: pending ones whose checkout link came back, and ones
+    closed unpaid (expired or cancelled) still watched for a late payment whose hourly look is due."""
     now = now or _now()
     pending = (await db.scalars(select(PaymentTransaction.id).where(
         PaymentTransaction.purpose == "wallet_funding",
@@ -93,7 +102,7 @@ async def due(db: AsyncSession, *, now: datetime | None = None) -> list[UUID]:
         PaymentTransaction.failed_at >= now - LATE_FOR,
     ).order_by(PaymentTransaction.created_at))).all()
     late = [payment.id for payment in watched
-            if _is_expired(payment) and _last_asked(payment) <= now - LATE_CHECK_EVERY]
+            if _closed_unpaid(payment) and _last_asked(payment) <= now - LATE_CHECK_EVERY]
     return [*pending, *late]
 
 
@@ -123,13 +132,13 @@ async def check(db: AsyncSession, payment_id: UUID, payments, *, now: datetime |
     payment = await db.get(PaymentTransaction, payment_id, populate_existing=True)
     if payment is None or not payment.external_payment_id:
         return SETTLED
-    late = _is_expired(payment)
+    late = _closed_unpaid(payment)
     if payment.status != PaymentTransactionStatus.PENDING and not late:
         return SETTLED  # the payer's own check, or another sweep, settled it meanwhile
     log_ctx = {"payment_transaction_id": str(payment.id), "external_payment_id": payment.external_payment_id}
     wallet = await db.get(Wallet, payment.wallet_id) if payment.wallet_id else None
-    if wallet is None or not wallet.external_wallet_address:
-        logger.error("A top-up's wallet or its address is missing; a person must check it", extra=log_ctx)
+    if wallet is None:
+        logger.error("A top-up's wallet is missing; a person must check it", extra=log_ctx)
         return NEEDS_PERSON
 
     config = payments.client.config
@@ -141,15 +150,27 @@ async def check(db: AsyncSession, payment_id: UUID, payments, *, now: datetime |
                        type(exc).__name__, extra=log_ctx)
         return ERROR
 
+    if not toroforge_records.answered(answer):
+        # No records list at all (an error while ToroForge's API is down): it is not an answer, so
+        # the top-up is never expired on it. Its message is not logged: ToroForge's messages
+        # repeat wallet addresses.
+        logger.warning("ToroForge's answer about a top-up had no records (keys: %s); asked again on the next "
+                       "sweep", sorted(answer) if isinstance(answer, dict) else type(answer).__name__, extra=log_ctx)
+        return ERROR
+
     # ToroForge answers "result": false whatever it found, so its records decide
     # (toroforge_records). No record, or ours saying nobody paid, is no payment yet.
     records = toroforge_records.records(answer)
     service = ToroForgeFundingService(db, payments)
-    match = service.find_matching_fiat_transaction(records=records, payment=payment, wallet=wallet,
+    match = service.find_matching_fiat_transaction(records=records, payment=payment,
                                                    txid=payment.external_payment_id) if records else None
 
-    if match is not None and not toroforge_records.unpaid(match):
+    if match is not None and toroforge_records.paid(match):
         return await _add(db, service, payment, wallet, answer, match, late=late, now=now, log_ctx=log_ctx)
+    if match is not None and not toroforge_records.unpaid(match):
+        # Paid by its record, but not minted into the project wallet yet: never expired on a guess.
+        await _asked(db, payment, now, late=late)
+        return WAITING
     if records and match is None:
         logger.error("ToroForge has a record for this top-up's id that does not match it (wallet, currency or "
                      "amount); a person must check it", extra=log_ctx)
@@ -164,7 +185,7 @@ async def check(db: AsyncSession, payment_id: UUID, payments, *, now: datetime |
 
 
 async def _asked(db: AsyncSession, payment: PaymentTransaction, now: datetime, *, late: bool) -> None:
-    """An expired top-up was asked about: its next look is an hour from now."""
+    """A top-up closed unpaid was asked about: its next look is an hour from now."""
     if late:
         payment.details = {**(payment.details or {}), "checked_at": now.isoformat()}
         await db.commit()
@@ -172,23 +193,15 @@ async def _asked(db: AsyncSession, payment: PaymentTransaction, now: datetime, *
 
 async def _add(db: AsyncSession, service: ToroForgeFundingService, payment: PaymentTransaction, wallet: Wallet,
                answer: dict, match: dict, *, late: bool, now: datetime, log_ctx: dict) -> str:
-    """ToroForge has the payment: add it once Toronet shows the money in the wallet."""
-    try:
-        onchain = extract_address_balance_minor(
-            balance_response=await service.payment_client.get_address_balance(address=wallet.external_wallet_address),
-            currency=payment.currency)
-    except Exception as exc:
-        logger.warning("Could not read the wallet's Toronet balance (%s); asked again on the next sweep",
-                       type(exc).__name__, extra=log_ctx)
-        return ERROR
-
+    """ToroForge has the payment, minted into the project wallet: add it to the wallet's balance."""
     if late:
-        # Paid after it was closed as expired: open it again, so it is added the normal way,
-        # with its receipt and notices. Saved together with the money, or not at all.
+        # Paid after it was closed (expired, or cancelled by the payer): open it again, so it is
+        # added the normal way, with its receipt and notices. Saved together with the money, or not at all.
         payment = await db.scalar(select(PaymentTransaction).where(PaymentTransaction.id == payment.id)
                                   .with_for_update().execution_options(populate_existing=True))
-        if not _is_expired(payment):
+        if not _closed_unpaid(payment):
             return SETTLED
+        closed = "was cancelled" if (payment.details or {}).get("stage") == CANCELLED_STAGE else "expired"
         ledger = await service.get_ledger_for_payment(payment.id, lock=True)
         payment.status, payment.failure_reason, payment.failed_at = PaymentTransactionStatus.PENDING, None, None
         payment.details = {**(payment.details or {}), "stage": "arrived_after_expiry", "checked_at": now.isoformat()}
@@ -197,7 +210,7 @@ async def _add(db: AsyncSession, service: ToroForgeFundingService, payment: Paym
             ledger.details = {**(ledger.details or {}), "stage": "arrived_after_expiry"}
         label = await wallet_label(db, wallet)
         record_event(db, by=FUMISYNC, action="funding_arrived_late", category="money",
-                     summary=f"{money(payment.amount_minor, payment.currency)} for {label} arrived after it expired; "
+                     summary=f"{money(payment.amount_minor, payment.currency)} for {label} arrived after it {closed}; "
                              f"it is added now",
                      target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
         await db.flush()
@@ -205,34 +218,43 @@ async def _add(db: AsyncSession, service: ToroForgeFundingService, payment: Paym
     try:
         await service.record_verified_funding_success(
             payment_transaction_id=payment.id, provider_response={**answer, "matched_record": match},
-            onchain_balance_minor=onchain, by=FUMISYNC)
+            by=FUMISYNC)
     except ToroForgeValidationError:
-        # Most often Toronet does not show the deposit yet. The service rolled everything back,
-        # a reopened expired top-up included; the next sweep asks again.
+        # The service refused it (the balance would pass its limit, say) and rolled everything
+        # back, a reopened closed top-up included; the next sweep asks again.
         logger.info("ToroForge has the payment, but it is not added yet; asked again on the next sweep", extra=log_ctx)
         return WAITING
     return ARRIVED_LATE if late else ADDED
 
 
-async def _expire(db: AsyncSession, service: ToroForgeFundingService, payment_id: UUID, wallet: Wallet, *,
-                  answer: dict, now: datetime) -> str:
-    """No payment after EXPIRE_AFTER: closed, no money taken, and whoever started it is told.
-    answer: ToroForge's reply to the last look, kept with the payment."""
+async def _close(db: AsyncSession, service: ToroForgeFundingService, payment_id: UUID, *, stage: str,
+                 reason: str, answer: dict, now: datetime) -> PaymentTransaction | None:
+    """Close a pending top-up with no money taken, under its row lock: the payment canceled, its
+    ledger row failed. None when it is no longer pending (settled another way meanwhile). Not
+    committed: the caller adds its log line first. answer: ToroForge's reply to the last look."""
     payment = await db.scalar(select(PaymentTransaction).where(PaymentTransaction.id == payment_id)
                               .with_for_update().execution_options(populate_existing=True))
     if payment is None or payment.status != PaymentTransactionStatus.PENDING:
-        return SETTLED
+        return None
     ledger = await service.get_ledger_for_payment(payment.id, lock=True)
     payment.status = PaymentTransactionStatus.CANCELED
-    payment.failure_reason = EXPIRED
+    payment.failure_reason = reason
     payment.failed_at = now
-    payment.details = {**(payment.details or {}), "stage": EXPIRED_STAGE, "checked_at": now.isoformat(),
+    payment.details = {**(payment.details or {}), "stage": stage, "checked_at": now.isoformat(),
                        "provider_response_encrypted": encrypt_json_secret(answer if isinstance(answer, dict) else {})}
     if ledger is not None and ledger.status == LedgerStatus.PENDING:
         ledger.status = LedgerStatus.FAILED
-        ledger.failure_reason = EXPIRED
-        ledger.details = {**(ledger.details or {}), "stage": EXPIRED_STAGE}
+        ledger.failure_reason = reason
+        ledger.details = {**(ledger.details or {}), "stage": stage}
+    return payment
 
+
+async def _expire(db: AsyncSession, service: ToroForgeFundingService, payment_id: UUID, wallet: Wallet, *,
+                  answer: dict, now: datetime) -> str:
+    """No payment after EXPIRE_AFTER: closed, no money taken, and whoever started it is told."""
+    payment = await _close(db, service, payment_id, stage=EXPIRED_STAGE, reason=EXPIRED, answer=answer, now=now)
+    if payment is None:
+        return SETTLED
     label = await wallet_label(db, wallet)
     record_event(db, by=FUMISYNC, action="funding_expired", category="money", status="failed",
                  summary=f"Adding {money(payment.amount_minor, payment.currency)} to {label} expired: no payment "
@@ -243,6 +265,73 @@ async def _expire(db: AsyncSession, service: ToroForgeFundingService, payment_id
     await invalidate_billing_scope(clinic_id=wallet.clinic_id, dso_id=wallet.dso_id)
     logger.info("A top-up nobody paid expired", extra={"payment_transaction_id": str(payment.id)})
     return EXPIRED_NOW
+
+
+async def cancel(db: AsyncSession, payment_id: UUID, payments, *, wallet_id: UUID, by: Users,
+                 now: datetime | None = None) -> str:
+    """The payer pressed cancel on ToroForge's checkout page (owner, 2026-12-10): close the top-up
+    now instead of after the hour. payments: ToroForgePaymentClient.
+
+    ToroForge is asked first. Paid already (in another tab, before cancel was pressed in an old
+    one): it is added, never cancelled. Paid but not minted yet, or a record that does not
+    match: left pending, as the worker leaves it. No payment, or no answer: cancelled, and still
+    watched for a late payment, so money that turns up anyway is added (LATE_FOR).
+
+    Only whoever started it may cancel it: the page that does it is in their browser. Returns
+    CANCELLED_NOW, ADDED or STILL_PENDING; one closed or added before says so without asking."""
+    now = now or _now()
+    payment = await db.scalar(select(PaymentTransaction).where(
+        PaymentTransaction.id == payment_id, PaymentTransaction.wallet_id == wallet_id,
+        PaymentTransaction.purpose == "wallet_funding").execution_options(populate_existing=True))
+    if payment is None:
+        raise NotFound("Top-up not found")
+    if payment.started_by_user_id != by.id:
+        raise PermissionDenied("Only the person who started this top-up can cancel it")
+    if payment.status == PaymentTransactionStatus.SUCCEEDED:
+        return ADDED
+    if payment.status != PaymentTransactionStatus.PENDING:
+        return CANCELLED_NOW  # cancelled, expired or failed before: no money was taken
+    log_ctx = {"payment_transaction_id": str(payment.id), "external_payment_id": payment.external_payment_id}
+    if not payment.external_payment_id:
+        # Only an API restart mid-start leaves one: the stuck check closes it (nobody got its link).
+        return STILL_PENDING
+    wallet = await db.get(Wallet, payment.wallet_id)
+
+    service = ToroForgeFundingService(db, payments)
+    config = payments.client.config
+    try:
+        answer = await payments.get_payment_by_txid(admin=config.admin, adminpwd=config.adminpwd,
+                                                    txid=payment.external_payment_id)
+    except Exception as exc:
+        logger.warning("Could not ask ToroForge about a top-up being cancelled (%s); cancelled, and still "
+                       "watched for a late payment", type(exc).__name__, extra=log_ctx)
+        answer = {}
+    else:
+        records = toroforge_records.records(answer)
+        match = service.find_matching_fiat_transaction(records=records, payment=payment,
+                                                       txid=payment.external_payment_id) if records else None
+        if match is not None and toroforge_records.paid(match):
+            added = await _add(db, service, payment, wallet, answer, match, late=False, now=now, log_ctx=log_ctx)
+            return ADDED if added == ADDED else STILL_PENDING
+        if match is not None and not toroforge_records.unpaid(match):
+            return STILL_PENDING  # paid by its record, not minted yet: never cancelled
+        if records and match is None:
+            logger.error("ToroForge has a record for this top-up's id that does not match it (wallet, currency or "
+                         "amount); a person must check it", extra=log_ctx)
+            return STILL_PENDING
+
+    payment = await _close(db, service, payment_id, stage=CANCELLED_STAGE, reason=CANCELLED, answer=answer, now=now)
+    if payment is None:  # settled another way while ToroForge was asked
+        return await cancel(db, payment_id, payments, wallet_id=wallet_id, by=by, now=now)
+    label = await wallet_label(db, wallet)
+    record_event(db, by=person(by), action="funding_cancelled", category="money", status="failed",
+                 summary=f"Cancelled adding {money(payment.amount_minor, payment.currency)} to {label} on "
+                         f"ToroForge's checkout page. No money was taken.",
+                 target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
+    await db.commit()
+    await invalidate_billing_scope(clinic_id=wallet.clinic_id, dso_id=wallet.dso_id)
+    logger.info("A top-up was cancelled on ToroForge's checkout page", extra=log_ctx)
+    return CANCELLED_NOW
 
 
 async def _tell_who_started_it(db: AsyncSession, payment: PaymentTransaction, wallet: Wallet, label: str) -> None:

@@ -79,7 +79,7 @@ async def wallet_label(db, wallet: Wallet) -> str:
 
 
 def wallet_log(wallet: Wallet) -> dict:
-    """A wallet's own events (created, KYC) are in its owner's log: its clinic's (also inside
+    """A wallet's own events (it was created) are in its owner's log: its clinic's (also inside
     a DSO), or the DSO's for the DSO's wallet."""
     return {"clinic_id": wallet.clinic_id} if wallet.clinic_id else {"dso_id": wallet.dso_id}
 

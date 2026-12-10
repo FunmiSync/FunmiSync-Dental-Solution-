@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import asyncio
 import unittest
 from unittest.mock import AsyncMock, patch
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 from runtime_support import configure_test_environment, guarded_local_services
 configure_test_environment()
@@ -18,24 +18,22 @@ from app.infrastructure.database import reload_expired
 from app.infrastructure import line_queue
 from app.infrastructure.workers import appointments as sweep_worker, stuck_actions
 from app.models.entities import (
-    Appointments, Audit_logs, Dso, ExternalOperation, LedgerStatus, OutboundEmail, Patients, PaymentProvider,
-    PaymentTransaction, PaymentTransactionStatus, RegisteredClinics, RoleAssignment, RoleType, ScopeType, SyncAlert,
-    UserNotification, Users, Wallet, WalletLedgerEntry, WalletStatus, WalletTransfer, WalletTransferStatus, WalletType,
+    Appointments, Audit_logs, ExternalOperation, LedgerStatus, Patients, PaymentTransaction, PaymentTransactionStatus,
+    RegisteredClinics, Wallet, WalletLedgerEntry, WalletStatus, WalletType,
 )
 from app.schemas.api import AppointmentRequest
-from app.security.encryption import decode_json_secret, decode_secret, encrypt_json_secret, encrypt_secret
-from app.services import notification_service, reconciliation_service as reconciliation, sync_alerts
+from app.security.encryption import decode_json_secret
+from app.services import reconciliation_service as reconciliation
 from app.services.appointment_service import AppointmentService, OpenDentalSyncError
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from app.integrations.practice.opendental.client import OpenDentalNotFoundError
 from app.services.audit_logs import FUMISYNC
+from app.services.billing import top_up_confirmation
 from app.services.billing.funding_service import ToroForgeFundingService
-from app.services.billing import transfer_confirmation
-from app.services.billing.wallet_transfer_service import CONFIRMING, ToroForgeWalletTransferService, TransferStillConfirming
 from app.services.errors import Conflict, InvalidRequest, NotFound
-from app.services.external_operations import ExternalOperations, ReconciliationRequired, stored_request
+from app.services.external_operations import ExternalOperations
 from app.integrations.practice.ports import ChairBooking
-from app.services.reconciliation_checks import NOT_DONE, UNCLEAR, Finding, ProviderChecks, as_utc, look_elsewhere_for_patient
+from app.services.reconciliation_checks import NOT_DONE, UNCLEAR, Finding, ProviderChecks, look_elsewhere_for_patient
 from clinic_rows import connections
 
 _guard = None
@@ -61,8 +59,8 @@ class ReconciliationTestCase(unittest.IsolatedAsyncioTestCase):
         self.db, self.engine = await local_session()
         # Registered at once, so a setup that fails later still closes the database.
         self.addAsyncCleanup(close_local_session, self.db, self.engine)
-        self.caches = [patch(f"app.services.{module}.invalidate_billing_scope")
-                       for module in ("billing.wallet_transfer_service", "billing.funding_service", "reconciliation_service")]
+        # Closing a funding start empties the wallet pages' cache, in Redis.
+        self.caches = [patch("app.services.billing.funding_service.invalidate_billing_scope")]
         for cache in self.caches:
             cache.start()
             self.addCleanup(cache.stop)
@@ -70,19 +68,14 @@ class ReconciliationTestCase(unittest.IsolatedAsyncioTestCase):
 
     def fake_providers(self):
         """Read-only provider clients for the automatic checks; tests set what they answer."""
-        self.toronet = AsyncMock(return_value=[])
-        self.toronet_balance = AsyncMock(return_value="100")  # the treasury's 100.00 USD, as our records say
-        self.fiat = AsyncMock(return_value=[])
-        self.tns_lookup = AsyncMock(return_value=None)
-        self.verify_key = AsyncMock(return_value=False)
+        self.toroforge_payment = AsyncMock(return_value=None)  # ToroForge's record of one top-up
         self.opendental = SimpleNamespace(search_patients=AsyncMock(return_value=[]),
                                           get_appointments_in_operatory=AsyncMock(return_value=[]),
                                           get_patient_appointments=AsyncMock(return_value=[]))
         return ProviderChecks(
-            self.db, transfers=SimpleNamespace(get_dollar_transactions=self.toronet, get_dollar_balance=self.toronet_balance),
-            payments=SimpleNamespace(get_payments_for_address=self.fiat,
+            self.db,
+            payments=SimpleNamespace(get_payment_by_txid=self.toroforge_payment,
                                      client=SimpleNamespace(config=SimpleNamespace(admin="admin", adminpwd="pwd"))),
-            tns=SimpleNamespace(get_address_for_name=self.tns_lookup), keystore=SimpleNamespace(verify_key=self.verify_key),
             practice_for=lambda clinic: OpenDentalPractice(self.opendental))
 
     async def auto(self, **options):
@@ -95,203 +88,6 @@ class ReconciliationTestCase(unittest.IsolatedAsyncioTestCase):
 
     async def audit_actions(self):
         return [row.action for row in (await self.db.scalars(select(Audit_logs))).all()]
-
-
-class TransferTestCase(ReconciliationTestCase):
-    """Bright Smiles' treasury sends to Test, one of its clinics. Tola owns the DSO; Bisi, a manager
-    on its team, sends the money. ToroForge never answers unless a test says it does."""
-
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        self.tola = Users(id=uuid4(), full_name="Tola", email="tola@dso.example", password="unused")
-        self.bisi = Users(id=uuid4(), full_name="Bisi", email="bisi@dso.example", password="unused")
-        dso = Dso(id=uuid4(), name="Bright Smiles", user_id=self.tola.id)
-        self.dso_id = dso.id
-        clinic = clinic_row(dso_id=self.dso_id)
-        self.clinic_id = clinic.id
-        self.sender = Wallet(id=uuid4(), dso_id=self.dso_id, wallet_type=WalletType.DSO_TREASURY, status=WalletStatus.ACTIVE,
-                             currency="USD", cached_balance_minor=10000, external_wallet_address="0xsender",
-                             external_wallet_password_encrypted=encrypt_secret("password"))
-        self.receiver = Wallet(id=uuid4(), clinic_id=self.clinic_id, dso_id=self.dso_id, wallet_type=WalletType.CLINIC,
-                               status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0,
-                               external_wallet_address="0xreceiver")
-        self.db.add_all([self.tola, self.bisi, dso, clinic, self.sender, self.receiver])
-        self.db.add_all([RoleAssignment(id=uuid4(), user_id=user.id, scope_type=ScopeType.DSO, role=role, dso_id=dso.id)
-                         for user, role in ((self.tola, RoleType.ADMIN), (self.bisi, RoleType.MANAGER))])
-        await self.db.commit()
-        self.client = SimpleNamespace(make_inter_wallet_transfer=AsyncMock(side_effect=TimeoutError("no answer")))
-        self.service = ToroForgeWalletTransferService(self.db, self.client)
-        self.booked = AsyncMock()       # the worker's next look, booked in Redis
-        self.emails_rung = AsyncMock()  # the worker sending the emails waiting in Postgres
-        for active in (patch.object(line_queue, "ring_transfer_check", self.booked),
-                       patch.object(line_queue, "ring_account_emails", self.emails_rung),
-                       patch.object(sync_alerts, "invalidate_dso_clinic_list_cache", AsyncMock())):
-            active.start()
-            self.addCleanup(active.stop)
-
-    async def send(self, key="first", clinic_id=None):
-        return await self.service.transfer_from_dso_to_clinic(dso_id=self.dso_id, clinic_id=clinic_id or self.clinic_id,
-                                                              amount="25", currency="USD", idempotency_key=key,
-                                                              initiated_by_user_id=self.bisi.id)
-
-    async def stuck_transfer(self):
-        answer = await self.send()
-        self.assertEqual((answer["status"], answer["message"]), ("pending", CONFIRMING))
-        self.transfer_id = UUID(answer["wallet_transfer_id"])
-        [item] = await reconciliation.list_unknown_outcomes(self.db)
-        return item
-
-    async def balances(self):
-        await self.db.refresh(self.sender)
-        await self.db.refresh(self.receiver)
-        return self.sender.cached_balance_minor, self.receiver.cached_balance_minor
-
-    def toroforge_answers(self, txid):
-        self.client.make_inter_wallet_transfer.side_effect = None
-        self.client.make_inter_wallet_transfer.return_value = {"result": True, "data": [{"TX_ID": txid}]}
-
-    async def transfer(self, transfer_id=None):
-        return await self.db.get(WalletTransfer, transfer_id or self.transfer_id, populate_existing=True)
-
-    async def confirm(self, transfer_id=None):
-        """One of the worker's looks at Toronet."""
-        return await transfer_confirmation.check(self.db, transfer_id or self.transfer_id, self.fake_providers_checks)
-
-    async def all_older(self, by):
-        """Every transfer and journal entry, sent `by` ago."""
-        then = datetime.now(timezone.utc) - by
-        for row in [*(await self.db.scalars(select(WalletTransfer))).all(),
-                    *(await self.db.scalars(select(ExternalOperation))).all()]:
-            if getattr(row, "next_check_at", None) is not None:  # its booked look moves back with it
-                row.next_check_at = as_utc(row.next_check_at) - (as_utc(row.created_at) - then)
-            row.created_at = then
-        await self.db.commit()
-        self.started = datetime.now(timezone.utc) - by
-
-    async def notices(self):
-        return sorted((row.user_id, row.kind, row.message) for row in (await self.db.scalars(select(UserNotification))).all())
-
-    async def emails(self):
-        rows = (await self.db.scalars(select(OutboundEmail).order_by(OutboundEmail.to_email))).all()
-        return [(row.to_email, row.kind, decode_json_secret(row.data)["state"]) for row in rows]
-
-    async def alerts(self, code):
-        return [(row.audience, row.resolved_at is None) for row in (await self.db.scalars(
-            select(SyncAlert).where(SyncAlert.code == code))).all()]
-
-    def told(self, words):
-        """The notice each of the DSO's team has: Tola and Bisi."""
-        return sorted((user.id, transfer_confirmation.NOTICE, words) for user in (self.tola, self.bisi))
-
-    def emailed(self, state):
-        return [("bisi@dso.example", "transfer_update", state), ("tola@dso.example", "transfer_update", state)]
-
-
-ARRIVED_WORDS = "Your transfer of 25.00 USD to Test arrived. ToroForge took longer than usual to confirm it."
-NOT_SENT_WORDS = ("Your transfer of 25.00 USD to Test was not sent: ToroForge shows the money never left the treasury. "
-                  "You can send it again.")
-CHECKING_WORDS = ("Your transfer of 25.00 USD to Test is still being confirmed with ToroForge, and our team is checking "
-                  "it. Its amount stays set aside in the treasury until then.")
-ARRIVED_LATE_WORDS = ("Your transfer of 25.00 USD to Test, marked as not sent, arrived after all. If you sent it again, "
-                      "Test received it twice: check its balance.")
-
-
-class TransferResolutionTests(TransferTestCase):
-    """Our team settles one by hand (tools.stuck_operations resolve) when the worker cannot."""
-
-    async def test_listing_shows_what_to_look_for_and_only_that_clinic_waits(self):
-        item = await self.stuck_transfer()
-        self.assertEqual((item.kind, item.action, item.state), ("operation", "wallet_transfer", "uncertain"))
-        self.assertEqual(item.context["amount"], "25.00 USD")
-        self.assertEqual((item.context["from"], item.context["to"]), ("0xsender", "0xreceiver"))
-        self.assertFalse(item.may_still_be_running)
-        self.assertIn("ToroForge", item.where_to_check)
-        with self.assertRaisesRegex(TransferStillConfirming, "25.00 USD to Test is still being confirmed"):
-            await self.send(key="second")
-
-    async def test_money_that_moved_is_posted_once_and_the_clinic_can_be_sent_to_again(self):
-        item = await self.stuck_transfer()
-        summary = await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi",
-                                               note="seen in ToroForge", fields={"TX_ID": "TX-CONFIRMED"})
-        await transfer_confirmation.settled_by_hand(self.db, item.id)
-        self.assertIn("completed", summary)
-        self.assertEqual(await self.balances(), (7500, 2500))
-        transfer = await self.transfer()
-        self.assertEqual((transfer.status, transfer.external_transaction_id),
-                         (WalletTransferStatus.COMPLETED, "TX-CONFIRMED"))
-        self.assertEqual((await self.db.scalars(select(ExternalOperation))).one().state, "applied")
-        self.assertIn("operator_resolved_happened", await self.audit_actions())
-        self.assertEqual(await self.notices(), self.told(ARRIVED_WORDS))  # the DSO hears, as from the worker
-        self.assertEqual(await self.emails(), self.emailed(transfer_confirmation.ARRIVED))
-
-        self.toroforge_answers("TX-NEXT")
-        self.assertEqual((await self.send(key="second"))["status"], "completed")
-        self.assertEqual(self.client.make_inter_wallet_transfer.await_count, 2)  # the resolved one was never re-sent
-        self.assertEqual(await self.balances(), (5000, 5000))
-
-    async def test_money_that_did_not_move_is_closed_and_a_new_transfer_works(self):
-        item = await self.stuck_transfer()
-        summary = await reconciliation.resolve(self.db, item.id, happened=False, resolved_by="Funmi",
-                                               note="no transaction in ToroForge")
-        await transfer_confirmation.settled_by_hand(self.db, item.id)
-        self.assertIn("not sent", summary)
-        self.assertEqual(await self.balances(), (10000, 0))
-        self.assertEqual((await self.transfer()).status, WalletTransferStatus.FAILED)
-        self.assertEqual({entry.status for entry in (await self.db.scalars(select(WalletLedgerEntry))).all()},
-                         {LedgerStatus.FAILED})
-        self.assertEqual(await reconciliation.list_unknown_outcomes(self.db), [])
-        self.assertIn("operator_resolved_not_done", await self.audit_actions())
-        failed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_failed"))).one()
-        self.assertEqual((failed.actor_name, failed.status), ("FumiSync support", "failed"))
-        self.assertEqual(await self.notices(), self.told(NOT_SENT_WORDS))
-
-        self.toroforge_answers("TX-RETRY")
-        self.assertEqual((await self.send(key="retry"))["status"], "completed")
-        self.assertEqual(await self.balances(), (7500, 2500))
-
-    async def test_a_confirmed_transfer_needs_its_transaction_id_and_cannot_be_resolved_twice(self):
-        item = await self.stuck_transfer()
-        with self.assertRaisesRegex(InvalidRequest, "TX_ID"):
-            await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi")
-        await self.db.rollback()
-        await reconciliation.resolve(self.db, item.id, happened=False, resolved_by="Funmi")
-        with self.assertRaisesRegex(Conflict, "already"):
-            await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi", fields={"TX_ID": "X"})
-
-    async def test_one_the_worker_could_not_tell_closes_our_alert_once_settled_by_hand(self):
-        item = await self.stuck_transfer()
-        await self.all_older(timedelta(hours=2))
-        self.toronet_balance.return_value = "75"  # not what our records expect: a person must look
-        self.assertEqual(await self.confirm(), transfer_confirmation.NEEDS_PERSON)
-        self.assertEqual(await self.alerts(transfer_confirmation.UNCONFIRMED_ALERT), [("internal", True)])
-
-        await reconciliation.resolve(self.db, item.id, happened=True, resolved_by="Funmi", fields={"TX_ID": "TX-SEEN"})
-        await transfer_confirmation.settled_by_hand(self.db, item.id)
-        self.assertEqual(await self.alerts(transfer_confirmation.UNCONFIRMED_ALERT), [("internal", False)])
-        self.assertEqual(await self.notices(), sorted(self.told(CHECKING_WORDS) + self.told(ARRIVED_WORDS)))
-
-    async def test_the_resolve_command_tells_the_dso(self):
-        from tools import stuck_operations
-        item = await self.stuck_transfer()
-
-        @asynccontextmanager
-        async def session():
-            yield self.db
-        args = SimpleNamespace(id=item.id, happened=False, by="Funmi", note="no line on Toronet", set=None, force=False)
-        with patch.object(stuck_operations, "AsyncSessionLocal", session), patch("builtins.print"):
-            self.assertEqual(await stuck_operations.run_resolve(args), 0)
-        self.assertEqual(await self.notices(), self.told(NOT_SENT_WORDS))
-        self.assertEqual(await self.emails(), self.emailed(transfer_confirmation.NOT_SENT))
-
-    async def test_settling_anything_else_by_hand_tells_no_dso(self):
-        operation = ExternalOperation(id=uuid4(), operation_key=f"commslog:{uuid4()}:hash", resource_id=uuid4(),
-                                      action="commslog", request_hash="hash", state="uncertain")
-        self.db.add(operation)
-        await self.db.commit()
-        await reconciliation.resolve(self.db, operation.id, happened=False, resolved_by="Funmi")
-        for item_id in (operation.id, uuid4()):
-            await transfer_confirmation.settled_by_hand(self.db, item_id)
-        self.assertEqual(await self.notices(), [])
 
 
 class AppointmentTestCase(ReconciliationTestCase):
@@ -587,8 +383,8 @@ class SentButNotSavedTests(BookingTestCase):
 class FundingTestCase(ReconciliationTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        self.wallet = Wallet(id=uuid4(), clinic_id=uuid4(), wallet_type=WalletType.CLINIC, status=WalletStatus.ACTIVE,
-                             external_wallet_address="0xabc", kyc_verified=True, currency="USD", cached_balance_minor=0)
+        self.wallet = Wallet(id=uuid4(), clinic_id=uuid4(), wallet_type=WalletType.CLINIC, name="Test",
+                             status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0)
         self.db.add(self.wallet)
         await self.db.commit()
         # The API stopped while waiting for ToroForge (a deploy restarting it): the start's row is
@@ -693,514 +489,50 @@ class GuardTests(ReconciliationTestCase):
             await reconciliation.resolve(self.db, operation.id, happened=False, resolved_by="  ")
 
 
-if __name__ == "__main__":
-    unittest.main()
+class ResolveCommandTests(ReconciliationTestCase):
+    """Our team settles one by hand (tools.stuck_operations resolve) when the worker cannot."""
 
-
-# ------------------------------------------------------- automatic checks
-
-def toronet_record(tx_hash, value, at, *, sender="0xsender", receiver="0xreceiver"):
-    return {"EV_Hash": tx_hash, "EV_Contract": "dollarclientContract", "EV_Event": "Transfer", "EV_From": sender,
-            "EV_To": receiver, "EV_Value": value, "EV_Time": at.strftime("%Y-%m-%dT%H:%M:%S.000Z")}
-
-
-class TransferConfirmationTests(TransferTestCase):
-    """The worker's looks at Toronet (billing.transfer_confirmation), owner 2026-12-09."""
-
-    async def stuck_for(self, age):
-        item = await self.stuck_transfer()
-        await self.all_older(age)
-        return item
-
-    async def test_a_timeout_books_the_first_look_a_minute_on(self):
-        await self.stuck_transfer()
-        transfer = await self.transfer()
-        # The database keeps the time it was saved to the second.
-        self.assertAlmostEqual(as_utc(transfer.next_check_at) - as_utc(transfer.created_at), timedelta(minutes=1),
-                               delta=timedelta(seconds=2))
-        self.booked.assert_awaited_once()
-        self.assertEqual((self.booked.await_args.args, as_utc(self.booked.await_args.kwargs["at"])),
-                         ((transfer.id,), as_utc(transfer.next_check_at)))
-
-    async def test_a_transfer_toronet_shows_once_is_posted_and_the_dso_told(self):
-        await self.stuck_for(timedelta(minutes=2))
-        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3)),
-                                     toronet_record("0xolder", 25.0, self.started - timedelta(days=1))]
-        self.assertEqual(await self.confirm(), transfer_confirmation.ARRIVED)
-        self.assertEqual(await self.balances(), (7500, 2500))
-        transfer = await self.transfer()
-        self.assertEqual((transfer.status, transfer.external_transaction_id), (WalletTransferStatus.COMPLETED, "0xhash"))
-        self.toronet.assert_awaited_once_with(address="0xsender", count=100)
-        self.toronet_balance.assert_not_awaited()  # the line itself is the proof
-        audit = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "operator_resolved_happened"))).one()
-        details = decode_json_secret(audit.details["encrypted"])
-        self.assertEqual(details["resolved_by"], "automatic check")
-        self.assertIn("0xhash", details["note"])
-        reached = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_completed"))).one()
-        self.assertEqual((reached.actor_name, reached.summary), ("FumiSync (automatic)", "25.00 USD reached Test"))
-        self.assertEqual(await self.notices(), self.told(ARRIVED_WORDS))
-        bell = await notification_service.list_notifications(self.db, user_id=self.bisi.id, unread_only=False, limit=10)
-        self.assertEqual([(item.kind, item.clinic_name, item.dso_id, item.message) for item in bell.items],
-                         [("transfer_update", "Test", self.dso_id, ARRIVED_WORDS)])
-        self.assertEqual(await self.emails(), self.emailed(transfer_confirmation.ARRIVED))
-        self.emails_rung.assert_awaited()
-        self.assertEqual(await self.alerts(transfer_confirmation.UNCONFIRMED_ALERT), [])  # nobody was needed
-
-    async def test_not_sent_takes_an_hour_and_the_treasury_still_holding_the_money(self):
-        await self.stuck_for(timedelta(minutes=3))
-        self.assertEqual(await self.confirm(), transfer_confirmation.WAITING_STILL)
-        transfer = await self.transfer()
-        self.assertEqual(transfer.status, WalletTransferStatus.PENDING)
-        self.assertEqual(as_utc(transfer.next_check_at), as_utc(transfer.created_at) + timedelta(minutes=5))
-        self.toronet_balance.assert_not_awaited()
-        self.assertEqual(await self.notices(), [])  # nothing to tell yet
-
-        await self.all_older(timedelta(hours=2))
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.toronet_balance.assert_awaited_once_with(address="0xsender")
-        transfer = await self.transfer()
-        self.assertEqual((transfer.status, transfer.failure_reason),
-                         (WalletTransferStatus.FAILED, reconciliation.NOT_SENT_AT_TOROFORGE))
-        self.assertEqual(await self.balances(), (10000, 0))
-        failed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_failed"))).one()
-        self.assertEqual(failed.actor_name, "FumiSync (automatic)")  # the app on its own, not our team
-        self.assertEqual(await self.notices(), self.told(NOT_SENT_WORDS))
-        self.assertEqual(await self.emails(), self.emailed(transfer_confirmation.NOT_SENT))
-
-        self.toroforge_answers("TX-AGAIN")
-        self.assertEqual((await self.send(key="again"))["status"], "completed")
-
-    async def test_a_balance_that_does_not_add_up_is_for_a_person_told_once(self):
-        await self.stuck_for(timedelta(hours=2))
-        for balance in ("75", "not a number", None):
-            with self.subTest(balance=balance):
-                self.toronet_balance.return_value = balance
-                self.assertEqual(await self.confirm(), transfer_confirmation.NEEDS_PERSON)
-                transfer = await self.transfer()
-                self.assertEqual(transfer.status, WalletTransferStatus.PENDING)  # nothing guessed
-                self.assertGreater(as_utc(transfer.next_check_at), datetime.now(timezone.utc) + timedelta(minutes=29))
-        # Told once: the DSO, its sender and owner, and our team; the looks go on every 30 minutes.
-        self.assertEqual(await self.notices(), self.told(CHECKING_WORDS))
-        self.assertEqual(await self.emails(), self.emailed(transfer_confirmation.CHECKING))
-        self.assertEqual(await self.alerts(transfer_confirmation.UNCONFIRMED_ALERT), [("internal", True)])
-
-        self.toronet_balance.return_value = "100"
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.assertEqual(await self.alerts(transfer_confirmation.UNCONFIRMED_ALERT), [("internal", False)])
-        self.assertEqual(await self.notices(), sorted(self.told(CHECKING_WORDS) + self.told(NOT_SENT_WORDS)))
-
-    async def second_clinic(self):
-        clinic = clinic_row(dso_id=self.dso_id)
-        clinic.clinic_name, clinic.clinic_number = "Second", 2
-        self.db.add_all([clinic, Wallet(id=uuid4(), clinic_id=clinic.id, dso_id=self.dso_id, wallet_type=WalletType.CLINIC,
-                                        status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0,
-                                        external_wallet_address="0xsecond")])
-        await self.db.commit()
-        return clinic.id
-
-    async def test_another_transfer_still_being_confirmed_is_counted_when_toronet_shows_it(self):
-        await self.stuck_transfer()
-        other = UUID((await self.send(key="other", clinic_id=await self.second_clinic()))["wallet_transfer_id"])
-        await self.all_older(timedelta(hours=2))
-        other_line = [toronet_record("0xother", 25.0, self.started + timedelta(seconds=2), receiver="0xsecond")]
-        cases = (  # (Toronet's lines, its balance, what the first transfer comes to)
-            ([], "100", NOT_DONE),               # neither moved
-            (other_line, "75", NOT_DONE),        # only the other did
-            (other_line, "100", UNCLEAR),        # the other moved, yet the treasury holds it all
-            (other_line * 2, "75", UNCLEAR),     # which line is the other's?
-        )
-        item = await reconciliation.transfer_item(self.db, await self.transfer())
-        for lines, balance, outcome in cases:
-            with self.subTest(lines=len(lines), balance=balance):
-                self.toronet.return_value, self.toronet_balance.return_value = lines, balance
-                self.assertEqual((await self.fake_providers_checks.check(item)).outcome, outcome)
-        self.assertEqual((await self.transfer(other)).status, WalletTransferStatus.PENDING)
-
-    async def test_a_transfer_sent_before_the_history_toronet_returned_is_for_a_person(self):
-        await self.stuck_transfer()
-        other = UUID((await self.send(key="other", clinic_id=await self.second_clinic()))["wallet_transfer_id"])
-        await self.all_older(timedelta(hours=2))
-        (await self.transfer(other)).created_at = datetime.now(timezone.utc) - timedelta(hours=3)
-        await self.db.commit()
-        # A full page of lines, all since the other was sent: whether it moved cannot be seen.
-        self.toronet.return_value = [toronet_record(f"0x{n}", 1.0, self.started - timedelta(minutes=30),
-                                                    receiver="0xelse") for n in range(100)]
-        item = await reconciliation.transfer_item(self.db, await self.transfer())
-        self.assertEqual((await self.fake_providers_checks.check(item)).outcome, UNCLEAR)
-
-    async def test_an_email_goes_to_someone_no_longer_active_never(self):
-        await self.stuck_for(timedelta(hours=2))
-        self.bisi.is_active = False  # who sent it has left
-        await self.db.commit()
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.assertEqual(await self.emails(), [("tola@dso.example", "transfer_update", "not_sent")])
-
-    async def test_the_owner_who_sent_it_is_emailed_once(self):
-        await self.stuck_for(timedelta(hours=2))
-        (await self.transfer()).initiated_by_user_id = self.tola.id
-        await self.db.commit()
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.assertEqual(await self.emails(), [("tola@dso.example", "transfer_update", "not_sent")])
-
-    async def test_the_general_sweep_leaves_transfers_to_their_own_looks(self):
-        await self.stuck_for(timedelta(hours=2))
-        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3))]
-        self.assertEqual(await self.auto(), [])
-        self.toronet.assert_not_awaited()
-        self.assertEqual((await self.transfer()).status, WalletTransferStatus.PENDING)
-
-    async def test_near_matches_and_duplicates_are_left_for_a_person(self):
-        await self.stuck_for(timedelta(hours=2))
-        soon = self.started + timedelta(seconds=5)
-        cases = {
-            "different amount": [toronet_record("0xa", 24.99, soon)],
-            "two matches": [toronet_record("0xa", 25.0, soon), toronet_record("0xb", 25, soon)],
-            "fractional cents": [toronet_record("0xa", 25.004, soon)],
-            "unreadable time": [toronet_record("0xa", 25.0, soon) | {"EV_Time": "yesterday"}],
-            "history cut off": [toronet_record(f"0x{n}", 1.0, soon, receiver="0xother") for n in range(100)],
-        }
-        for case, records in cases.items():
-            with self.subTest(case):
-                self.toronet.return_value = records
-                self.assertEqual(await self.confirm(), transfer_confirmation.NEEDS_PERSON)
-                self.assertEqual((await self.transfer()).status, WalletTransferStatus.PENDING)
-        self.toronet_balance.assert_not_awaited()  # a line to the clinic is never explained away by a balance
-
-    async def test_a_transaction_already_used_by_another_transfer_is_not_reused(self):
-        await self.stuck_for(timedelta(hours=2))
-        self.db.add(WalletTransfer(id=uuid4(), from_wallet_id=self.sender.id, to_wallet_id=self.receiver.id,
-                                   amount_minor=2500, currency="USD", status=WalletTransferStatus.COMPLETED,
-                                   external_transaction_id="0xused", idempotency_key="earlier"))
-        await self.db.commit()
-        self.toronet.return_value = [toronet_record("0xused", 25.0, self.started + timedelta(seconds=1))]
-        self.assertEqual(await self.confirm(), transfer_confirmation.NEEDS_PERSON)
-
-    async def test_toronet_not_answering_waits_for_the_next_look(self):
-        await self.stuck_for(timedelta(hours=2))
-        self.toronet.side_effect = TimeoutError("Toronet is down")
-        self.assertEqual(await self.confirm(), transfer_confirmation.WAITING_STILL)
-        transfer = await self.transfer()
-        self.assertEqual(transfer.status, WalletTransferStatus.PENDING)
-        self.assertIsNotNone(transfer.next_check_at)
-        self.assertEqual(await self.notices(), [])  # an outage is not a question for a person
-
-    async def test_a_settled_transfer_is_not_looked_at_again(self):
-        await self.stuck_for(timedelta(hours=2))
-        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3))]
-        self.assertEqual(await self.confirm(), transfer_confirmation.ARRIVED)
-        self.toronet.reset_mock()
-        self.assertEqual(await self.confirm(), transfer_confirmation.SETTLED)
-        self.assertEqual(await self.confirm(uuid4()), transfer_confirmation.SETTLED)
-        self.toronet.assert_not_awaited()
-        self.assertEqual(len(await self.notices()), 2)  # told once
-
-    async def test_the_request_is_kept_encrypted_while_the_outcome_is_unknown(self):
-        item = await self.stuck_transfer()
-        operation = await self.db.get(ExternalOperation, item.id)
-        self.assertEqual(stored_request(operation), {"to": str(self.receiver.id), "amount_minor": 2500, "currency": "USD"})
-        self.assertNotIn("2500", operation.request_encrypted)
-
-
-class CheckScheduleTests(TransferTestCase):
-    def test_looks_at_1_2_5_10_20_and_30_minutes_then_every_30(self):
-        sent = datetime(2026, 12, 9, 9, 0, tzinfo=timezone.utc)
-        for after, expected in ((0, 1), (0.5, 1), (1, 2), (4, 5), (9, 10), (19, 20), (29.9, 30)):
-            with self.subTest(minutes=after):
-                self.assertEqual(transfer_confirmation.next_check(sent, sent + timedelta(minutes=after)),
-                                 sent + timedelta(minutes=expected))
-        for after in (30, 95, 600):
-            now = sent + timedelta(minutes=after)
-            self.assertEqual(transfer_confirmation.next_check(sent, now), now + timedelta(minutes=30))
-
-    async def test_due_lists_pending_transfers_whose_look_is_due_or_was_never_booked(self):
-        await self.stuck_transfer()
-        transfer, now = await self.transfer(), datetime.now(timezone.utc)
-        cases = (  # (status, next look, sent ago, due)
-            (WalletTransferStatus.PENDING, now - timedelta(seconds=1), timedelta(minutes=2), True),
-            (WalletTransferStatus.PENDING, now + timedelta(minutes=1), timedelta(minutes=2), False),
-            (WalletTransferStatus.PENDING, None, timedelta(seconds=30), False),  # its first look is booked
-            (WalletTransferStatus.PENDING, None, timedelta(minutes=2), True),    # Redis lost the booking
-            (WalletTransferStatus.COMPLETED, now - timedelta(minutes=1), timedelta(minutes=2), False),
-            (WalletTransferStatus.FAILED, None, timedelta(minutes=2), False),
-        )
-        for status, next_check_at, sent_ago, expected in cases:
-            with self.subTest(status=status.value, next_check_at=next_check_at, sent_ago=sent_ago):
-                transfer.status, transfer.next_check_at, transfer.created_at = status, next_check_at, now - sent_ago
-                await self.db.commit()
-                self.assertEqual(await transfer_confirmation.due(self.db, now=now), [transfer.id] if expected else [])
-
-    async def test_watched_lists_transfers_closed_as_not_sent_within_a_day(self):
-        await self.stuck_transfer()
-        transfer, now = await self.transfer(), datetime.now(timezone.utc)
-        cases = (  # (status, why it failed, sent ago, watched)
-            (WalletTransferStatus.FAILED, reconciliation.NOT_SENT_AT_TOROFORGE, timedelta(hours=24), True),
-            (WalletTransferStatus.FAILED, reconciliation.NOT_SENT_AT_TOROFORGE, timedelta(hours=26), False),
-            (WalletTransferStatus.FAILED, "Refused by ToroForge", timedelta(hours=2), False),  # ToroForge said no
-            (WalletTransferStatus.PENDING, None, timedelta(hours=2), False),
-        )
-        for status, reason, sent_ago, expected in cases:
-            with self.subTest(reason=reason, sent_ago=sent_ago):
-                transfer.status, transfer.failure_reason, transfer.created_at = status, reason, now - sent_ago
-                await self.db.commit()
-                self.assertEqual([row.id for row in await transfer_confirmation.watched(self.db, now=now)],
-                                 [transfer.id] if expected else [])
-
-
-class LateArrivalTests(TransferTestCase):
-    """A transfer closed as not sent is watched for a day, in case Toronet shows it after all."""
-
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        await self.stuck_transfer()
-        await self.all_older(timedelta(hours=2))
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.toronet.reset_mock()
-
-    async def watch(self):
-        return await transfer_confirmation.watch_late(self.db, self.fake_providers_checks)
-
-    async def test_one_that_arrives_after_all_is_posted_and_everyone_told(self):
-        self.toronet.return_value = [toronet_record("0xlate", 25.0, self.started + timedelta(minutes=3))]
-        self.assertEqual(await self.watch(), 1)
-        transfer = await self.transfer()
-        self.assertEqual((transfer.status, transfer.external_transaction_id, transfer.failure_reason),
-                         (WalletTransferStatus.COMPLETED, "0xlate", None))
-        self.assertEqual(await self.balances(), (7500, 2500))
-        self.assertEqual({entry.status for entry in (await self.db.scalars(select(WalletLedgerEntry))).all()},
-                         {LedgerStatus.POSTED})
-        late = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_arrived_late"))).one()
-        self.assertEqual((late.actor_name, late.summary),
-                         ("FumiSync (automatic)", "25.00 USD reached Test after it was marked not sent"))
-        self.assertEqual(await self.notices(), sorted(self.told(NOT_SENT_WORDS) + self.told(ARRIVED_LATE_WORDS)))
-        self.assertIn(("tola@dso.example", "transfer_update", transfer_confirmation.ARRIVED_LATE), await self.emails())
-        self.assertEqual(await self.alerts(transfer_confirmation.ARRIVED_LATE_ALERT), [("internal", True)])
-        self.assertEqual(await transfer_confirmation.watched(self.db), [])
-        self.assertEqual(await self.watch(), 0)  # posted once
-
-    async def test_the_resend_holds_its_own_line_so_it_is_never_taken_for_the_late_one(self):
-        self.toroforge_answers("0xresend")
-        self.assertEqual((await self.send(key="again"))["status"], "completed")
-        self.toronet.return_value = [toronet_record("0xresend", 25.0, datetime.now(timezone.utc))]
-        self.assertEqual(await self.watch(), 0)
-        self.assertEqual((await self.transfer()).status, WalletTransferStatus.FAILED)
-        self.assertEqual(await self.alerts(transfer_confirmation.ARRIVED_LATE_ALERT), [])
-
-    async def test_it_waits_while_a_resend_to_the_clinic_is_being_confirmed(self):
-        await self.send(key="again")  # ToroForge does not answer this one either
-        self.toronet.return_value = [toronet_record("0xlate", 25.0, self.started + timedelta(minutes=3))]
-        self.assertEqual(await self.watch(), 0)
-        self.toronet.assert_not_awaited()  # the line could be either: the resend is settled first
-        self.assertEqual((await self.transfer()).status, WalletTransferStatus.FAILED)
-
-    async def test_two_lines_alike_alert_our_team_and_change_nothing(self):
-        soon = self.started + timedelta(minutes=3)
-        self.toronet.return_value = [toronet_record("0xa", 25.0, soon), toronet_record("0xb", 25.0, soon)]
-        self.assertEqual(await self.watch(), 0)
-        self.assertEqual(((await self.transfer()).status, await self.balances()), (WalletTransferStatus.FAILED, (10000, 0)))
-        self.assertEqual(await self.alerts(transfer_confirmation.ARRIVED_LATE_ALERT), [("internal", True)])
-
-    async def test_one_that_no_longer_fits_the_balances_is_left_for_our_team(self):
-        self.sender.cached_balance_minor = 1000  # spent meanwhile: 25.00 cannot be taken from it
-        await self.db.commit()
-        self.toronet.return_value = [toronet_record("0xlate", 25.0, self.started + timedelta(minutes=3))]
-        self.assertEqual(await self.watch(), 0)
-        self.assertEqual(((await self.transfer()).status, await self.balances()), (WalletTransferStatus.FAILED, (1000, 0)))
-        alert = (await self.db.scalars(select(SyncAlert).where(
-            SyncAlert.code == transfer_confirmation.ARRIVED_LATE_ALERT))).one()
-        self.assertIn("not recorded", alert.message)
-
-    async def test_nothing_on_toronet_and_toronet_down_change_nothing(self):
-        self.assertEqual(await self.watch(), 0)
-        self.toronet.side_effect = TimeoutError("Toronet is down")
-        self.assertEqual(await self.watch(), 0)
-        self.assertEqual((await self.transfer()).status, WalletTransferStatus.FAILED)
-        self.assertEqual(await self.alerts(transfer_confirmation.ARRIVED_LATE_ALERT), [])
-
-
-class InterruptedTransferTests(TransferTestCase):
-    """The worker stopped part-way through a transfer. Each pending transfer is found by the sweep
-    (transfer_confirmation.due) and settled from its journal or Toronet, never left with no way out."""
-
-    async def stop_after_the_first_save(self):
-        from sqlalchemy.ext.asyncio import AsyncSession
-        real_commit = AsyncSession.commit
-
-        async def then_stop(session):
-            await real_commit(session)
-            raise SystemExit("worker stopped")
-        with patch.object(AsyncSession, "commit", then_stop), self.assertRaises(SystemExit):
-            await self.send()
-        await self.db.rollback()
-        self.transfer_id = (await self.db.scalars(select(WalletTransfer.id))).one()
-
-    async def journal(self):
-        return (await self.db.scalars(select(ExternalOperation).execution_options(populate_existing=True))).all()
-
-    async def unfinished(self, journal_state):
-        """A pending transfer whose journal entry is missing (older code saved the transfer
-        first), or records an outcome the worker stopped before applying."""
-        await self.stop_after_the_first_save()
-        [operation] = await self.journal()
-        if journal_state is None:
-            await self.db.delete(operation)
-        else:
-            operation.state = journal_state
-            if journal_state == "succeeded":
-                operation.result_encrypted = encrypt_json_secret({"result": True, "data": [{"TX_ID": "TX-JOURNAL"}]})
-        await self.db.commit()
-        await self.all_older(timedelta(hours=2))
-
-    async def test_a_transfer_and_its_journal_entry_are_saved_together(self):
-        await self.stop_after_the_first_save()
-        self.client.make_inter_wallet_transfer.assert_not_awaited()
-        [item] = await reconciliation.list_unknown_outcomes(self.db)
-        self.assertEqual((item.kind, item.action, item.state), ("operation", "wallet_transfer", "in_flight"))
-        self.assertIsNone((await self.transfer()).next_check_at)  # never booked: the sweep finds it
-
-        await self.all_older(timedelta(minutes=5))
-        self.assertEqual(await transfer_confirmation.due(self.db), [self.transfer_id])
-        self.assertEqual(await self.confirm(), transfer_confirmation.WAITING_STILL)  # it may still be running
-        self.toronet.assert_not_awaited()
-
-        await self.all_older(timedelta(hours=2))  # nothing on Toronet, the money still there: closed
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.toroforge_answers("TX-NEXT")
-        self.assertEqual((await self.send(key="second"))["status"], "completed")
-
-    async def test_a_pending_transfer_with_no_journal_entry_is_settled_from_toronet(self):
-        await self.unfinished(None)
-        [item] = await reconciliation.list_unknown_outcomes(self.db)
-        self.assertEqual((item.kind, item.action), ("unfinished_transfer", "wallet_transfer"))
-        self.assertEqual(item.context["amount"], "25.00 USD")
-        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3))]
-        self.assertEqual(await self.confirm(), transfer_confirmation.ARRIVED)
-        self.assertEqual(await self.balances(), (7500, 2500))
-        transfer = await self.transfer()
-        self.assertEqual((transfer.status, transfer.external_transaction_id), (WalletTransferStatus.COMPLETED, "0xhash"))
-
-    async def test_a_transfer_toroforge_confirmed_but_never_posted_is_posted_from_the_journal(self):
-        await self.unfinished("succeeded")
-        [item] = await reconciliation.list_unknown_outcomes(self.db)
-        self.assertEqual(item.kind, "unfinished_transfer")
-        with self.assertRaisesRegex(Conflict, "journal"):  # the journal knows: no one can say otherwise
-            await reconciliation.resolve(self.db, item.id, happened=False, resolved_by="Funmi")
-        await self.db.rollback()
-        self.assertEqual(await self.confirm(), transfer_confirmation.ARRIVED)
-        self.toronet.assert_not_awaited()
-        self.assertEqual(await self.balances(), (7500, 2500))
-        self.assertEqual((await self.transfer()).external_transaction_id, "TX-JOURNAL")
-
-    async def test_a_transfer_toroforge_refused_but_never_closed_is_closed_and_the_clinic_can_be_sent_to(self):
-        await self.unfinished("failed")
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
-        self.toronet.assert_not_awaited()
-        self.assertEqual(((await self.transfer()).status, await self.balances()), (WalletTransferStatus.FAILED, (10000, 0)))
-        self.assertEqual(await reconciliation.list_unknown_outcomes(self.db), [])
-        failed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "transfer_failed"))).one()
-        self.assertEqual((failed.actor_name, failed.summary),
-                         ("FumiSync (automatic)", "Sending 25.00 USD to Test failed: Refused by ToroForge"))
-        self.assertEqual(await transfer_confirmation.watched(self.db), [])  # ToroForge said no: nothing to watch
-        self.toroforge_answers("TX-NEXT")
-        self.assertEqual((await self.send(key="second"))["status"], "completed")
-
-
-class StuckActionsWorkerTests(TransferTestCase):
-    """The worker runs it all; no command to run (owner, 2026-12-09)."""
-
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
+    async def run_resolve(self, item_id, *, happened):
+        from tools import stuck_operations
 
         @asynccontextmanager
         async def session():
             yield self.db
+        args = SimpleNamespace(id=item_id, happened=happened, by="Funmi", note="no comm log in OpenDental",
+                               set=None, force=False)
+        with patch.object(stuck_operations, "AsyncSessionLocal", session), patch("builtins.print") as printed:
+            code = await stuck_operations.run_resolve(args)
+        return code, printed.call_args.args[0]
 
-        @asynccontextmanager
-        async def checks(db):
-            yield self.fake_providers_checks
-
-        self.stuck_rung = AsyncMock()
-        for active in (patch.object(stuck_actions, "worker_session", session),
-                       patch.object(stuck_actions, "provider_checks", checks),
-                       patch.object(sweep_worker, "worker_session", session),
-                       patch.object(line_queue, "ring_stuck_actions", self.stuck_rung)):
-            active.start()
-            self.addCleanup(active.stop)
-
-    async def test_each_look_books_the_next_until_it_is_settled(self):
-        await self.stuck_transfer()
-        await self.all_older(timedelta(minutes=3))
-        self.booked.reset_mock()
-        self.assertEqual(await stuck_actions.check_transfer(self.transfer_id), {"status": "waiting"})
-        transfer = await self.transfer()
-        self.booked.assert_awaited_once_with(self.transfer_id, at=transfer.next_check_at)
-
-        self.booked.reset_mock()
-        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3))]
-        self.assertEqual(await stuck_actions.check_transfer(self.transfer_id), {"status": "arrived"})
-        self.booked.assert_not_awaited()
-
-    async def test_the_sweeps_job_settles_due_transfers_late_arrivals_and_the_rest(self):
-        await self.stuck_transfer()
-        await self.all_older(timedelta(hours=2))
-        self.toronet.return_value = [toronet_record("0xhash", 25.0, self.started + timedelta(seconds=3))]
-        with patch.object(reconciliation, "auto_resolve", AsyncMock(return_value=[])) as rest:
-            self.assertEqual(await stuck_actions.settle_stuck_actions(),
-                             {"status": "settled", "transfer arrived": 1, "arrived late": 0})
-        rest.assert_awaited_once_with(self.db, self.fake_providers_checks)
-        self.assertEqual((await self.transfer()).status, WalletTransferStatus.COMPLETED)
-
-    async def test_one_transfers_trouble_never_stops_the_others(self):
-        await self.stuck_transfer()
-        await self.all_older(timedelta(hours=2))
-        with patch.object(transfer_confirmation, "check", AsyncMock(side_effect=RuntimeError("bug"))), \
-                patch.object(reconciliation, "auto_resolve", AsyncMock(return_value=[])) as rest:
-            self.assertEqual((await stuck_actions.settle_stuck_actions())["transfer error"], 1)
-        rest.assert_awaited_once()
-
-    async def test_the_sweep_rings_the_job_while_anything_is_stuck_or_watched(self):
-        await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_not_awaited()  # nothing stuck
-
-        await self.stuck_transfer()
-        await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_awaited_once()
-
-        await self.all_older(timedelta(hours=2))
-        self.assertEqual(await self.confirm(), transfer_confirmation.NOT_SENT)
+    async def test_the_resolve_command_records_the_answer(self):
+        operation = ExternalOperation(id=uuid4(), operation_key=f"commslog:{uuid4()}:hash", resource_id=uuid4(),
+                                      action="commslog", request_hash="hash", state="uncertain")
+        self.db.add(operation)
+        await self.db.commit()
+        self.assertEqual(await self.run_resolve(operation.id, happened=False),
+                         (0, "Recorded as not done. The next attempt calls the provider again."))
         self.assertEqual(await reconciliation.list_unknown_outcomes(self.db), [])
-        self.stuck_rung.reset_mock()
-        await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_awaited_once()  # still watched for a late arrival
+        self.assertEqual(await self.audit_actions(), ["operator_resolved_not_done"])
 
-    async def test_the_command_has_no_auto_any_more(self):
-        from tools import stuck_operations
-        with self.assertRaises(SystemExit), patch("sys.stderr"):
-            stuck_operations.main(["auto"])
+    async def test_a_refusal_is_printed_and_nothing_changes(self):
+        self.assertEqual(await self.run_resolve(uuid4(), happened=False),
+                         (1, "Not resolved: No stuck operation or funding start has that id"))
+        self.assertEqual(await self.audit_actions(), [])
 
+
+# ------------------------------------------------------- automatic checks
 
 class AutomaticFundingTests(FundingTestCase):
-    def payment_record(self, txid, amount="10"):
-        # As ToroForge really shows it (test_toroforge_replies): what reaches the wallet is
-        # TX_AmountToken in dollars; TX_Amount is the card charge in cents, never matched.
-        return {"TX_ID": txid, "TX_Address": "0xABC", "TX_Currency": "usd", "TX_AmountToken": amount,
-                "TX_Amount": str(int(float(amount) * 100) + 33)}
+    """A funding start never got ToroForge's answer, so nobody got its checkout link: it is closed
+    once an hour old (owner, 2026-12-10). Every top-up is paid into FumiSync's one project wallet,
+    so ToroForge's payments could not say whose it was, and are never asked."""
 
-    async def test_the_one_unlinked_payment_is_linked_but_not_credited(self):
-        item = await self.stuck_funding()
-        self.db.add(PaymentTransaction(id=uuid4(), wallet_id=self.wallet.id, provider=PaymentProvider.TOROFORGE,
-                                       purpose="wallet_funding", amount_minor=1000, currency="USD",
-                                       status=PaymentTransactionStatus.SUCCEEDED, external_payment_id="TX-OTHER",
-                                       idempotency_key="other"))
-        await self.db.commit()
-        self.fiat.return_value = [self.payment_record("TX-OTHER"), self.payment_record("TX-BIGGER", "11"),
-                                  self.payment_record("TX-FOUND")]
+    async def test_a_funding_start_under_an_hour_old_waits(self):
+        item = await self.stuck_funding(old=False)
+        await self.make_old(await self.db.get(PaymentTransaction, item.id), by=timedelta(minutes=30))
         [result] = await self.auto()
-        self.assertEqual(result.outcome, "resolved")
-        payment = await self.db.get(PaymentTransaction, item.id)
-        self.assertEqual((payment.status, payment.external_payment_id), (PaymentTransactionStatus.PENDING, "TX-FOUND"))
-        await self.db.refresh(self.wallet)
-        self.assertEqual(self.wallet.cached_balance_minor, 0)
-        self.assertEqual(self.fiat.await_args.kwargs["address"], "0xabc")
+        self.assertEqual(result.outcome, "waiting")
+        self.assertEqual((await self.db.get(PaymentTransaction, item.id)).status, PaymentTransactionStatus.PENDING)
 
     async def test_no_payment_after_an_hour_closes_the_funding_start(self):
         item = await self.stuck_funding()
@@ -1211,84 +543,10 @@ class AutomaticFundingTests(FundingTestCase):
         # Closed by the app on its own: not by our team.
         closed = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_failed"))).one()
         self.assertEqual((closed.actor_name, closed.actor_kind), ("FumiSync (automatic)", "fumisync"))
-
-    async def test_a_payment_shown_with_our_fee_is_still_found(self):
-        # ToroForge's docs do not say whether its amount includes our fee (owner, 2026-12-09): either is found.
-        item = await self.stuck_funding()
-        payment = await self.db.get(PaymentTransaction, item.id)
-        payment.fee_minor = 3  # 0.3% of 10.00
-        await self.db.commit()
-        self.fiat.return_value = [self.payment_record("TX-WITH-FEE", "10.03"), self.payment_record("TX-OFF", "10.04")]
-        [result] = await self.auto()
-        self.assertEqual(result.outcome, "resolved")
-        self.assertEqual((await self.db.get(PaymentTransaction, item.id)).external_payment_id, "TX-WITH-FEE")
-
-    async def test_two_unlinked_payments_are_left_for_a_person(self):
-        await self.stuck_funding()
-        self.fiat.return_value = [self.payment_record("TX-1"), self.payment_record("TX-2")]
-        [result] = await self.auto()
-        self.assertEqual(result.outcome, "needs a person")
+        self.toroforge_payment.assert_not_awaited()
 
 
-class AutomaticWalletTests(ReconciliationTestCase):
-    async def asyncSetUp(self):
-        await super().asyncSetUp()
-        self.wallet = Wallet(id=uuid4(), clinic_id=uuid4(), wallet_type=WalletType.CLINIC, status=WalletStatus.ACTIVE,
-                             currency="USD", cached_balance_minor=0, external_wallet_username="smile-clinic",
-                             external_wallet_address="0xwallet", external_wallet_password_encrypted=encrypt_secret("old"))
-        self.db.add(self.wallet)
-        await self.db.commit()
-
-    async def stuck(self, action, key, *, age=timedelta(hours=2), secrets=None):
-        operation = ExternalOperation(id=uuid4(), operation_key=f"{key}:{self.wallet.id}", resource_id=self.wallet.id,
-                                      action=action, request_hash="hash", state="uncertain",
-                                      secrets_encrypted=encrypt_json_secret(secrets))
-        self.db.add(operation)
-        await self.db.commit()
-        await self.make_old(operation, by=age)
-        return operation.id
-
-    async def state(self, operation_id):
-        return (await self.db.get(ExternalOperation, operation_id, populate_existing=True)).state
-
-    async def test_a_lost_key_creation_is_closed_after_an_hour_so_creation_can_restart(self):
-        self.wallet.external_wallet_address = None
-        await self.db.commit()
-        operation_id = await self.stuck("wallet_keystore", "wallet-keystore", age=timedelta(minutes=30))
-        self.assertEqual([result.outcome for result in await self.auto()], ["waiting"])
-        await self.make_old(await self.db.get(ExternalOperation, operation_id), by=timedelta(hours=2))
-        self.assertEqual([result.outcome for result in await self.auto()], ["resolved"])
-        self.assertEqual(await self.state(operation_id), "failed")
-
-    async def test_a_name_registered_to_this_wallet_counts_as_done(self):
-        operation_id = await self.stuck("wallet_tns", "wallet-tns")
-        self.tns_lookup.return_value = "0xWALLET"
-        self.assertEqual([result.outcome for result in await self.auto()], ["resolved"])
-        self.assertEqual(await self.state(operation_id), "succeeded")
-        self.tns_lookup.assert_awaited_once_with(username="smile-clinic")
-
-    async def test_a_name_registered_to_someone_else_needs_a_person(self):
-        operation_id = await self.stuck("wallet_tns", "wallet-tns")
-        self.tns_lookup.return_value = "0xsomeoneelse"
-        self.assertEqual([result.outcome for result in await self.auto()], ["needs a person"])
-        self.assertEqual(await self.state(operation_id), "uncertain")
-
-    async def test_a_password_change_toronet_accepts_is_applied_to_the_wallet(self):
-        operation_id = await self.stuck("wallet_password_rotation", "wallet-password", secrets={"new_password": "new"})
-        self.verify_key.return_value = True
-        self.assertEqual([result.outcome for result in await self.auto()], ["resolved"])
-        self.verify_key.assert_awaited_once_with(address="0xwallet", password="new")
-        await self.db.refresh(self.wallet)
-        self.assertEqual(decode_secret(self.wallet.external_wallet_password_encrypted), "new")
-        self.assertEqual(await self.state(operation_id), "applied")
-
-    async def test_a_password_change_toronet_rejects_is_never_guessed(self):
-        operation_id = await self.stuck("wallet_password_rotation", "wallet-password", secrets={"new_password": "new"})
-        self.assertEqual([result.outcome for result in await self.auto()], ["needs a person"])
-        await self.db.refresh(self.wallet)
-        self.assertEqual(decode_secret(self.wallet.external_wallet_password_encrypted), "old")
-        self.assertEqual(await self.state(operation_id), "uncertain")
-
+class AutomaticOtherOperationTests(ReconciliationTestCase):
     async def test_comm_logs_and_popups_are_left_for_a_person(self):
         self.db.add(ExternalOperation(id=uuid4(), operation_key=f"commslog:{uuid4()}:hash", resource_id=uuid4(),
                                       action="commslog", request_hash="hash", state="uncertain"))
@@ -1462,3 +720,72 @@ class AutomaticPatientTests(ReconciliationTestCase):
         await self.db.commit()
         operation = await self.db.get(ExternalOperation, self.operation.id, populate_existing=True)
         self.assertEqual((operation.state, operation.request_encrypted), ("applied", None))
+
+
+class StuckActionsWorkerTests(ReconciliationTestCase):
+    """The worker runs it all; no command to run (owner, 2026-12-09)."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+
+        @asynccontextmanager
+        async def session():
+            yield self.db
+
+        @asynccontextmanager
+        async def checks(db):
+            yield self.fake_providers_checks
+
+        self.stuck_rung = AsyncMock()
+        for active in (patch.object(stuck_actions, "worker_session", session),
+                       patch.object(stuck_actions, "provider_checks", checks),
+                       patch.object(sweep_worker, "worker_session", session),
+                       patch.object(line_queue, "ring_stuck_actions", self.stuck_rung)):
+            active.start()
+            self.addCleanup(active.stop)
+
+    async def stuck_comm_log(self):
+        operation = ExternalOperation(id=uuid4(), operation_key=f"commslog:{uuid4()}:hash", resource_id=uuid4(),
+                                      action="commslog", request_hash="hash", state="uncertain")
+        self.db.add(operation)
+        await self.db.commit()
+        await self.make_old(operation, by=timedelta(hours=2))
+        return operation.id
+
+    async def test_the_sweeps_job_settles_the_top_ups_and_the_rest(self):
+        await self.stuck_comm_log()
+        with patch.object(top_up_confirmation, "settle", AsyncMock(return_value={"added": 1})) as top_ups:
+            self.assertEqual(await stuck_actions.settle_stuck_actions(),
+                             {"status": "settled", "top-up added": 1, "needs a person": 1})
+        top_ups.assert_awaited_once_with(self.db, self.fake_providers_checks.payments)
+
+    async def test_trouble_with_the_top_ups_never_stops_the_rest(self):
+        await self.stuck_comm_log()
+        with patch.object(top_up_confirmation, "settle", AsyncMock(side_effect=RuntimeError("bug"))), \
+                self.assertLogs("app.infrastructure.workers.stuck_actions", "ERROR"):
+            self.assertEqual(await stuck_actions.settle_stuck_actions(), {"status": "settled", "needs a person": 1})
+
+    async def test_the_sweep_rings_the_job_while_anything_is_stuck(self):
+        await sweep_worker._ring_stuck_actions()
+        self.stuck_rung.assert_not_awaited()  # nothing stuck
+
+        operation_id = await self.stuck_comm_log()
+        await sweep_worker._ring_stuck_actions()
+        self.stuck_rung.assert_awaited_once()
+
+        await reconciliation.resolve(self.db, operation_id, happened=False, resolved_by="Funmi")
+        self.stuck_rung.reset_mock()
+        await sweep_worker._ring_stuck_actions()
+        self.stuck_rung.assert_not_awaited()  # settled: nothing left
+        with patch.object(top_up_confirmation, "any_due", AsyncMock(return_value=True)):
+            await sweep_worker._ring_stuck_actions()
+        self.stuck_rung.assert_awaited_once()  # a top-up nobody finished paying
+
+    async def test_the_command_has_no_auto_any_more(self):
+        from tools import stuck_operations
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            stuck_operations.main(["auto"])
+
+
+if __name__ == "__main__":
+    unittest.main()

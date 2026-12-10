@@ -5,11 +5,11 @@ the payment never came back to us: ToroForge's card service was down for mainten
 tab was closed. Before this, the top-up stayed "Pending" for good. Now the worker's sweep asks
 ToroForge about it:
 
-- paid, and Toronet shows the money in the wallet: added, with the receipt, as if the payer had
-  come back from the checkout;
+- paid, and minted into FumiSync's project wallet (the record shows its chain transaction): added,
+  with the receipt, as if the payer had come back from the checkout;
 - still no payment an hour after it started (the owner's choice): closed as expired, no money
   taken, and whoever started it is told in the bell;
-- ToroForge not answering, or a payment that is there but not yet on Toronet: asked again later,
+- ToroForge not answering, or a payment that is there but not yet minted: asked again later,
   never expired;
 - paid after it expired: still added (an expired top-up is watched for a week).
 
@@ -34,22 +34,28 @@ from app.models.entities import (Audit_logs, LedgerStatus, OutboundEmail, Paymen
 from app.security.encryption import hash_lookup
 from app.services.audit_logs import person
 from app.services.billing import top_up_confirmation as top_ups
+from app.services.billing.project_wallet import pay_to_address
 from app.services.billing_service import to_ledger_row
+from app.services.errors import NotFound, PermissionDenied
 from test_clinic_team import setUpModule, tearDownModule  # noqa: F401 (the module's guard)
 from test_funding_receipts import FundingReceiptTestCase
 
 NOT_FOUND = {"result": True, "data": []}
 
 
-def record(wallet, **changes):
-    """TX1 as ToroForge's lookup shows it: $500.00 for the wallet, paid unless changed."""
-    return {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": wallet.external_wallet_address, "TX_AmountToken": 500,
+def record(**changes):
+    """TX1 as ToroForge's lookup shows it: $500.00 paid into FumiSync's project wallet and minted,
+    unless changed."""
+    return {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": pay_to_address(), "TX_AmountToken": 500,
             "TX_Amount": 51393, "TX_Fee": 1393, "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 51393,
-            "ChainTXID": None, **changes}
+            "ChainTXID": "0xminted", **changes}
 
 
-def unpaid(wallet):
-    return record(wallet, TX_StatusID=0, TX_Approved=0, TX_PaidAmount=0)
+def unpaid():
+    return record(TX_StatusID=0, TX_Approved=0, TX_PaidAmount=0, ChainTXID=None)
+
+
+NOT_MINTED = {"ChainTXID": None}  # paid at checkout, not yet minted into the project wallet
 
 
 def looked_up(*records):
@@ -78,14 +84,12 @@ class TopUpTestCase(FundingReceiptTestCase):
         payment.created_at = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
         await self.db.commit()
 
-    def toroforge(self, wallet, *, answer=None, onchain_extra: float = 500.0, error: Exception | None = None):
-        """What ToroForge says about TX1. By default: paid, $500 into this wallet, on Toronet."""
+    def toroforge(self, *, answer=None, error: Exception | None = None):
+        """What ToroForge says about TX1. By default: paid, $500, minted into the project wallet."""
         lookup = AsyncMock(side_effect=error) if error else AsyncMock(
-            return_value=answer if answer is not None else looked_up(record(wallet)))
+            return_value=answer if answer is not None else looked_up(record()))
         return SimpleNamespace(
             get_payment_by_txid=lookup,
-            get_address_balance=AsyncMock(return_value={
-                "result": True, "bal_dollar": f"{wallet.cached_balance_minor / 100 + onchain_extra:.2f}"}),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
 
     async def payment(self, payment_id):
@@ -109,6 +113,22 @@ class StartTests(TopUpTestCase):
         payment_id = await self.start(self.treasury, self.bisi)
         payment, ledger = await self.payment(payment_id), await self.ledger(payment_id)
         self.assertEqual((payment.external_payment_id, ledger.external_transaction_id), ("TX1", "TX1"))
+
+    async def test_both_return_links_name_their_payment(self):
+        """Back from ToroForge's checkout, the page must work on the payment it came from, not the
+        newest one this browser remembers: someone with two top-ups open would check, or cancel,
+        the wrong one."""
+        service = self.service(self.treasury)
+        started = await service.initialize_wallet_funding(
+            wallet_id=self.treasury.id, request_id="fund-links", amount="500", currency="USD", payment_type="card",
+            success_url="https://app.example/funding/success", cancel_url="https://app.example/funding/cancel?from=drawer"
+                                                                         "&payment=someone-elses",
+            started_by=person(self.bisi))
+        sent = service.payment_client.initialize_payment.await_args.kwargs
+        payment_id = started["payment_transaction_id"]
+        self.assertEqual(sent["success_url"], f"https://app.example/funding/success?payment={payment_id}")
+        # Whatever else the link carries is kept; a payment it named is replaced by its own.
+        self.assertEqual(sent["cancel_url"], f"https://app.example/funding/cancel?from=drawer&payment={payment_id}")
 
     async def test_a_start_without_an_id_fails_at_once_and_another_can_start(self):
         """No id means ToroForge did not take the payment (owner): failed now, no link given."""
@@ -157,7 +177,7 @@ class PayersCheckTests(TopUpTestCase):
     async def test_an_unpaid_payment_is_not_added_and_the_payer_is_told_why(self):
         payment_id = await self.start(self.treasury, self.bisi)
         service = self.service(self.treasury)
-        service.payment_client.get_payment_by_txid.return_value = looked_up(unpaid(self.treasury))
+        service.payment_client.get_payment_by_txid.return_value = looked_up(unpaid())
         with self.assertRaisesRegex(ToroForgeValidationError, "not been paid yet"):
             await service.verify_wallet_deposit(wallet_id=self.treasury.id, payment_transaction_id=payment_id,
                                                 txid="TX1", checked_by=person(self.bisi))
@@ -165,10 +185,34 @@ class PayersCheckTests(TopUpTestCase):
         self.assertEqual(await self.balance(self.treasury), 20000)
 
 
+    async def test_checking_one_already_added_answers_from_our_records_without_toroforge(self):
+        """The worker added it while the payer was on the checkout; now ToroForge is down. The money
+        is in the wallet, so the payer's check says so instead of "couldn't check"."""
+        payment_id = await self.start(self.treasury, self.bisi)
+        service = self.service(self.treasury)
+        check = dict(wallet_id=self.treasury.id, payment_transaction_id=payment_id, checked_by=person(self.bisi))
+        first = await service.verify_wallet_deposit(txid="TX1", **check)
+        service.payment_client.get_payment_by_txid.reset_mock()
+        service.payment_client.get_payment_by_txid.side_effect = ToroForgeTimeoutError("down")
+
+        again = await service.verify_wallet_deposit(txid=" TX1 ", **check)
+        service.payment_client.get_payment_by_txid.assert_not_awaited()
+        self.assertEqual({key: again[key] for key in ("payment_transaction_id", "ledger_entry_id", "wallet_id", "status",
+                                                      "currency", "txid", "new_cached_balance_minor")},
+                         {"payment_transaction_id": first["payment_transaction_id"],
+                          "ledger_entry_id": first["ledger_entry_id"], "wallet_id": str(self.treasury.id),
+                          "status": "succeeded", "currency": "USD", "txid": "TX1", "new_cached_balance_minor": 70000})
+        self.assertEqual(again["provider_response"]["matched_record"]["TX_ID"], "TX1")
+        self.assertEqual(await self.balance(self.treasury), 70000)  # added once
+        # Another payment's id is still refused: our records answer only for this payment.
+        with self.assertRaisesRegex(ToroForgeValidationError, "does not match"):
+            await service.verify_wallet_deposit(txid="TX2", **check)
+
+
 class PaidTests(TopUpTestCase):
     async def test_a_paid_top_up_nobody_came_back_to_check_is_added(self):
         payment_id = await self.start(self.treasury, self.bisi)
-        counts = await self.settle(self.toroforge(self.treasury))
+        counts = await self.settle(self.toroforge())
         self.assertEqual(counts, {"added": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.SUCCEEDED)
         self.assertEqual((await self.ledger(payment_id)).status, LedgerStatus.POSTED)
@@ -177,18 +221,18 @@ class PaidTests(TopUpTestCase):
         self.assertEqual([to for to, kind, _ in await self.emails()], ["bisi@clinic.example"])
         self.assertEqual(await self.notified(), ["dayo", "tola"])
 
-    async def test_paid_but_not_yet_on_toronet_waits_and_is_never_expired(self):
+    async def test_paid_but_not_yet_minted_waits_and_is_never_expired(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
-        counts = await self.settle(self.toroforge(self.treasury, onchain_extra=0))
+        counts = await self.settle(self.toroforge(answer=looked_up(record(**NOT_MINTED))))
         self.assertEqual(counts, {"waiting": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
         self.assertEqual(await self.balance(self.treasury), 20000)
 
     async def test_a_record_that_does_not_match_is_left_for_a_person(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
-        wrong = looked_up(record(self.treasury, TX_Address="0xsomeoneelse"))
+        wrong = looked_up(record(TX_Address="0xsomeoneelse"))
         with self.assertLogs("app.services.billing.top_up_confirmation", "ERROR"):
-            counts = await self.settle(self.toroforge(self.treasury, answer=wrong))
+            counts = await self.settle(self.toroforge(answer=wrong))
         self.assertEqual(counts, {"needs a person": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
 
@@ -196,16 +240,15 @@ class PaidTests(TopUpTestCase):
 class ExpiryTests(TopUpTestCase):
     async def test_unpaid_for_less_than_an_hour_it_waits(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.75)
-        self.assertEqual(await self.settle(self.toroforge(self.treasury, answer=looked_up(unpaid(self.treasury)))),
+        self.assertEqual(await self.settle(self.toroforge(answer=looked_up(unpaid()))),
                          {"waiting": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
         self.assertEqual(await self.notified(), [])
 
     async def test_unpaid_after_an_hour_it_expires_and_whoever_started_it_is_told(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=1.5)
-        payments = self.toroforge(self.treasury, answer=looked_up(unpaid(self.treasury)))
+        payments = self.toroforge(answer=looked_up(unpaid()))
         self.assertEqual(await self.settle(payments), {"expired": 1})
-        payments.get_address_balance.assert_not_awaited()  # ToroForge says unpaid: nothing to look for on Toronet
 
         payment, ledger = await self.payment(payment_id), await self.ledger(payment_id)
         self.assertEqual(payment.status, PaymentTransactionStatus.CANCELED)
@@ -227,24 +270,31 @@ class ExpiryTests(TopUpTestCase):
 
     async def test_a_stand_alone_clinics_expired_top_up_points_at_its_wallet(self):
         await self.start(self.lagoon_wallet, self.ada, hours_ago=1.5)
-        await self.settle(self.toroforge(self.lagoon_wallet, answer=looked_up(unpaid(self.lagoon_wallet))))
+        await self.settle(self.toroforge(answer=looked_up(unpaid())))
         [(kind, message, dso_id, clinic_id, _)] = await self.notices(self.ada)
         self.assertEqual((kind, dso_id, clinic_id), ("top_up_expired", None, self.lagoon.id))
         self.assertIn("to Lagoon's wallet expired", message)
 
     async def test_toroforge_finding_nothing_counts_as_no_payment(self):
         await self.start(self.treasury, self.bisi, hours_ago=1.5)
-        self.assertEqual(await self.settle(self.toroforge(self.treasury, answer=NOT_FOUND)), {"expired": 1})
+        self.assertEqual(await self.settle(self.toroforge(answer=NOT_FOUND)), {"expired": 1})
 
-    async def test_toroforge_saying_it_cannot_find_it_counts_as_no_payment(self):
-        await self.start(self.treasury, self.bisi, hours_ago=1.5)
-        refused = {"result": False, "message": "No transaction found"}
-        self.assertEqual(await self.settle(self.toroforge(self.treasury, answer=refused)), {"expired": 1})
+    async def test_an_answer_without_records_never_expires_it(self):
+        """ToroForge's API in maintenance answers with a message and no records. That is no answer:
+        a payer who paid during it would be told their top-up expired, and might pay again."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
+        for failed in ({"result": False, "message": "No transaction found"}, {"result": False}, {"data": None}):
+            with self.subTest(answer=failed):
+                with self.assertLogs("app.services.billing.top_up_confirmation", "WARNING"):
+                    counts = await self.settle(self.toroforge(answer=failed))
+                self.assertEqual(counts, {"error": 1})
+                self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+        self.assertEqual(await self.notified(), [])
 
     async def test_toroforge_not_answering_never_expires_it(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
         with self.assertLogs("app.services.billing.top_up_confirmation", "WARNING"):
-            counts = await self.settle(self.toroforge(self.treasury, error=TimeoutError("down")))
+            counts = await self.settle(self.toroforge(error=TimeoutError("down")))
         self.assertEqual(counts, {"error": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
 
@@ -254,13 +304,13 @@ class ExpiryTests(TopUpTestCase):
         await self.service(self.treasury).verify_wallet_deposit(
             wallet_id=self.treasury.id, payment_transaction_id=payment_id, txid="TX1", checked_by=person(self.bisi))
         self.assertEqual(await top_ups.check(self.db, payment_id,
-                                             self.toroforge(self.treasury, answer=looked_up(unpaid(self.treasury)))),
+                                             self.toroforge(answer=looked_up(unpaid()))),
                          "settled")
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.SUCCEEDED)
 
     async def test_young_top_ups_and_finished_ones_are_not_asked_about(self):
         young = await self.start(self.treasury, self.bisi, hours_ago=0.05)  # 3 minutes: still on the checkout
-        payments = self.toroforge(self.treasury, answer=looked_up(unpaid(self.treasury)))
+        payments = self.toroforge(answer=looked_up(unpaid()))
         self.assertEqual(await self.settle(payments), {})
         payments.get_payment_by_txid.assert_not_awaited()
         self.assertFalse(await top_ups.any_due(self.db))
@@ -271,7 +321,7 @@ class ExpiryTests(TopUpTestCase):
 class LateTests(TopUpTestCase):
     async def expired(self, wallet, payer):
         payment_id = await self.start(wallet, payer, hours_ago=1.5)
-        await self.settle(self.toroforge(wallet, answer=looked_up(unpaid(wallet))))
+        await self.settle(self.toroforge(answer=looked_up(unpaid())))
         await self.db.execute(UserNotification.__table__.delete())
         await self.db.commit()
         return payment_id
@@ -279,7 +329,7 @@ class LateTests(TopUpTestCase):
     async def test_paid_after_it_expired_it_is_still_added(self):
         payment_id = await self.expired(self.treasury, self.bisi)
         later = datetime.now(timezone.utc) + timedelta(hours=2)
-        self.assertEqual(await self.settle(self.toroforge(self.treasury), now=later), {"arrived late": 1})
+        self.assertEqual(await self.settle(self.toroforge(), now=later), {"arrived late": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.SUCCEEDED)
         self.assertEqual((await self.ledger(payment_id)).status, LedgerStatus.POSTED)
         self.assertEqual(await self.balance(self.treasury), 70000)
@@ -288,9 +338,21 @@ class LateTests(TopUpTestCase):
         [row] = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_arrived_late"))).all()
         self.assertIn("arrived after it expired", row.summary)
 
+    async def test_paid_after_it_was_cancelled_it_is_still_added(self):
+        """Cancelled on ToroForge's page, then paid from the same link after all: never lost."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        await top_ups.cancel(self.db, payment_id, self.toroforge(answer=looked_up(unpaid())),
+                             wallet_id=self.treasury.id, by=self.bisi)
+        later = datetime.now(timezone.utc) + timedelta(hours=2)
+        self.assertEqual(await self.settle(self.toroforge(), now=later), {"arrived late": 1})
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.SUCCEEDED)
+        self.assertEqual(await self.balance(self.treasury), 70000)
+        [row] = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_arrived_late"))).all()
+        self.assertIn("arrived after it was cancelled", row.summary)
+
     async def test_an_expired_top_up_is_asked_about_at_most_once_an_hour_for_a_week(self):
         await self.expired(self.treasury, self.bisi)
-        payments = self.toroforge(self.treasury, answer=looked_up(unpaid(self.treasury)))
+        payments = self.toroforge(answer=looked_up(unpaid()))
         now = datetime.now(timezone.utc)
         self.assertEqual(await self.settle(payments, now=now + timedelta(minutes=30)), {})
         self.assertEqual(await self.settle(payments, now=now + timedelta(hours=2)), {"still expired": 1})
@@ -299,11 +361,166 @@ class LateTests(TopUpTestCase):
         self.assertEqual(payments.get_payment_by_txid.await_count, 1)
 
 
+class CancelTests(TopUpTestCase):
+    """The payer pressed cancel on ToroForge's checkout page, which brings them back to FumiSync
+    (owner, 2026-12-10): the top-up closes at once, not after the hour, unless ToroForge already
+    has the payment."""
+
+    async def cancel(self, payment_id, payments, *, wallet=None, by=None):
+        return await top_ups.cancel(self.db, payment_id, payments, wallet_id=(wallet or self.treasury).id,
+                                    by=by or self.bisi)
+
+    async def test_unpaid_it_is_cancelled_at_once(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)  # 3 minutes in
+        payments = self.toroforge(answer=looked_up(unpaid()))
+        self.assertEqual(await self.cancel(payment_id, payments), "cancelled")
+
+        payment, ledger = await self.payment(payment_id), await self.ledger(payment_id)
+        self.assertEqual((payment.status, payment.failure_reason), (PaymentTransactionStatus.CANCELED, top_ups.CANCELLED))
+        self.assertEqual(ledger.status, LedgerStatus.FAILED)
+        self.assertEqual(to_ledger_row(entry=ledger, wallet=self.treasury).status, "cancelled")
+        self.assertEqual(await self.balance(self.treasury), 20000)  # no money moved
+        self.assertEqual(await self.notified(), [])  # they are on the page; nobody else was waiting for it
+        [row] = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_cancelled"))).all()
+        self.assertEqual((row.summary, row.actor_name),
+                         ("Cancelled adding 500.00 USD to the DSO's wallet on ToroForge's checkout page. "
+                          "No money was taken.", "bisi"))
+        self.dropped.assert_awaited()  # the wallet pages show it at once
+        self.assertEqual(await top_ups.due(self.db, now=datetime.now(timezone.utc) + timedelta(minutes=30)), [])
+
+    async def test_toroforge_not_answering_it_is_still_cancelled(self):
+        """They left ToroForge's page without paying; a payment that turns up anyway is still added
+        by the late check (LateTests)."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        with self.assertLogs("app.services.billing.top_up_confirmation", "WARNING"):
+            outcome = await self.cancel(payment_id, self.toroforge(error=TimeoutError("down")))
+        self.assertEqual(outcome, "cancelled")
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.CANCELED)
+
+    async def test_already_paid_it_is_added_not_cancelled(self):
+        """Paid in another tab, then cancel pressed in an old one: the money is there, so it is added."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        self.assertEqual(await self.cancel(payment_id, self.toroforge()), "added")
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.SUCCEEDED)
+        self.assertEqual(await self.balance(self.treasury), 70000)
+        self.assertEqual((await self.db.scalars(select(Audit_logs).where(
+            Audit_logs.action == "funding_cancelled"))).all(), [])
+
+    async def test_paid_but_not_minted_yet_it_stays_pending(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        not_minted = self.toroforge(answer=looked_up(record(**NOT_MINTED)))
+        self.assertEqual(await self.cancel(payment_id, not_minted), "pending")
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_a_record_that_does_not_match_stays_for_a_person(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        wrong = looked_up(record(TX_Address="0xsomeoneelse"))
+        with self.assertLogs("app.services.billing.top_up_confirmation", "ERROR"):
+            self.assertEqual(await self.cancel(payment_id, self.toroforge(answer=wrong)), "pending")
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_one_without_toroforges_id_is_left_to_the_stuck_check(self):
+        """Only an API restart mid-start leaves one: the stuck check finds it by the wallet's address."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        (await self.payment(payment_id)).external_payment_id = None
+        await self.db.commit()
+        payments = self.toroforge()
+        self.assertEqual(await self.cancel(payment_id, payments), "pending")
+        payments.get_payment_by_txid.assert_not_awaited()
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def renamed(self, payment_id, txid):
+        """Every start here gets ToroForge's id TX1, and an id is one payment's only."""
+        (await self.payment(payment_id)).external_payment_id = txid
+        await self.db.commit()
+
+    async def test_one_already_closed_or_added_says_so_without_asking_toroforge(self):
+        unpaid_answer = looked_up(unpaid())
+        cancelled = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        await self.cancel(cancelled, self.toroforge(answer=unpaid_answer))
+        await self.renamed(cancelled, "TX-A")
+        expired = await self.start(self.treasury, self.bisi, hours_ago=1.5)
+        await self.settle(self.toroforge(answer=unpaid_answer))
+        await self.renamed(expired, "TX-B")
+        added = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        await self.service(self.treasury).verify_wallet_deposit(
+            wallet_id=self.treasury.id, payment_transaction_id=added, txid="TX1", checked_by=person(self.bisi))
+
+        payments = self.toroforge()
+        for payment_id, outcome in ((cancelled, "cancelled"), (expired, "cancelled"), (added, "added")):
+            with self.subTest(outcome=outcome):
+                self.assertEqual(await self.cancel(payment_id, payments), outcome)
+        payments.get_payment_by_txid.assert_not_awaited()
+        self.assertEqual(len((await self.db.scalars(select(Audit_logs).where(
+            Audit_logs.action == "funding_cancelled"))).all()), 1)
+
+    async def test_only_the_person_who_started_it_can_cancel_it(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        payments = self.toroforge(answer=looked_up(unpaid()))
+        with self.assertRaises(PermissionDenied):
+            await self.cancel(payment_id, payments, by=self.tola)  # the DSO's admin, but not the payer
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_a_top_up_of_another_wallet_is_not_found(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        with self.assertRaises(NotFound):
+            await self.cancel(payment_id, self.toroforge(), wallet=self.lagoon_wallet)
+
+
+class CancelRouteTests(TopUpTestCase):
+    """POST /toroforge/wallets/{wallet}/funding/{payment}/cancel, as the "Payment cancelled" page calls it."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from httpx import ASGITransport
+        from main import app
+        from app.controllers.billing.dependencies import get_toroforge_funding_service
+        from app.infrastructure.database import get_db
+        from app.security import oauth2
+        self.signed_in = self.bisi
+        self.payments = self.toroforge(answer=looked_up(unpaid()))
+        app.dependency_overrides[get_db] = lambda: self.db
+        app.dependency_overrides[oauth2.get_current_user] = lambda: self.signed_in
+        app.dependency_overrides[get_toroforge_funding_service] = lambda: SimpleNamespace(payment_client=self.payments)
+        self.addCleanup(app.dependency_overrides.clear)
+        limiter = patch("app.infrastructure.middleware.async_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
+        limiter.start()
+        self.addCleanup(limiter.stop)
+        # Straight to the app: the tests' guard stops httpx.AsyncClient.send reaching any provider.
+        self.app = ASGITransport(app=app)
+
+    async def post(self, payment_id):
+        from httpx import Request
+        response = await self.app.handle_async_request(
+            Request("POST", f"http://test/toroforge/wallets/{self.treasury.id}/funding/{payment_id}/cancel"))
+        await response.aread()
+        return response
+
+    async def test_the_payer_cancels_it(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        response = await self.post(payment_id)
+        self.assertEqual((response.status_code, response.json()),
+                         (200, {"payment_transaction_id": str(payment_id), "outcome": "cancelled",
+                                "message": "Top-up cancelled; no money was taken"}))
+
+    async def test_someone_else_on_the_team_is_refused(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        self.signed_in = self.tola
+        response = await self.post(payment_id)
+        self.assertEqual((response.status_code, response.json()["detail"]),
+                         (403, "Only the person who started this top-up can cancel it"))
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_an_unknown_top_up_is_not_found(self):
+        response = await self.post(uuid4())
+        self.assertEqual((response.status_code, response.json()["detail"]), (404, "Top-up not found"))
+
+
 class WorkerTests(TopUpTestCase):
     async def test_the_sweep_settles_top_ups_with_the_other_stuck_actions(self):
         from app.infrastructure.workers import stuck_actions
         payment_id = await self.start(self.treasury, self.bisi)
-        payments = self.toroforge(self.treasury)
+        payments = self.toroforge()
 
         class Checks:
             def __init__(self, db):

@@ -1,6 +1,6 @@
 # FumiSync Backend
 
-FumiSync is a healthcare operations backend for clinics and dental service organizations (DSOs). It connects workspace management, CRM/PMS-style workflow sync, audit logs, and ToroForge/Toronet wallet billing into one API.
+FumiSync is a healthcare operations backend for clinics and dental service organizations (DSOs). It connects workspace management, CRM/PMS-style workflow sync, audit logs, and wallet billing (top-ups paid through ToroForge) into one API.
 
 Live frontend demo: https://fumisync-project.vercel.app/
 
@@ -10,8 +10,8 @@ Live frontend demo: https://fumisync-project.vercel.app/
 - Manages workspace and team access with role-based authorization.
 - Receives CRM/PMS webhook events and records sync activity.
 - Exposes sync logs for clinic and DSO operations teams.
-- Provisions ToroForge/Toronet wallets for clinics and DSO treasury accounts.
-- Handles wallet KYC submission/status, funding initialization, funding verification, ledger entries, and DSO-to-clinic wallet transfers.
+- Issues FumiSync wallets (a name and a balance in FumiSync's ledger) for clinics and DSO treasuries.
+- Handles top-ups through ToroForge (paid into FumiSync's project wallet), ledger entries, and DSO-to-clinic transfers.
 - Supports a wallet-based premium service model where billable actions such as eligibility checks, patient messaging, appointment reminders, and AI-assisted calls can be metered and debited from funded clinic wallets.
 
 ## Architecture
@@ -190,14 +190,14 @@ Two async rules to remember:
 
 ### Resolving stuck provider actions
 
-Every outside write (a booking, a patient, a transfer, a wallet step) is written down in the
+Every outside write (a booking, a patient, a top-up start) is written down in the
 operation journal before it is sent, and a failed one is sorted by whether the provider could
 have acted on it:
 
 | What happened | Recorded as | Next attempt |
 | --- | --- | --- |
-| **Never sent**: our circuit breaker blocked it, or no connection could be opened | Not sent (retired) | Goes out straight away. A transfer or funding start is marked failed, so a new one can start. A funding start is also failed when ToroForge does not answer it (*A top-up nobody confirms*) |
-| **Refused**: the provider answered no (a refused transfer, a username ToroForge will not register) | Failed | The same request is never sent again (409); a new attempt with different details is, e.g. another username |
+| **Never sent**: our circuit breaker blocked it, or no connection could be opened | Not sent (retired) | Goes out straight away. A funding start is marked failed, so a new one can start. A funding start is also failed when ToroForge does not answer it (*A top-up nobody confirms*) |
+| **Refused**: the provider answered no (a refused payment start) | Failed | The same request is never sent again (409); a new attempt with different details is |
 | **Said no to this try**: a CRM or dental system refused it (400, 404, 422) or refused the keys (401, 403), so it did nothing (Codex review #5, 2026-12-09) | Not done (retired, `refused:<reason>`) | Goes out again once the clinic sets it right (a calendar, a key): it was never "unknown", so it never waits for a person |
 | **Unknown**: sent, then no clear answer (timed out waiting, connection dropped, 5xx) | Outcome unknown | Nothing is sent until a read of the provider, or a person, settles whether it happened |
 
@@ -207,10 +207,6 @@ patient's appointments are read (OpenDental API 21.4 or later). It counts as not
 none of them was entered since the booking was sent, allowing an hour for clock differences and
 leaving out appointments this app booked itself. Otherwise a person checks with
 `tools.stuck_operations`, and nothing is booked twice.
-
-A clinic can choose another username after one is taken or refused, as long as the earlier
-name cannot have been registered. If ToroForge is unavailable during wallet setup, the API
-answers 503: try again.
 
 For an unknown outcome the app refuses to repeat the action, so a retry can never pay or book
 twice. Check the provider, then record what really happened (every resolution goes to the
@@ -222,18 +218,11 @@ audit log):
 .venv/bin/python -m tools.stuck_operations resolve <id> --not-done --by "<your name>" --note "<what you checked>"
 ```
 
-`--happened` reuses the provider's result (a confirmed transfer posts its balances immediately);
+`--happened` reuses the provider's result (for a top-up start, ToroForge's `TX_ID`);
 `--not-done` closes the action so the next attempt calls the provider again. Actions that started
 less than 10 minutes ago may still be running and need `--force`. A `PatNum` or `AptNum` must be
 OpenDental's number as shown there, plain digits above 0 (the rule OpenDental's own answers
 follow, `app/domain/ids.py`); a typo such as `0` or `-12` is refused, never recorded as confirmed.
-
-**Wallet creation requests.** Each Idempotency-Key is one request, which ends succeeded or
-failed. Its success is saved in the same commit that makes the wallet active. A retry of a
-request still "in progress" is refused for 10 minutes (it may still be running); after that, its
-attempt has stopped (a worker restart, say), and the retry takes it over: it holds the request
-for another 10 minutes and finishes it, or ends it with the wallet another request finished
-under the same username. The journal keeps every ToroForge step from running twice.
 
 Most cases resolve themselves, with no command to run (owner, 2026-12-09). The worker asks the
 providers (read-only) and records the answer through the same `resolve`, with `automatic check` as
@@ -243,11 +232,7 @@ above.
 
 | Action | Counts as done when | Counts as not done when (after 1 hour; 10 minutes for OpenDental) |
 | --- | --- | --- |
-| DSO→clinic transfer | Toronet shows exactly one unused transfer of that exact amount from the treasury to the clinic since it started | Toronet shows no such transfer **and** its balance for the treasury is what our records expect with it not made |
 | Top-up start | ToroForge has exactly one unlinked payment of that amount for the wallet | ToroForge has none |
-| Wallet key creation | (never; the address was lost) | always: no one can have paid into an address no one received |
-| Wallet name (TNS) | the name points to this wallet | the name is not registered |
-| Wallet password change | ToroForge accepts the new password (it is then saved on the wallet) | (never; a person decides) |
 | OpenDental patient | the patient row already has a PatNum, or exactly one OpenDental patient has the same name and birth date | OpenDental has no patient with that last name and birth date |
 | OpenDental appointment | exactly one appointment for that patient at that time in that operatory | none |
 | CRM contact or booking (`crm_contact_create`, `crm_appointment_create`) | settled by the clinic's line itself when the change next runs; otherwise a person: `--set contact_ref=` or `--set appointment_ref=` the CRM's id | the same |
@@ -256,50 +241,6 @@ Anything else is left for a person: several matches, a near match (for example a
 amount), a provider error, comm logs and popups, and OpenDental actions started before request
 details were kept. Before that time, "nothing found yet" waits for the next run. Requests are kept
 encrypted in `external_operations.request_encrypted` until the result is applied.
-
-### A transfer ToroForge does not answer
-
-ToroForge signs a transfer on its side and gives no reference, idempotency key or webhook, so when
-it does not answer we have no transaction id and must never send the transfer again. What the DSO
-sees instead (owner, 2026-12-09):
-
-- The transfer answers **202**, status `pending`, with a `message`: ToroForge has not confirmed it
-  yet, we are checking, its amount stays set aside. It is not an error.
-- Its amount is **held** in the treasury: the DSO's billing page shows it as `confirming_minor` /
-  `confirming_display`, and `available_balance` is what is left. The DSO can still send to its other
-  clinics. Only another transfer to **the same clinic** waits (409, saying why): on Toronet two
-  transfers alike to one clinic could not be told apart.
-- The worker looks at the treasury's history on Toronet 1, 2, 5, 10, 20 and 30 minutes after it was
-  sent, then every 30 minutes (`services/billing/transfer_confirmation.py`; each look is booked in
-  Redis, and the sweep finds one Redis lost through `wallet_transfers.next_check_at`):
-  - **one line** from the treasury to that clinic, that amount, since it was sent, an id no other
-    transfer holds: posted with that TX_ID, both balances updated;
-  - **no line after an hour**, and Toronet's balance for the treasury is exactly what our records
-    expect with it not made (other transfers still being confirmed counted when Toronet shows
-    them): closed as not sent; the DSO can send it again;
-  - **anything else** (two lines alike, a balance that does not add up): our team gets an internal
-    alert and the DSO is told it is being checked, once each (`person_told_at`); the looks go on
-    every 30 minutes, and a person may settle it with `tools.stuck_operations resolve`.
-- Settled either way (by the worker or a person), the DSO's whole team gets a notice in the bell
-  (kind `transfer_update`), and the person who sent it and the DSO's owner an email.
-- A transfer closed as not sent is still **watched for a day**. Should Toronet show it after all,
-  it is posted (audit `transfer_arrived_late`), and the DSO and our team are told: if the DSO sent
-  it again, the clinic received it twice. A resend's own line is never taken for it, and while a
-  resend to that clinic is still being confirmed the watch waits.
-
-The DSO's audit log reads "Sending 25.00 USD to Harbour" (by whoever sent it), then
-"25.00 USD reached Harbour" or "Sending 25.00 USD to Harbour failed: ..." (by FumiSync, or our
-support team when settled by hand). Migration `f4a100000014` adds `next_check_at` and
-`person_told_at` to `wallet_transfers`.
-
-A transfer is saved in one commit with its two pending ledger entries **and** its journal entry
-(`ExternalOperations.prepare`, then `send`; the entry's resource is the receiving wallet), so a
-pending transfer always has the entry that lists it here. Every pending transfer is found by the
-sweep and settled the same way: through its journal entry while the call's outcome is unknown,
-or as an `unfinished_transfer` when the worker stopped after ToroForge's answer was recorded but
-before it was applied (the journal's answer is used: confirmed means the balances are posted,
-refused means it is closed), or when it has no entry at all (left by older code: Toronet decides,
-like any other transfer).
 
 The CRM worker does not wait for the worker's checks on OpenDental bookings and patients: when an event
 reaches one whose earlier attempt timed out, it applies the same rule first (found: reuse it;
@@ -1073,8 +1014,8 @@ When a DSO's owner or manager switches one of its clinics off
   (it has `dso_id`) while they hold an active DSO role, a clinic notice while they are on the
   clinic's team, exactly as sync alerts. They come back, as left, if the person rejoins.
   `GET /notifications` items now have `kind` (`sync_alert`, `clinic_switched_off`,
-  `clinic_switched_on`, `transfer_update` for a treasury transfer ToroForge was slow to
-  confirm, or `wallet_topped_up`, see "A top-up's receipt") and `dso_id`
+  `clinic_switched_on`, `transfer_update` (older notices only: a transfer ToroForge was slow
+  to confirm, before wallets became FumiSync's own), or `wallet_topped_up`, see "A top-up's receipt") and `dso_id`
   (set: link to the DSO's page; absent: the clinic's). A notice's `problem` repeats its kind and
   it is never resolved. **The frontend must show the new kind**; a sync alert reads exactly as
   before.
@@ -1217,10 +1158,10 @@ What each log shows:
 | Clinic switched off | `clinic_disabled` | yes | yes |
 | Clinic switched back on | `clinic_enabled` | yes | yes |
 | The shared OpenDental sending moved to another clinic's keys, or stopped with no clinic left (FumiSync) | `shared_sending_moved`, `shared_sending_stopped` | yes | |
-| Money sent to a clinic: "Sending ..." by the sender, then "... reached Harbour" or "Sending ... failed: ..." by FumiSync (our support when settled by hand); a transfer closed as not sent that arrives later | `transfer_sent`, then `transfer_completed` or `transfer_failed`; `transfer_arrived_late` | yes | |
+| Money sent to a clinic: "Sent 25.00 USD to Harbour" by the sender. Older entries, from transfers through ToroForge: "Sending ...", then "... reached Harbour" or "Sending ... failed: ...", and a late arrival | `transfer_completed`; older: `transfer_sent`, `transfer_failed`, `transfer_arrived_late` | yes | |
 | Team invite sent, sent again, accepted | `invite_sent`, `invite_resent`, `invite_accepted` | DSO invites | clinic invites |
 | Wallet created | `wallet_created` | the DSO's wallet | the clinic's wallet |
-| KYC opened, refused, verified | `kyc_started`, `kyc_refused`, `kyc_verified` | the DSO's wallet | a stand-alone clinic's wallet |
+| KYC opened, refused, verified (older entries only: wallets have had no KYC since 2026-12-10) | `kyc_started`, `kyc_refused`, `kyc_verified` | the DSO's wallet | a stand-alone clinic's wallet |
 | Funding started; succeeded or failed | `funding_started`, `funding_succeeded`, `funding_failed` | the DSO's wallet | a stand-alone clinic's wallet |
 | Webhook secret viewed | `webhook_secret_viewed` | | yes |
 | OpenDental keys changed, or refused by OpenDental | `practice_keys_changed` | | yes |
@@ -1460,7 +1401,7 @@ The backend needs these services before a reviewer can run the full wallet flow:
 
 - PostgreSQL with SSL enabled. The app builds a database URL from `DATABASE_USERNAME`, `DATABASE_PASSWORD`, `DATABASE_HOSTNAME`, `DATABASE_PORTNAME`, and `DATABASE_NAME`.
 - Redis. `REDIS_URL` is used by the rate-limit middleware and RQ-ready queue setup.
-- ToroForge/Toronet credentials and provider URLs. Wallet creation, KYC links, funding, deposit verification, and transfers call ToroForge upstream services.
+- ToroForge/Toronet credentials and provider URLs. Top-ups (starting one, confirming its payment) and the daily project-wallet check call ToroForge. Opening a wallet and transfers do not.
 - Google OAuth client ID only if Google sign-in is being used. Email/password registration and login can be reviewed without using Google OAuth directly.
 
 ## Local Setup
@@ -1565,7 +1506,7 @@ Core groups:
 - Email (needed for email sign-up): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM`, `EMAIL_REPLY_TO`, `ALERT_EMAILS_ENABLED`, `FRONTEND_BASE_URL`
 - OpenDental pace (optional): `OPENDENTAL_PACE_SECONDS`
 - Google auth: `GOOGLE_CLIENT_ID`
-- ToroForge/Toronet: `TOROFORGE_NETWORK`, `TOROFORGE_BASE_URL`, `TOROFORGE_CONNECTW_URL`, `TOROFORGE_DEPLOYER_URL`, `TOROFORGE_ADMIN`, `TOROFORGE_ADMINPWD`
+- ToroForge/Toronet: `TOROFORGE_NETWORK`, `TOROFORGE_BASE_URL`, `TOROFORGE_CONNECTW_URL`, `TOROFORGE_DEPLOYER_URL`, `TOROFORGE_ADMIN`, `TOROFORGE_ADMINPWD`, `TOROFORGE_PROJECT_ADDRESS`
 - FumiSync's top-up fee (optional, off until set): `FUNDING_CARD_FEE_RATE`, `FUNDING_BANK_FEE_USD`
 
 Required values:
@@ -1589,10 +1530,11 @@ Required values:
 | `GOOGLE_CLIENT_ID` | Yes | Google OAuth client ID when Google auth is enabled |
 | `TOROFORGE_NETWORK` | Yes | ToroForge/Toronet network name, for example `testnet` |
 | `TOROFORGE_BASE_URL` | Yes | ToroForge API base URL |
-| `TOROFORGE_CONNECTW_URL` | Yes | ConnectW URL used for KYC links |
+| `TOROFORGE_CONNECTW_URL` | Yes | ConnectW URL. Unused since wallets lost their KYC (2026-12-10), but the settings still require it |
 | `TOROFORGE_DEPLOYER_URL` | Yes | ToroForge deployer URL |
 | `TOROFORGE_ADMIN` | Yes | ToroForge admin credential |
 | `TOROFORGE_ADMINPWD` | Yes | ToroForge admin password |
+| `TOROFORGE_PROJECT_ADDRESS` | No | FumiSync's project wallet at ToroForge, which every top-up is paid into. Empty: the admin address, `TOROFORGE_ADMIN`. Set it on the API and the worker alike. See "Wallets are FumiSync's own" |
 | `SMTP_HOST` | For email sign-up | SMTP server for every FumiSync email (any provider; Resend: `smtp.resend.com`). Unset: no email is sent, so nobody can finish an email sign-up. Only the worker sends email |
 | `SMTP_PORT` | No | `587` (STARTTLS, the default) or `465` (TLS) |
 | `SMTP_USERNAME`, `SMTP_PASSWORD` | No | SMTP login, if the server needs one (Resend: `resend` and a sending-only API key) |
@@ -1606,50 +1548,90 @@ Required values:
 
 ## ToroForge / Toronet Usage
 
-FumiSync uses ToroForge/Toronet as the wallet and transaction layer for healthcare operations billing.
+Every wallet is FumiSync's own: a name and a balance in FumiSync's ledger (owner, 2026-12-10).
+ToroForge/Toronet is where money comes in: every top-up is paid into FumiSync's project wallet at
+ToroForge, which holds the money behind every balance.
 
 Main integration points:
 
-- Wallet provisioning for standalone clinics, DSO clinics, and DSO treasury accounts.
-- TNS name checks/registration during wallet creation.
-- KYC submission and status checks for wallets.
-- Funding initialization for the DSO treasury and stand-alone clinic wallets (a DSO's clinics get money only by transfer from the DSO).
-- Deposit verification using ToroForge transaction lookups and wallet balance checks.
-- Ledger entries for wallet funding and transfers.
-- DSO-to-clinic wallet transfers with cached balance validation.
+- Opening a wallet for a DSO's treasury, a stand-alone clinic or a DSO's clinic: a name, at once, no provider call.
+- Top-ups for the DSO treasury and stand-alone clinic wallets (a DSO's clinics get money only from their DSO), through ToroForge's checkout.
+- Confirming a top-up from ToroForge's record of the payment.
+- Ledger entries for top-ups and transfers.
+- DSO-to-clinic transfers: a move in the ledger, at once.
+- A daily check that the project wallet holds at least every balance together.
 - Planned premium-service debits for billable events such as eligibility checks, patient messaging, appointment reminders, and AI-assisted calls.
 
-ToroForge clients live in:
+The code lives in:
 
 ```txt
-billing/toroforge/toroforge_client/
+app/services/billing/                     wallets, top-ups, transfers and the ledger
+app/controllers/billing/                  the routes
+app/infrastructure/providers/toroforge/   ToroForge's HTTP client
 ```
 
-Business services live in:
+(The older paths, `billing/toroforge/` and `api/routers/toroforge_endpoint/`, still import them.)
 
-```txt
-billing/toroforge/toroforge_service/
-```
-
-API routers live in:
-
-```txt
-api/routers/toroforge_endpoint/
-```
-
-Important ToroForge endpoints:
+Important endpoints:
 
 ```txt
 POST /toroforge/clinics/{clinic_id}/wallet
 POST /toroforge/dsos/{dso_id}/wallet
 POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet
-POST /toroforge/wallets/{wallet_id}/kyc
-GET  /toroforge/wallets/{wallet_id}/kyc-status
 GET  /toroforge/wallets/{wallet_id}/funding/fee?amount=1000&payment_type=card
 POST /toroforge/wallets/{wallet_id}/funding
 POST /toroforge/wallets/{wallet_id}/funding/{payment_transaction_id}/verify-deposit
+POST /toroforge/wallets/{wallet_id}/funding/{payment_transaction_id}/cancel
 POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet-transfer
 ```
+
+### Wallets are FumiSync's own
+
+FumiSync issues a wallet itself, at once, from a name, with an address of its own (owner,
+2026-12-10). There is no ToroForge wallet behind it: no KYC, no password. The code is
+`app/services/billing/wallet_service.py`.
+
+- **A name.** `POST .../wallet` takes `{"name": "Harbour Dental"}`. Extra spaces are dropped. It
+  need not be unique: two wallets may share one. A name has at most 80 characters and no control
+  characters (400).
+- **An address, unique across FumiSync** (`app/domain/wallet_address.py`), like
+  `FSW-KEWE-9149-B331`: "FSW", then eleven random characters and a check character. The
+  characters are Crockford's base32 (no I, L, O or U, so none reads as another; O, I and L typed
+  by mistake read as 0, 1 and 1), and the check character (Luhn mod 32, as on a card number)
+  catches any one mistyped character. It is never shaped like a blockchain address (`0x...`):
+  someone could send real tokens to one on chain, and nobody holds it. The database refuses a
+  second wallet with the same address (`uq_wallet_address`); the one-in-tens-of-quadrillions draw
+  of an address already given is drawn again. Every wallet read and every new wallet carries
+  `address`.
+- **One wallet per clinic, one per DSO.** Asking again for a clinic or DSO that has a wallet
+  answers that wallet with 200 (201 when made), whatever name is sent. No Idempotency-Key is
+  needed. Who may open one is as before (`security/wallet_access.py`).
+- **Active at once**, in USD, with a balance of 0. The audit log reads "Created the wallet Harbour
+  Dental".
+- **Sending goes to an address.** A DSO's clinic gets money only from its DSO. The DSO picks the
+  clinic on its dashboard, which shows the clinic's wallet address, and the transfer carries it
+  (see *Money from the DSO to its clinic*). A DSO and a stand-alone clinic add money by top-up.
+- **Where the money is.** Every top-up is paid into FumiSync's project wallet at ToroForge
+  (`TOROFORGE_PROJECT_ADDRESS`, or the admin address when that is empty;
+  `app/services/billing/project_wallet.py`). A wallet's balance is what our ledger says. Spending
+  only lowers it in our ledger; nothing moves at ToroForge.
+- **The daily check.** Once a day the worker's sweep compares the project wallet's balance at
+  ToroForge with every wallet's balance added together. If the project wallet holds less, our
+  team gets an error in the logs, "The project wallet holds less than the customers' balances
+  together", with both numbers. What it holds beyond that is FumiSync's: fees, and what customers
+  have spent. If ToroForge does not answer, the next sweep tries again.
+
+**Deploying migration `f4a100000019`.**
+- Each wallet's name is its old ToroForge username. A wallet with none is named "Wallet <its
+  id>". Each wallet is given an address (the migration's own copy of the address maker, checked
+  against the app's by a test).
+- Pending and failed wallets become active. Dropped: the ToroForge columns (address, encrypted
+  password, KYC, last sync), the wallet creation requests, the journal rows that held wallet
+  passwords, and transfer emails not yet sent.
+- It refuses while a transfer is still pending at ToroForge. Settle it first with
+  `tools.stuck_operations`, on the previous code.
+- Old code cannot run on the new database, nor new code on the old one: `/health/ready` answers
+  "not ready". Migrate, then deploy the API and the worker straight away.
 
 ### FumiSync's fee on a top-up
 
@@ -1664,12 +1646,11 @@ between wallets (a DSO to its clinic) has no fee.
 
 Both settings are `0` (no fee) until set. Wire is not offered.
 
-**How it is collected.** ToroForge's `paymentinitialize` takes a `commissionrate` from 0 to 1:
-"the commission the merchant wants to have on this transaction", added to what the customer
-pays. A card top-up sends the card rate as it is. The field only takes a percentage, so a bank
-top-up sends the rate that comes to $1 for that amount ($1 on $500 is `0.002`), rounded up at
-ten decimals so ToroForge's amount × rate never falls a cent short. A bank top-up must be more
-than its $1 fee. The code is `app/services/billing/funding_fees.py`.
+**How it is collected.** The payer is charged the amount and the fee as one payment into
+FumiSync's project wallet (since 2026-12-10). The wallet's balance in our ledger grows by the
+amount alone, and the fee stays in the project wallet. ToroForge's own processing fee comes on
+top of both at its checkout. A bank top-up must be more than its $1 fee. The code is
+`app/services/billing/funding_fees.py`.
 
 **What the customer sees first.** `GET /toroforge/wallets/{wallet_id}/funding/fee` (same access
 as starting a top-up) answers the amount that reaches the wallet and our fee:
@@ -1691,16 +1672,17 @@ how much beforehand, so any total we showed would not match what the customer pa
 should say so: "The payment provider's processing fee is added on the payment page."
 
 **What is kept.** Each top-up saves its fee (`payment_transactions.fee_minor`, migration
-`f4a100000015`; older rows read 0) and the rate sent (`details.commission_rate`). Starting a
+`f4a100000015`; older rows read 0). Starting a
 top-up answers `fee_minor` too, and the `funding_started` audit row ends ", plus a 3.00 USD fee".
 
-**Finding the payment afterwards.** ToroForge's docs do not say whether a payment record's
-`TX_Amount` is the amount or the amount with our commission. Confirming a deposit (and the
-worker's check on an unfinished top-up) accepts either, and only the amount is credited.
+**Finding the payment afterwards.** A payment record shows the amount with our fee, as
+ToroForge is asked for it. A top-up started before 2026-12-10 sent the fee apart, as a commission
+rate, so its record may show the amount alone. Confirming a deposit (and the worker's check on an
+unfinished top-up) accepts either, and only the amount is credited.
 
-**Before switching it on**, do one real $1 card top-up and one real $3 bank top-up with the fees
-set, and check: where the commission lands, what `TX_Amount` shows, how ToroForge rounds, and
-whether the bank instructions include our $1.
+**Before switching it on**, do one real $1 card top-up with the fee set, and check that the
+amount and the fee reach the project wallet, what `TX_AmountToken` shows, and that the top-up is
+added. Bank transfer is not offered yet.
 
 ### A top-up's receipt
 
@@ -1768,11 +1750,14 @@ stuck-actions job every few minutes.
   nothing was charged, and the wallet can start another straight away.
 - **10 minutes after it started**, the worker asks ToroForge for the payment by its ID (read-only,
   the same lookup "I've paid, check it" uses), and keeps asking on each sweep:
-  - **paid** (the record shows a payment, for that ID, amount, currency and wallet): added once
-    Toronet shows the money in the wallet, exactly as a check by hand would, receipt and notices
-    included, by FumiSync in the audit log;
-  - **not paid yet** (the record says nobody paid, or there is no record): it waits;
-  - **ToroForge did not answer**: it waits. Never expired on a failed lookup;
+  - **paid** (the record, for that ID, amount, currency and the project wallet, shows the money
+    on chain; see *ToroForge's real replies*): added at once, exactly as a check by hand would,
+    receipt and notices included, by FumiSync in the audit log;
+  - **not paid yet** (the record says nobody paid, or ToroForge answered with no record: an
+    empty `data` list): it waits;
+  - **ToroForge did not answer, or answered without a `data` list** (an error message while its
+    API is down): it waits, logged as a warning (`toroforge_records.answered`). Never expired on a
+    failed lookup: the payer may have paid meanwhile, and would be told it expired;
   - **a record that does not match** (another amount or wallet): left for a person, logged as an
     error, never added and never expired.
 - **An hour with no payment**: the top-up expires (`EXPIRE_AFTER`). The payment is closed
@@ -1781,9 +1766,33 @@ stuck-actions job every few minutes.
   ("No money was taken: your top-up of $500.00 to ... expired, ..."), and the audit log reads
   "Adding 500.00 USD to ... expired: no payment reached ToroForge within an hour. No money was
   taken." Nobody else is told: nobody else was waiting for it. There is no email.
-- **Paid late**: an expired top-up is still looked up once an hour for 7 days (`LATE_FOR`). If it
-  was paid after all, it is added then (audit `funding_arrived_late`) and the receipt goes out as
-  usual. So the hour only decides how long "Pending" shows; it never loses anyone money.
+- **Back from the checkout, to the right payment**: the server adds `payment=<id>` to both return
+  links before it gives them to ToroForge (`funding_service.returning_to`; the links' other
+  parameters are kept, and a `payment` the caller sent is replaced). The return pages work on that
+  payment only, never "the newest": someone with two top-ups open would otherwise check, or
+  cancel, the other one. A link without it (if ToroForge ever drops it) checks nothing, and the
+  worker settles the top-up as above.
+- **Cancelled on ToroForge's page**: ToroForge's checkout has a cancel button, which brings the
+  payer back to FumiSync's "Payment cancelled" page (`/funding/cancel`). That page calls
+  `POST /toroforge/wallets/{wallet_id}/funding/{payment_transaction_id}/cancel` (owner,
+  2026-12-10), so the top-up closes at once instead of after the hour. Only whoever started the
+  top-up may call it (403 for anyone else, 404 for one not in that wallet). FumiSync asks
+  ToroForge first, because the payer may have paid in another tab before pressing cancel in an
+  old one:
+  - **not paid, or ToroForge did not answer**: closed as cancelled (`outcome: "cancelled"`). The
+    ledger row is failed, the wallet's activity shows `cancelled`, and the audit log reads
+    "Cancelled adding 500.00 USD to ... on ToroForge's checkout page. No money was taken." It is
+    not a failed payment (the month's count leaves it out) and there is no bell notice: the
+    payer is on the page;
+  - **paid**: added, never cancelled (`outcome: "added"`);
+  - **paid but not on Toronet yet, a record that does not match, or a start without ToroForge's
+    ID**: left pending for the worker (`outcome: "pending"`).
+  - One already closed (cancelled, expired or failed) answers `cancelled`, and one already added
+    answers `added`, without asking ToroForge again.
+- **Paid late**: an expired or cancelled top-up is still looked up once an hour for 7 days
+  (`LATE_FOR`). If it was paid after all, it is added then (audit `funding_arrived_late`) and the
+  receipt goes out as usual. So the hour, or a cancel, only decides how long "Pending" shows; it
+  never loses anyone money.
 
 **No answer, no top-up.** A start ToroForge did not answer (a timeout, a server error, a dropped
 connection) is failed at once too, and the wallet can start another straight away. Even if
@@ -1793,7 +1802,9 @@ during a deploy) is left pending, and the "Top-up start" row in *Resolving stuck
 closes it after an hour.
 
 **What the frontend must do.** The bell has a new kind, `top_up_expired`, placed like
-`wallet_topped_up` (link it to the wallet). A wallet activity row may have status `expired`.
+`wallet_topped_up` (link it to the wallet). A wallet activity row may have status `expired` or
+`cancelled`. The return pages read `payment` from their link and work on that top-up only: the
+"Payment cancelled" page calls the cancel route for it, the success page checks it.
 
 ### ToroForge's real replies
 
@@ -1810,64 +1821,48 @@ replies in `tests/test_toroforge_replies.py`:
 | The processing fee | `TX_Fee` in dollars | `TX_Fee` in cents (157.5 = $1.575) |
 | Unpaid | | `TX_StatusID`, `TX_Approved` and `TX_PaidAmount` all 0, no `ChainTXID` |
 
-A **paid** record has not been seen yet. Any sign of payment counts as paid, and the money is
-still added only once Toronet shows it in the wallet. **Check it in the first real paid top-up.**
+A **paid** record has not been seen yet. Every customer's money lands in the one project wallet,
+so its balance cannot say whose payment arrived: the record must. A top-up is added when its
+record has the chain transaction (`ChainTXID` or `TX_ChainTXID`) and all three signs of payment
+are there and above zero (`TX_StatusID`, `TX_Approved`, `TX_PaidAmount`). A record missing the
+chain transaction, or any of the three, waits: a field left out is no proof, and nothing is added
+on a guess. **Check it in the first real paid top-up.**
 
-### Money from the DSO, in the clinic's bell
+### Money from the DSO to its clinic
 
-When money the DSO sends reaches one of its clinics, everyone on that clinic's team gets a notice
-in the bell (owner, 2026-12-10): "Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet." The
-person who sent it is skipped if they are on the clinic's team. There is no email. The code is
-`app/services/billing/transfer_notices.py`.
+A transfer is a move in FumiSync's ledger (owner, 2026-12-10): the treasury's balance goes down
+and the clinic's goes up, in one commit, and the answer is 201 `completed` at once. No provider is
+called, so a transfer is never left pending. The code is
+`app/services/billing/wallet_transfer_service.py`.
 
-- **Told when the money lands, never when it is sent.** If ToroForge does not confirm a
-  transfer at once, the transfer waits and may still fail. A team told at sending would count
-  money that never came. So the notice is written where the clinic's wallet is credited:
-  - ToroForge confirmed the transfer at once;
-  - the worker, or our team, confirmed it later;
-  - it was marked not sent, then found made after all.
-- **A transfer that fails tells the clinic nothing.**
-- **Each transfer is credited once, so the team is told once.**
-- **It never stops the credit.** As with receipts, the notices are saved with the credit under a
+- **To the clinic's wallet address.** The body carries `to_address`, and it must be the wallet of
+  the clinic in the path (owner, 2026-12-10): any other address (the DSO's own treasury, a wallet
+  outside the DSO) is refused with 400 "That address is not Harbour's wallet", and nothing moves.
+  A mistyped address is refused first, 400 "That isn't a FumiSync wallet address. Check it for
+  typos." Capitals, spaces and dashes do not matter. A clinic outside the DSO is still 404.
+
+- **Two transfers at once never spend the same money.** Both wallets are locked, in id order,
+  while one is made. The second waits, then sees the lower balance: 409 "DSO treasury wallet has
+  insufficient balance".
+- **The same Idempotency-Key again** answers the transfer already made, with `reused: true`; no
+  money moves twice. The same key with another clinic, amount or currency is refused (400).
+  The web app keeps a send's key in the browser until the server answers it (sent, or turned down
+  with a 4xx), so the same clinic and amount sent again, even after a reload, reuses it, and the
+  send dialog offers to finish it.
+- **The DSO's audit log** reads "Sent 25.00 USD to Harbour".
+
+Everyone on the clinic's team gets a notice in the bell (owner, 2026-12-10): "Your DSO (Tola
+Adeyemi) sent $250.00 to Harbour's wallet." The person who sent it is skipped if they are on the
+clinic's team. There is no email. The code is `app/services/billing/transfer_notices.py`.
+
+- **Each transfer is made once, so the team is told once.**
+- **It never stops the transfer.** As with receipts, the notices are saved with it under a
   savepoint, and a failure in them is only logged.
 
 The notice uses the same kind as a top-up's notice, `wallet_topped_up` ("money came into a
-wallet you can see"), with `clinic_id` set. The bell already links that kind to the clinic's
-wallet, so the frontend needs no change. The DSO's own team still hears about a slow transfer
-through `transfer_update`, as before.
-
-### Wallet passwords: custodial
-
-Customers never hold a wallet's password. FumiSync makes it when the wallet is created,
-keeps it encrypted, and uses it for them. Wallet creation does not return it.
-
-- **Shown once, for KYC.** `POST /kyc` gives ToroForge's KYC link and the password to the
-  wallet's admins and managers:
-  - a DSO's treasury wallet: the DSO's admins and managers;
-  - a stand-alone clinic's wallet: that clinic's admins and managers;
-  - a clinic under a DSO: refused, because its KYC is done at DSO level.
-- **Replaced as soon as KYC passes.** The frontend's "I'm done" button calls
-  `GET /kyc-status?refresh=true`. The first time ToroForge answers "verified", that same
-  request gives the wallet a new password, marks it verified and writes the audit log's
-  "KYC verified" row, all saved together: never a verified wallet without its row. The frontend
-  makes no other call.
-  - If ToroForge does not answer, the wallet stays unverified and the next check tries again.
-  - If the change may or may not have reached ToroForge, the check answers 503 "check again in
-    a few minutes" until ToroForge shows the new password works.
-- **Never shown again.** Once KYC is verified, `POST /kyc` answers 409 "KYC has already been
-  verified for this wallet". If ToroForge ever withdraws the verification, KYC opens again, and
-  the next verification replaces the password again.
-- **No password route.** No route on the internet changes a password. Our team uses
-  `tools.wallet_password` (below).
-- **Audit log.** The wallet owner's audit log (the DSO's, or a stand-alone clinic's; see
-  "Audit logs") shows who opened KYC (`kyc_started`), who was refused and why (`kyc_refused`:
-  not allowed, or already verified), and whose check saw KYC verified (`kyc_verified`). Each new
-  password is recorded for our team only (source `system` after KYC, `tools` with who and why).
-  Who filled in ToroForge's own KYC form is ToroForge's to know.
-
-```bash
-.venv/bin/python -m tools.wallet_password rotate <wallet_id> --by "<your name>" --note "<why>"
-```
+wallet you can see"), with `clinic_id` set, so the bell links it to the clinic's wallet.
+`transfer_update` notices are older: a transfer ToroForge was slow to confirm. None are made now,
+and old ones still show.
 
 ## Reviewer Flow
 
@@ -1896,28 +1891,30 @@ Expected response:
 }
 ```
 
-2. Create a DSO treasury wallet:
+2. Create a DSO treasury wallet (any name; FumiSync gives it a unique address):
 
 ```http
 POST /toroforge/dsos/{dso_id}/wallet
 Authorization: Bearer <access_token>
 Content-Type: application/json
-Idempotency-Key: dso-wallet-001
 
 {
-  "username": "fumi-dso-treasury"
+  "name": "Sunrise Dental Group"
 }
 ```
 
-Example response:
+Example response (201; 200 with the wallet it already had when asked again):
 
 ```json
 {
   "wallet_id": "11111111-1111-4111-8111-111111111111",
   "scope_type": "dso",
+  "clinic_id": null,
   "dso_id": "22222222-2222-4222-8222-222222222222",
-  "external_wallet_address": "0xabc123...",
-  "external_wallet_username": "fumi-dso-treasury"
+  "name": "Sunrise Dental Group",
+  "address": "FSW-C99G-K0PM-EH16",
+  "status": "active",
+  "currency": "USD"
 }
 ```
 
@@ -1927,10 +1924,9 @@ Example response:
 POST /toroforge/clinics/{clinic_id}/wallet
 Authorization: Bearer <access_token>
 Content-Type: application/json
-Idempotency-Key: clinic-wallet-001
 
 {
-  "username": "fumi-clinic-main"
+  "name": "Harbour Dental"
 }
 ```
 
@@ -1941,8 +1937,11 @@ Example response:
   "wallet_id": "33333333-3333-4333-8333-333333333333",
   "scope_type": "clinic",
   "clinic_id": "44444444-4444-4444-8444-444444444444",
-  "external_wallet_address": "0xdef456...",
-  "external_wallet_username": "fumi-clinic-main"
+  "dso_id": null,
+  "name": "Harbour Dental",
+  "address": "FSW-KEWE-9149-B331",
+  "status": "active",
+  "currency": "USD"
 }
 ```
 
@@ -1952,54 +1951,7 @@ For a DSO-managed clinic, use this endpoint instead:
 POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet
 ```
 
-4. Start wallet KYC:
-
-```http
-POST /toroforge/wallets/{wallet_id}/kyc
-Authorization: Bearer <access_token>
-Content-Type: application/json
-X-CSRF-Token: <the csrf_token cookie's value>
-```
-
-Current response shape:
-
-```json
-[
-  "https://connectw.example/KYC/project-verify?address=0xabc123...",
-  "wallet-password-for-kyc"
-]
-```
-
-The first item is the ConnectW KYC URL. The second item is the wallet password needed by the provider KYC flow:
-the only time anyone outside FumiSync sees it. Once KYC is verified the answer is 409 instead
-(see "Wallet passwords: custodial").
-
-5. Check KYC status (the "I'm done" button; `refresh=true` asks ToroForge, and the first
-"verified" also gives the wallet its new password). FumiSync asks ToroForge's check that goes
-with its project-verify page (owner, 2026-12-10), with the project's admin login:
-`GET {TOROFORGE_CONNECTW_URL}/api/verified/project/{wallet address}/check-kyc`, headers `admin` and
-`adminpwd`. The wallet is verified when ToroForge answers `"verified": true`, whichever provider
-checked the person (`yativo`, `toronet`, ...). `"verified": false` is "not yet"; any other answer is
-an error, never a quiet "no": ToroForge answers "Invalid admin credentials." with HTTP 200, and
-read as "not verified" it would show every wallet unverified with nobody told
-(`app/infrastructure/providers/toroforge/kyc_client.py`):
-
-```http
-GET /toroforge/wallets/{wallet_id}/kyc-status?refresh=true
-Authorization: Bearer <access_token>
-```
-
-Example response:
-
-```json
-{
-  "wallet_id": "11111111-1111-4111-8111-111111111111",
-  "verified": true,
-  "provider": "toroforge"
-}
-```
-
-6. Initialize wallet funding:
+4. Initialize wallet funding:
 
 ```http
 POST /toroforge/wallets/{wallet_id}/funding
@@ -2042,7 +1994,9 @@ Example response:
 }
 ```
 
-7. Verify the deposit after ToroForge confirms the transaction:
+5. Verify the deposit after ToroForge confirms the payment. One already added (by the worker, or
+   an earlier check) answers from FumiSync's own records without asking ToroForge, so it works
+   while ToroForge is down; only for the ID it was added with (another is refused):
 
 ```http
 POST /toroforge/wallets/{wallet_id}/funding/{payment_transaction_id}/verify-deposit
@@ -2072,7 +2026,7 @@ Example response:
 }
 ```
 
-8. Transfer funds from a DSO treasury wallet to a DSO-managed clinic wallet:
+6. Transfer funds from a DSO treasury wallet to a DSO-managed clinic wallet:
 
 ```http
 POST /toroforge/dsos/{dso_id}/clinics/{clinic_id}/wallet-transfer
@@ -2081,6 +2035,7 @@ Content-Type: application/json
 Idempotency-Key: transfer-001
 
 {
+  "to_address": "FSW-KEWE-9149-B331",
   "amount": "25.00",
   "currency": "USD"
 }
@@ -2098,22 +2053,16 @@ Example response:
   "status": "completed",
   "amount_minor": 2500,
   "currency": "USD",
-  "external_transaction_id": "TORO_TRANSFER_123",
   "sender_new_cached_balance_minor": 7500,
   "receiver_new_cached_balance_minor": 2500,
-  "provider_response": {
-    "result": true
-  },
   "reused": false
 }
 ```
 
-When ToroForge does not answer, the same request answers **202** with `"status": "pending"`
-and a `message` saying it is being confirmed; the worker settles it from Toronet and the DSO is
-told (see "A transfer ToroForge does not answer"). Another transfer to the same clinic meanwhile
-answers 409 with the reason; other clinics are not affected.
+It answers 201 at once: a transfer is a move in FumiSync's ledger. The same Idempotency-Key again
+answers that transfer, with `reused: true`, and moves nothing.
 
-9. Inspect wallet center and ledger records:
+7. Inspect wallet center and ledger records:
 
 ```http
 GET /dsos/{dso_id}/billing/wallet_center
@@ -2124,12 +2073,11 @@ Original short flow:
 
 1. Register a user.
 2. Create a DSO or standalone clinic.
-3. Create a clinic wallet or DSO treasury wallet.
-4. Submit/check wallet KYC.
-5. Initialize wallet funding.
-6. Verify a deposit after ToroForge confirms the transaction/balance.
-7. Create a DSO-to-clinic wallet transfer.
-8. Inspect wallet center and ledger responses.
+3. Create a clinic wallet or DSO treasury wallet, by name.
+4. Initialize wallet funding.
+5. Verify a deposit after ToroForge confirms the payment.
+6. Create a DSO-to-clinic wallet transfer.
+7. Inspect wallet center and ledger responses.
 
 The hosted frontend provides a user-facing demo path:
 
@@ -2140,9 +2088,8 @@ https://fumisync-project.vercel.app/
 ## Known Limitations
 
 - Automated contract, unit, mocked HTTP and import/metadata/worker compatibility checks are included. They do not replace a real database/provider integration run or browser frontend testing. The manual reviewer flow above requires working service credentials.
-- Premium service wallet debits for eligibility checks, patient messaging, appointment reminders, and AI-assisted calls are part of the billing model and roadmap, but the current submitted backend focuses on wallet creation, KYC, funding, ledger entries, wallet-center reads, and DSO-to-clinic transfers.
-- Full review of wallet funding and transfers requires valid ToroForge/Toronet credentials and provider-side transactions. Without those credentials, reviewers can still inspect the code, run the API, view `/docs`, and validate local setup/migrations.
-- The KYC start endpoint currently returns a two-item response containing the provider KYC URL and wallet password. A future cleanup can wrap this in a named response object.
+- Premium service wallet debits for eligibility checks, patient messaging, appointment reminders, and AI-assisted calls are part of the billing model and roadmap, but the current submitted backend focuses on wallets, funding, ledger entries, wallet-center reads, and DSO-to-clinic transfers. Charging subscriptions and usage from wallets comes next.
+- Full review of wallet funding requires valid ToroForge/Toronet credentials and a real payment (transfers need neither). Without those credentials, reviewers can still inspect the code, run the API, view `/docs`, and validate local setup/migrations.
 
 ## Security Notes
 
