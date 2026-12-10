@@ -11,6 +11,13 @@ showed four things we read wrongly, so no top-up could ever be added:
 - an unpaid payment shows TX_StatusID 0, TX_Approved 0 and TX_PaidAmount 0.
 
 REAL_START and REAL_RECORD copy those replies, with our own values for the ids and addresses.
+
+The first real PAID top-up ($3.00 by card, 22:21 UTC the same day, ToroForge's exchange 72) looked
+different again, and FumiSync refused it though the money had arrived (toroforge_shapes): no
+TX_StatusID, TX_Approved or TX_PaidAmount at all, TX_AmountToken 0, the amounts in dollars, and
+the chain transaction in TX_ChainTXID. So a record is paid when it names its chain transaction,
+and the money is proven by Toronet's line for that transaction into the project wallet. REAL_PAID
+and REAL_LINE copy those.
 """
 import unittest
 
@@ -18,6 +25,7 @@ from runtime_support import configure_test_environment
 configure_test_environment()
 
 from app.services.billing import toroforge_records as replies
+import toroforge_shapes as shapes
 
 ADDRESS = "0x" + "ab" * 20
 REAL_START = {"result": True, "txid": "3c7aeeaa85e8b00a60816f53ab8fda7b",
@@ -30,6 +38,8 @@ REAL_RECORD = {"TX_ID": "3c7aeeaa85e8b00a60816f53ab8fda7b", "TX_Address": ADDRES
                "TX_Environment": "production", "ChainTXID": None, "TX_ChainTXID": None}
 REAL_LOOKUP = {"result": False, "status": 0, "data": [REAL_RECORD],
                "message": "fiat transactions for '3c7aeeaa85e8b00a60816f53ab8fda7b' has been queried"}
+REAL_PAID = shapes.paid_record(address=ADDRESS)
+REAL_LINE = shapes.toronet_line(address=ADDRESS)
 
 
 def paid(record=REAL_RECORD, **changes):
@@ -69,26 +79,6 @@ class RecordTests(unittest.TestCase):
             with self.subTest(failed=failed):
                 self.assertFalse(replies.answered(failed))
 
-    def test_the_wallets_amount_is_tx_amount_token_in_dollars(self):
-        self.assertEqual(replies.wallet_amount_minor(REAL_RECORD, "USD"), 500)
-        self.assertEqual(replies.wallet_amount_minor({"TX_AmountToken": "12.50"}, "USD"), 1250)
-        # Never the card charge, which holds the processing fee in cents.
-        self.assertIsNone(replies.wallet_amount_minor({"TX_Amount": 657.5}, "USD"))
-        for bad in (None, "", "abc", "5.001", -5):
-            with self.subTest(bad=bad):
-                self.assertIsNone(replies.wallet_amount_minor({"TX_AmountToken": bad}, "USD"))
-
-    def test_the_processing_fee_is_in_cents_rounded_as_a_card_is_charged(self):
-        self.assertEqual(replies.processing_fee_minor(REAL_RECORD), 158)  # 157.5 cents
-        self.assertEqual(replies.processing_fee_minor({"TX_Fee": "1393"}), 1393)
-        self.assertEqual(replies.processing_fee_minor({"TX_Fee": 0}), 0)
-        self.assertEqual(replies.processing_fee_minor({"TX_Fee": "0.4"}), 0)
-        for bad in (None, "", "  ", "abc", "NaN", -1, "1,000"):
-            with self.subTest(bad=bad):
-                self.assertIsNone(replies.processing_fee_minor({"TX_Fee": bad}))
-        self.assertIsNone(replies.processing_fee_minor({}))
-        self.assertIsNone(replies.processing_fee_minor(None))
-
     def test_an_unpaid_record_says_so_in_every_field(self):
         self.assertTrue(replies.unpaid(REAL_RECORD))
         self.assertFalse(replies.unpaid(paid()))
@@ -100,25 +90,62 @@ class RecordTests(unittest.TestCase):
         # A record without these fields cannot be called unpaid: it is never expired on a guess.
         self.assertFalse(replies.unpaid({"TX_ID": "TX1"}))
 
-    def test_a_paid_record_shows_every_sign_of_payment_and_its_chain_transaction(self):
-        minted = paid(ChainTXID="0xminted")
-        self.assertTrue(replies.paid(minted))
-        self.assertTrue(replies.paid({**paid(), "TX_ChainTXID": "0xminted"}))
-        # Paid at the checkout but not minted into the project wallet yet: it waits.
-        self.assertFalse(replies.paid(paid()))
-        for field in replies.PAID_FIELDS:
-            with self.subTest(at_zero=field):
-                self.assertFalse(replies.paid({**minted, field: 0}))
-            with self.subTest(left_out=field):
-                # A field ToroForge left out is no sign of payment: money is added on proof, never on a gap.
-                self.assertFalse(replies.paid({key: value for key, value in minted.items() if key != field}))
-        # A chain transaction alone, with nothing else, proves nothing about who paid.
-        self.assertFalse(replies.paid({"TX_ID": "TX1", "ChainTXID": "0xminted"}))
-        for bad in ("abc", "NaN", None):
-            with self.subTest(bad=bad):
-                self.assertFalse(replies.paid({**minted, "TX_PaidAmount": bad}))
-        self.assertFalse(replies.paid(None))
+    def test_a_paid_record_is_one_that_names_its_chain_transaction(self):
+        """As the real paid record came: none of the three signs above, only the chain transaction."""
+        self.assertTrue(replies.paid(REAL_PAID))
+        self.assertEqual(replies.chain_hash(REAL_PAID), shapes.CHAIN)
+        # Either field may carry it; ours is compared in lower case.
+        self.assertEqual(replies.chain_hash({**REAL_PAID, "TX_ChainTXID": "", "ChainTXID": " 0xABC "}), "0xabc")
+        for unpaid_yet in ({**REAL_PAID, "TX_ChainTXID": ""}, {**REAL_PAID, "TX_ChainTXID": None},
+                           {**REAL_PAID, "TX_ChainTXID": 7}, REAL_RECORD, {}, None):
+            with self.subTest(record=unpaid_yet):
+                self.assertFalse(replies.paid(unpaid_yet))
+                self.assertIsNone(replies.chain_hash(unpaid_yet))
 
+
+class ToronetLineTests(unittest.TestCase):
+    """ToroForge's record says a payment was made; Toronet shows whether its money arrived. Every
+    top-up lands in the one project wallet, so only the line for the record's own chain
+    transaction can say this payment's money is there."""
+
+    def arrived(self, rows, *, at_least_minor=301, address=ADDRESS, chain=shapes.CHAIN):
+        return replies.arrival(rows, chain_hash=chain, address=address, currency="USD", at_least_minor=at_least_minor)
+
+    def test_the_line_for_that_transaction_into_the_project_wallet_proves_the_money(self):
+        """The real line: $3.0132 for $3.01 asked (the card charge was rounded up a cent)."""
+        others = [shapes.toronet_line(address=ADDRESS, chain="0x" + "11" * 32), "junk", None]
+        self.assertEqual(self.arrived([*others, REAL_LINE]), REAL_LINE)
+        upper = {**REAL_LINE, "EV_Hash": shapes.CHAIN.upper(), "EV_To": ADDRESS.upper()}
+        self.assertEqual(self.arrived([upper]), upper)  # Toronet's spelling of hex never matters
+        self.assertEqual(self.arrived([{**REAL_LINE, "EV_Value": "3.0132"}], at_least_minor=301)["EV_Value"], "3.0132")
+
+    def test_anything_less_is_no_proof(self):
+        for line in ({**REAL_LINE, "EV_Hash": "0x" + "11" * 32},  # another payment's money
+                     {**REAL_LINE, "EV_To": "0x" + "99" * 20},  # money going somewhere else
+                     {**REAL_LINE, "EV_Value": 3.0099},  # less than asked: $3.00, not $3.01
+                     {**REAL_LINE, "EV_Value": None}, {**REAL_LINE, "EV_Value": "abc"},
+                     {**REAL_LINE, "EV_Value": "NaN"}, {**REAL_LINE, "EV_Value": -3.0132},
+                     {key: value for key, value in REAL_LINE.items() if key != "EV_Hash"}):
+            with self.subTest(line=line):
+                self.assertIsNone(self.arrived([line]))
+        self.assertIsNone(self.arrived([]))
+        self.assertIsNone(self.arrived(None))
+        self.assertIsNone(self.arrived([REAL_LINE], chain=""))  # a record naming no transaction
+        self.assertIsNone(self.arrived([REAL_LINE], address=""))
+
+    def test_toroforges_fee_is_read_in_the_units_its_record_adds_up_in(self):
+        """The paid record (exchange 72) was in dollars, the unpaid one (exchange 0) in cents: the
+        record's charge less its fee must come to what Toronet shows arrived, in one or the other."""
+        self.assertEqual(replies.processing_fee_minor(REAL_PAID, REAL_LINE), 155)  # $1.5468
+        self.assertEqual(replies.processing_fee_minor(REAL_RECORD, {"EV_Value": 5}), 158)  # 157.5 cents, $5 minted
+        # Adding up to neither: unknown, and the receipt says so; never a guess.
+        self.assertIsNone(replies.processing_fee_minor(REAL_PAID, {**REAL_LINE, "EV_Value": 2.5}))
+        for bad in (None, "", "abc", "NaN", -1):
+            with self.subTest(bad=bad):
+                self.assertIsNone(replies.processing_fee_minor({**REAL_PAID, "TX_Fee": bad}, REAL_LINE))
+                self.assertIsNone(replies.processing_fee_minor({**REAL_PAID, "TX_Amount": bad}, REAL_LINE))
+        self.assertIsNone(replies.processing_fee_minor(REAL_PAID, None))
+        self.assertIsNone(replies.processing_fee_minor(None, REAL_LINE))
 
 if __name__ == "__main__":
     unittest.main()

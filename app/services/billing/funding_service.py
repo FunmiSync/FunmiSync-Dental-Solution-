@@ -13,7 +13,7 @@ from app.infrastructure.providers.toroforge.payment_client import ToroForgePayme
 from app.models.entities import LedgerDirection, LedgerEntryType, LedgerStatus, PaymentProvider, PaymentTransaction, PaymentTransactionStatus, Wallet, WalletLedgerEntry, WalletStatus
 from app.infrastructure import line_queue
 from app.services.billing import funding_receipts, toroforge_records
-from app.services.billing.funding_fees import amounts_toroforge_may_report, funding_fee
+from app.services.billing.funding_fees import asked_minor, funding_fee
 from app.services.billing.money import coerce_amount_decimal, currency_decimals, to_amount_minor, to_provider_amount_string
 from app.services.billing.project_wallet import pay_to_address
 
@@ -451,12 +451,19 @@ class ToroForgeFundingService:
         if wallet.currency.strip().upper() != payment.currency.strip().upper():
             raise ToroForgeValidationError("Wallet currency does not match payment currency")
 
+        # ToroForge's word is not the money: Toronet must show it in the project wallet.
+        line = await self.money_arrived(payment, matched_record)
+        if line is None:
+            raise ToroForgeValidationError(
+                "ToroForge has this payment, but its money hasn't reached FumiSync's wallet yet")
+
         posted = await self.record_verified_funding_success(
                 by=checked_by,
                 payment_transaction_id=payment_transaction_id,
                 provider_response={
                     **provider_response,
                     "matched_record": matched_record,
+                    "toronet_line": line,
                 },
             )
 
@@ -497,12 +504,12 @@ class ToroForgeFundingService:
         payment: PaymentTransaction,
         txid: str,
     ) -> dict[str, Any] | None:
-        """ToroForge's record of this top-up: its id, currency and amount, paid into the address
-        the payment was started with (FumiSync's project wallet; before 2026-12-10, the
-        customer's own ToroForge wallet)."""
+        """ToroForge's record of this top-up: its id and currency, paid into the address the payment
+        was started with (FumiSync's project wallet; before 2026-12-10, the customer's own ToroForge
+        wallet). Not its amounts: ToroForge's changed shape between records (toroforge_records), so
+        the money is proven on Toronet instead (money_arrived)."""
         expected_currency = payment.currency.strip().upper()
-        details = payment.details or {}
-        expected_address = str(details.get("paid_to") or details.get("wallet_address") or "").strip().lower()
+        expected_address = self.paid_to(payment)
         expected_txid = (payment.external_payment_id or "").strip()
         if not expected_txid or expected_txid != txid.strip() or not expected_address:
             return None
@@ -515,10 +522,28 @@ class ToroForgeFundingService:
                 continue
             if str(record.get("TX_Address") or "").strip().lower() != expected_address:
                 continue
-            if toroforge_records.wallet_amount_minor(record, expected_currency) not in amounts_toroforge_may_report(payment):
-                continue
             return record
         return None
+
+    @staticmethod
+    def paid_to(payment: PaymentTransaction) -> str:
+        """The address a top-up was paid into (lower case), as saved when it started; "" if none."""
+        details = payment.details or {}
+        return str(details.get("paid_to") or details.get("wallet_address") or "").strip().lower()
+
+    def toronet_line(self, rows: Any, *, payment: PaymentTransaction, record: dict[str, Any]) -> dict[str, Any] | None:
+        """Toronet's line proving this top-up's money: the chain transaction its record names, into
+        the address it was paid to, of at least what ToroForge was asked to take."""
+        return toroforge_records.arrival(rows, chain_hash=toroforge_records.chain_hash(record) or "",
+                                         address=self.paid_to(payment), currency=payment.currency.strip().upper(),
+                                         at_least_minor=asked_minor(payment))
+
+    async def money_arrived(self, payment: PaymentTransaction, record: dict[str, Any]) -> dict[str, Any] | None:
+        """Ask Toronet whether the money of a payment ToroForge calls paid is in the project wallet:
+        its line, or None. Raises when Toronet does not answer (nothing is decided on that)."""
+        rows = await self.payment_client.get_address_history(address=self.paid_to(payment),
+                                                             currency=payment.currency.strip().upper())
+        return self.toronet_line(rows, payment=payment, record=record)
 
 
     async def record_verified_funding_success(
@@ -589,8 +614,10 @@ class ToroForgeFundingService:
             if not external_payment_id:
                 raise ToroForgeValidationError("Verified success payload is missing txid")
             record = provider_response.get("matched_record")
+            line = provider_response.get("toronet_line")
             if (not record or not toroforge_records.paid(record) or not self.find_matching_fiat_transaction(
-                    records=[record], payment=payment, txid=external_payment_id)):
+                    records=[record], payment=payment, txid=external_payment_id)
+                    or self.toronet_line([line], payment=payment, record=record) is None):
                 raise ToroForgeValidationError("Deposit lacks a successful provider response with matching transaction details")
             
             payment.external_payment_id = external_payment_id
@@ -603,7 +630,7 @@ class ToroForgeFundingService:
             payment.failed_at = None
             payment.succeeded_at = succeeded_at
             # ToroForge's processing fee, paid on its payment page: the receipt's total includes it.
-            payment.provider_fee_minor = toroforge_records.processing_fee_minor(record)
+            payment.provider_fee_minor = toroforge_records.processing_fee_minor(record, line)
             payment.details = {
                 **(payment.details or {}),
                 "stage": "provider_verified_success",

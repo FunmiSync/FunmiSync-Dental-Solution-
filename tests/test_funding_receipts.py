@@ -28,6 +28,7 @@ from app.services.audit_logs import person
 from app.services.billing import funding_receipts
 from app.services.billing.funding_service import ToroForgeFundingService
 from app.services.billing.project_wallet import pay_to_address
+import toroforge_shapes as shapes
 from test_clinic_team import ClinicTeamTestCase, setUpModule, tearDownModule  # noqa: F401 (the module's guard)
 
 RECEIPT = dict(name="Ọlọ́ṣẹ Adébáyọ̀", email="seun@clinic.example", receipt_number="3f2a9c1e-7b4d-4c2a-9e1f-5a6b7c8d9e0f",
@@ -129,18 +130,21 @@ class FundingReceiptTestCase(ClinicTeamTestCase):
             active.start()
             self.addCleanup(active.stop)
 
-    def service(self, wallet, *, amount="500", fee=1393, **record):
-        """ToroForge as it really answers (test_toroforge_replies): the start's "txid", then a lookup
-        saying result false with TX1's record in it, paid into FumiSync's project wallet and minted
-        (amount in dollars, the fee in cents)."""
-        found = {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": pay_to_address(),
-                 "TX_AmountToken": amount, **({"TX_Fee": fee} if fee is not None else {}),
-                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, "ChainTXID": "0xminted", **record}
+    def service(self, wallet, *, asked="500.00", fee="13.93", history=None, **record):
+        """ToroForge and Toronet as they really answer (toroforge_shapes): the start's "txid", then a
+        lookup saying result false with TX1's paid record in it (asked: what ToroForge was asked to
+        take, the $500.00 with our fee, none while fees are off; fee: ToroForge's own fee, in
+        dollars, as the paid record has it), and Toronet's history of the project wallet showing that
+        payment's money arrive."""
+        found = shapes.paid_record(address=pay_to_address(), asked=asked, toroforge_fee=fee or "0", **record)
+        if fee is None:
+            del found["TX_Fee"]
+        line = shapes.toronet_line(address=pay_to_address(), asked=asked, toroforge_fee=fee or "0")
         client = SimpleNamespace(
             initialize_payment=AsyncMock(return_value={"result": True, "txid": "TX1",
                                                        "url": "https://checkout.example/pay"}),
-            get_payment_by_txid=AsyncMock(return_value={"result": False, "data": [found],
-                                                        "message": "fiat transactions for 'TX1' has been queried"}),
+            get_payment_by_txid=AsyncMock(return_value=shapes.looked_up(found)),
+            get_address_history=AsyncMock(return_value=[line] if history is None else history),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
         return ToroForgeFundingService(self.db, client)
 
@@ -257,7 +261,7 @@ class WhatTheReceiptSaysTests(FundingReceiptTestCase):
     async def test_the_receipt_adds_toroforges_fee_to_the_total(self):
         from app.config import settings
         with patch.object(settings, "funding_card_fee_rate", __import__("decimal").Decimal("0.003")):
-            payment_id, _ = await self.top_up(self.lagoon_wallet, self.ada, amount="501.50")
+            payment_id, _ = await self.top_up(self.lagoon_wallet, self.ada, asked="501.50")
         payment = await self.db.get(PaymentTransaction, payment_id)
         self.assertEqual((payment.amount_minor, payment.fee_minor, payment.provider_fee_minor), (50000, 150, 1393))
         self.assertEqual(payment.started_by_user_id, self.ada.id)

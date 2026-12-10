@@ -1675,14 +1675,11 @@ should say so: "The payment provider's processing fee is added on the payment pa
 `f4a100000015`; older rows read 0). Starting a
 top-up answers `fee_minor` too, and the `funding_started` audit row ends ", plus a 3.00 USD fee".
 
-**Finding the payment afterwards.** A payment record shows the amount with our fee, as
-ToroForge is asked for it. A top-up started before 2026-12-10 sent the fee apart, as a commission
-rate, so its record may show the amount alone. Confirming a deposit (and the worker's check on an
-unfinished top-up) accepts either, and only the amount is credited.
-
-**Before switching it on**, do one real $1 card top-up with the fee set, and check that the
-amount and the fee reach the project wallet, what `TX_AmountToken` shows, and that the top-up is
-added. Bank transfer is not offered yet.
+**Finding the payment afterwards.** ToroForge is asked for the amount with our fee, and at least
+that much must arrive in the project wallet on Toronet (see *ToroForge's real replies*). Only the
+amount is credited; the fee stays in the project wallet. The first real paid top-up (2026-12-10,
+$3.00 by card, fee 1¢) showed it: $3.0132 arrived, our $3.01 plus the cent the card charge was
+rounded up by. Bank transfer is not offered yet.
 
 ### A top-up's receipt
 
@@ -1713,11 +1710,13 @@ There is no company registration number, as the owner asked. Times are in the cl
 zone. A DSO has no time zone, so its receipts use UTC.
 
 **Where the processing fee comes from.** ToroForge's payment record reports its fee (`TX_Fee`),
-**in cents**, as Stripe counts (157.5 on a $5.00 card top-up is $1.575, shown as $1.58; see
-*ToroForge's real replies*). It is saved on the payment as
+but not always in the same unit: cents on the unpaid $5.00 record (157.5), dollars on the paid
+$3.00 one (1.5468, shown as $1.55). So the record must add up: its card charge (`TX_Amount`) less
+its fee is what Toronet shows arrived, in dollars or in cents, and the fee is read in that unit
+(see *ToroForge's real replies*). It is saved on the payment as
 `payment_transactions.provider_fee_minor` (migration `f4a100000017`), so the accounts can find
-it. When the record has no fee, the receipt says "Not reported", and its total is labelled
-"Total, without the processing fee".
+it. When the record has no fee, or one that adds up in neither unit, the receipt says "Not
+reported", and its total is labelled "Total, without the processing fee".
 
 **How it is sent.**
 - The receipt and the notices are saved in the same transaction that credits the wallet.
@@ -1817,16 +1816,30 @@ replies in `tests/test_toroforge_replies.py`:
 | --- | --- | --- |
 | The ID when a payment starts | `TX_ID` | `txid`, next to `url` and `kyclink` (`TX_ID` still read) |
 | The lookup by ID (`getfiattransactions_txid`) | `result: true` when found | `result: false` even when it found it; the records decide |
-| What goes into the wallet | `TX_Amount` in dollars | `TX_AmountToken`, in dollars (5 for $5.00). `TX_Amount` is the card charge, fee included, in cents (657.5) |
-| The processing fee | `TX_Fee` in dollars | `TX_Fee` in cents (157.5 = $1.575) |
-| Unpaid | | `TX_StatusID`, `TX_Approved` and `TX_PaidAmount` all 0, no `ChainTXID` |
+| What goes into the wallet | `TX_Amount` in dollars | Unpaid ($5.00, exchange 0): `TX_AmountToken` 5, `TX_Amount` 657.5 in cents. Paid ($3.00, exchange 72): `TX_AmountToken` **0**, `TX_Amount` 4.56 in dollars. Not to be trusted: Toronet proves it |
+| The processing fee | `TX_Fee` in dollars | Cents when unpaid (157.5), dollars when paid (1.5468) |
+| Unpaid | | `TX_StatusID`, `TX_Approved` and `TX_PaidAmount` all 0, no chain transaction |
+| Paid | all three above zero | **None of those three fields at all.** `ChainTXID` empty, `TX_ChainTXID` names the chain transaction |
 
-A **paid** record has not been seen yet. Every customer's money lands in the one project wallet,
-so its balance cannot say whose payment arrived: the record must. A top-up is added when its
-record has the chain transaction (`ChainTXID` or `TX_ChainTXID`) and all three signs of payment
-are there and above zero (`TX_StatusID`, `TX_Approved`, `TX_PaidAmount`). A record missing the
-chain transaction, or any of the three, waits: a field left out is no proof, and nothing is added
-on a guess. **Check it in the first real paid top-up.**
+**When a top-up is added.** Every customer's money lands in the one project wallet, so its
+balance cannot say whose payment arrived. Two things must hold:
+
+1. ToroForge's record names its chain transaction (`TX_ChainTXID` or `ChainTXID`): its word that
+   the payment was made and minted.
+2. Toronet shows that money. Its history of the project wallet (`getaddrtransactions_dollar`,
+   `_naira` for NGN, read-only) has a line for that transaction (`EV_Hash`), into the project
+   wallet (`EV_To`), of at least what ToroForge was asked for, rounded down to the cent
+   (`EV_Value`, in dollars; the real one was 3.0132 for $3.01, an `ImportCurrencyWithCustomFee`).
+
+The first real paid top-up was refused before this ("does not match this funding request"):
+its record had none of the fields we waited for and `TX_AmountToken` 0. Until Toronet shows the
+money, "I've paid, check it" answers 400 "ToroForge has this payment, but its money hasn't reached
+FumiSync's wallet yet" (the app says it's on its way), and the worker keeps asking, never expiring
+or cancelling it. An hour on, it logs an error for our team. The worker reads the newest 100
+lines of the project wallet's history, so a line pushed past them by many later top-ups needs a
+person. An **unpaid record with exchange 72** has not been seen yet: if it, too, lacks the three
+fields, unpaid top-ups are never expired after the hour (they stay pending, nothing lost).
+**Check it on the next top-up left unpaid.**
 
 ### Money from the DSO to its clinic
 

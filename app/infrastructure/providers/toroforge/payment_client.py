@@ -12,6 +12,8 @@ from app.infrastructure.providers.toroforge.exceptions import DefinitiveRejectio
 # ToroForge, owner 2026-12-10). 0 was "dispensed to the customer's address from the merchant
 # address".
 MINT = "72"
+# The token whose Toronet history shows a top-up currency's money (getaddrtransactions_<token>).
+HISTORY_TOKENS = {"USD": "dollar", "NGN": "naira"}
 
 
 class ToroForgePaymentClient:
@@ -182,6 +184,33 @@ class ToroForgePaymentClient:
         if not isinstance(data, dict) or data.get("result") is not True or not isinstance(records or [], list):
             raise ToroForgeValidationError("ToroForge getfiattransactions_address_range query failed")
         return [record for record in records or [] if isinstance(record, dict)]
+
+    async def get_address_history(self, *, address: str, currency: str, count: int = 100) -> list[dict[str, Any]]:
+        """Toronet's newest-first history of this address in the currency's token (getaddrtransactions_dollar
+        for USD, _naira for NGN): each line has EV_Hash, EV_From, EV_To and EV_Value (whole units).
+        Read-only, no admin login. A reply without a records list is no answer: it raises."""
+        normalized_address = address.strip()
+        if not normalized_address:
+            raise ToroForgeValidationError("address is required")
+        token = HISTORY_TOKENS.get(currency.strip().upper())
+        if token is None:
+            raise ToroForgeValidationError("Toronet history is not read for this currency")
+
+        response = await self.client.call_read(
+            method="GET",
+            path="query",
+            op=f"getaddrtransactions_{token}",
+            params=[
+                {"name": "addr", "value": normalized_address},
+                {"name": "count", "value": count},
+            ],
+        )
+
+        rows = response.get("data") if isinstance(response, dict) else None
+        if not isinstance(response, dict) or response.get("result") is not True or not isinstance(rows, list):
+            # Its message is not raised: Toronet's messages repeat the address.
+            raise ToroForgeValidationError("Toronet's history query failed")
+        return [row for row in rows if isinstance(row, dict)]
 
     async def get_address_balance(
     self,

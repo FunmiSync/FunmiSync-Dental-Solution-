@@ -17,6 +17,7 @@ from app.models.entities import ExternalOperation, Wallet, WalletType, WalletSta
 from app.security.encryption import decode_json_secret
 from sqlalchemy import func, select
 from local_database import close_local_session, fake_async_session, local_session
+import toroforge_shapes as shapes
 
 _guard = None
 def setUpModule():
@@ -30,11 +31,26 @@ def tearDownModule():
 PROJECT = "0xproject"
 
 
-def paid_record(txid="TX1", amount=10, **changes):
-    """ToroForge's record of a top-up paid into the project wallet, as its lookup shows it: every
-    sign of payment above zero and the chain transaction that minted the money (toroforge_records.paid)."""
-    return {"TX_ID": txid, "TX_Currency": "usd", "TX_Address": PROJECT, "TX_AmountToken": amount,
-            "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, "ChainTXID": f"0xchain{txid}", **changes}
+def chain_of(txid):
+    return f"0xchain{txid.lower()}"
+
+
+def paid_record(txid="TX1", asked="10.00", **changes):
+    """ToroForge's record of a top-up paid into the project wallet, as the real paid one came
+    (toroforge_shapes): it names the chain transaction that minted the money (toroforge_records.paid).
+    asked: what ToroForge was asked to take, in dollars ($10.00 here, fees off)."""
+    return shapes.paid_record(address=PROJECT, asked=asked, toroforge_fee="1.65", txid=txid, chain=chain_of(txid),
+                              **changes)
+
+
+def line_for(txid="TX1", asked="10.00", **changes):
+    """Toronet's line for that top-up's money arriving in the project wallet."""
+    return shapes.toronet_line(address=PROJECT, asked=asked, toroforge_fee="1.65", chain=chain_of(txid), **changes)
+
+
+def unpaid_record(txid="TX1"):
+    """As the real unpaid record came (test_toroforge_replies): nothing paid, no chain transaction."""
+    return paid_record(txid, TX_ChainTXID=None, TX_StatusID=0, TX_Approved=0, TX_PaidAmount=0)
 
 
 class MoneySafetyTests(unittest.TestCase):
@@ -79,15 +95,16 @@ class FundingSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.provider.initialize_payment.assert_not_awaited()
 
     async def test_incomplete_or_mismatched_record_never_matches(self):
-        # TX_AmountToken is what the top-up pays in; TX_Amount is the card charge in cents (toroforge_records).
-        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xabc", "TX_AmountToken":"100"}
-        for bad in (None, record | {"TX_AmountToken":None}, record | {"TX_ID":"TX2"},
-                    record | {"TX_Address":"0xother"}, record | {"TX_Currency":"NGN"}, record | {"TX_AmountToken":"101"},
-                    {k: v for k, v in record.items() if k != "TX_AmountToken"} | {"TX_Amount":"100"}):
+        # Its amounts are not the record's to say: their shape changed between records, so Toronet
+        # proves the money (toroforge_records.arrival).
+        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xabc"}
+        for bad in (None, record | {"TX_ID":"TX2"}, record | {"TX_Address":"0xother"}, record | {"TX_Currency":"NGN"}):
             self.assertIsNone(self.matches(bad))
+        real = shapes.paid_record(address="0xabc")  # the real paid record: TX_AmountToken 0
+        self.assertEqual(self.matches(real), real)
 
     async def test_matching_deposit_needs_no_extra_status_field(self):
-        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xabc", "TX_AmountToken":"100"}
+        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xabc"}
         self.assertEqual(self.matches(record), record)
         for key in record:
             bad = record.copy(); bad.pop(key)
@@ -96,7 +113,7 @@ class FundingSafetyTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_record_must_be_paid_into_the_address_the_top_up_was_started_with(self):
         # Since 2026-12-10 that is FumiSync's project wallet ("paid_to"); a top-up started before
         # was paid into the customer's own ToroForge wallet ("wallet_address").
-        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xProject", "TX_AmountToken":"100"}
+        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xProject"}
         for details, found in (({"paid_to": "0xproject"}, True), ({"wallet_address": "0xPROJECT"}, True),
                                ({"paid_to": "0xother", "wallet_address": "0xproject"}, False),
                                ({"paid_to": "0xother"}, False), ({}, False)):
@@ -358,8 +375,9 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
             name="Lagoon",currency="USD",cached_balance_minor=0)
         self.db.add(self.wallet);await self.db.commit()
         self.wallet_id=self.wallet.id
-        # No Toronet balance query: a top-up is credited on ToroForge's record of it alone.
-        self.client=SimpleNamespace(initialize_payment=AsyncMock(return_value={"result":True,"data":[{"TX_ID":"TX1"}]}))
+        # Toronet's history of the project wallet shows both top-ups' money (line_for).
+        self.client=SimpleNamespace(initialize_payment=AsyncMock(return_value={"result":True,"data":[{"TX_ID":"TX1"}]}),
+                                    get_address_history=AsyncMock(return_value=[line_for("TX1"),line_for("TX2")]))
         self.client.client=SimpleNamespace(config=SimpleNamespace(admin="test",adminpwd="test"))
         self.service=ToroForgeFundingService(self.db,self.client)
         self.cache=patch("app.services.billing.funding_service.invalidate_billing_scope");self.cache.start()
@@ -409,7 +427,8 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["status"],"succeeded")
         self.assertEqual(self.wallet.cached_balance_minor,1000)
         self.assertNotIn("provider_response",payment.details)
-        self.assertEqual(decode_json_secret(payment.details["provider_response_encrypted"])["matched_record"]["TX_ID"],"TX1")
+        saved=decode_json_secret(payment.details["provider_response_encrypted"])
+        self.assertEqual((saved["matched_record"]["TX_ID"],saved["toronet_line"]["EV_Hash"]),("TX1",chain_of("TX1")))
 
     async def test_an_unpaid_record_never_credits(self):
         # ToroForge's "result" says nothing (false even when found): the record's own fields do.
@@ -418,7 +437,7 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         payment=(await self.db.scalars(select(PaymentTransaction))).one()
         # Capture ids once: each rejection rolls back, which expires the loaded rows.
         payment_id,wallet_id=payment.id,self.wallet.id
-        record=paid_record(TX_StatusID=0,TX_Approved=0,TX_PaidAmount=0,ChainTXID=None)
+        record=unpaid_record()
         for flag in (False,True,None):
             self.client.get_payment_by_txid=AsyncMock(return_value={"result":flag,"data":[record]})
             with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
@@ -430,23 +449,27 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
             await self.db.refresh(self.wallet)
             self.assertEqual(self.wallet.cached_balance_minor,0)
 
-    async def test_a_record_on_chain_with_any_sign_of_payment_at_zero_is_not_credited(self):
-        # Paid means every sign of payment ToroForge gives is above zero, not just a chain transaction.
+    async def test_a_paid_record_is_credited_only_with_toronets_line_for_its_money(self):
+        # The record naming its chain transaction is ToroForge's word; Toronet's line is the proof.
         from app.models.entities import PaymentTransaction
         await self.initialize()
         payment_id=(await self.db.scalars(select(PaymentTransaction))).one().id
-        for field in ("TX_StatusID","TX_Approved","TX_PaidAmount"):
-            with self.subTest(field=field):
-                record=paid_record(**{field:0})
-                self.lookup_finds(record)
-                with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
+        self.lookup_finds(paid_record())
+        for history in ([],[line_for("TX2")],[line_for(EV_Value=9.99)],[line_for(EV_To="0xelsewhere")]):
+            with self.subTest(history=history):
+                self.client.get_address_history=AsyncMock(return_value=history)
+                with self.assertRaisesRegex(ToroForgeValidationError,"hasn't reached FumiSync's wallet yet"):
                     await self.verify(payment_id,"TX1")
-                with self.assertRaises(ToroForgeValidationError):
-                    await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payment_id,
-                        provider_response={"result":True,"matched_record":record})
                 await self.db.refresh(self.wallet)
                 self.assertEqual(self.wallet.cached_balance_minor,0)
-        self.lookup_finds(paid_record())  # the same record with every sign above zero is credited
+        # Nor can the posting step be handed the record without its line, or with another's.
+        for line in (None,line_for("TX2"),line_for(EV_Value=9.99)):
+            with self.subTest(line=line),self.assertRaises(ToroForgeValidationError):
+                await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payment_id,
+                    provider_response={"result":True,"matched_record":paid_record(),"toronet_line":line})
+        await self.db.refresh(self.wallet)
+        self.assertEqual(self.wallet.cached_balance_minor,0)
+        self.client.get_address_history=AsyncMock(return_value=[line_for()])
         self.assertEqual((await self.verify(payment_id,"TX1"))["status"],"succeeded")
         await self.db.refresh(self.wallet)
         self.assertEqual(self.wallet.cached_balance_minor,1000)
@@ -499,20 +522,19 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("commission_rate", self.sent())
         self.assertEqual((result["amount_minor"], result["fee_minor"]), (50000, 100))
 
-    async def test_a_deposit_is_found_with_or_without_our_fee_and_credits_only_the_amount(self):
+    async def test_the_money_must_cover_the_top_up_and_our_fee_and_only_the_top_up_is_credited(self):
         from app.models.entities import PaymentTransaction
         self.fees()
-        await self.initialize(amount="10")  # fee 0.03
+        await self.initialize(amount="10")  # fee 0.03: ToroForge is asked for $10.03
         payment_id = (await self.db.scalars(select(PaymentTransaction))).one().id
-        self.lookup_finds(paid_record(amount="10.04"))  # neither: refused
-        with self.assertRaisesRegex(ToroForgeValidationError, "does not match"):
+        self.lookup_finds(paid_record(asked="10.03"))
+        self.client.get_address_history = AsyncMock(return_value=[line_for(asked="10.03", EV_Value=10.02)])
+        with self.assertRaisesRegex(ToroForgeValidationError, "hasn't reached"):
             await self.verify(payment_id, "TX1")
-        for reported in ("10.03", "10"):
-            with self.subTest(reported=reported):
-                self.lookup_finds(paid_record(amount=reported))
-                self.assertEqual((await self.verify(payment_id, "TX1"))["status"], "succeeded")
-                await self.db.refresh(self.wallet)
-                self.assertEqual(self.wallet.cached_balance_minor, 1000)  # the fee is ours, never the wallet's
+        self.client.get_address_history = AsyncMock(return_value=[line_for(asked="10.03")])
+        self.assertEqual((await self.verify(payment_id, "TX1"))["status"], "succeeded")
+        await self.db.refresh(self.wallet)
+        self.assertEqual(self.wallet.cached_balance_minor, 1000)  # the fee is ours, never the wallet's
 
     def lookup_finds(self,*records):
         # getfiattransactions_txid: ToroForge returns the record for whichever txid is asked.
@@ -531,7 +553,7 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         from app.models.entities import PaymentTransaction
         await self.initialize()
         payment_id=(await self.db.scalars(select(PaymentTransaction))).one().id
-        self.lookup_finds(paid_record(ChainTXID=None))  # the gateway says paid, nothing on chain yet
+        self.lookup_finds(paid_record(TX_ChainTXID=""))  # the gateway says paid, nothing on chain yet
         with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
             await self.verify(payment_id,"TX1")
         await self.db.refresh(self.wallet)
@@ -547,14 +569,14 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.client.initialize_payment.return_value={"result":True,"data":[{"TX_ID":"TX2"}]}
         await self.initialize(key="two")
         payments={p.external_payment_id:p.id for p in (await self.db.scalars(select(PaymentTransaction))).all()}
-        self.lookup_finds(paid_record("TX1"),paid_record("TX2",TX_StatusID=0,TX_Approved=0,TX_PaidAmount=0,ChainTXID=None))
+        self.lookup_finds(paid_record("TX1"),unpaid_record("TX2"))
         self.assertEqual((await self.verify(payments["TX1"],"TX1"))["status"],"succeeded")
         # The first one's paid record cannot credit the second, however it is offered.
         with self.assertRaisesRegex(ToroForgeValidationError,"does not match"):
             await self.verify(payments["TX2"],"TX1")
         with self.assertRaises(ToroForgeValidationError):
             await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payments["TX2"],
-                provider_response={"result":True,"matched_record":paid_record("TX1")})
+                provider_response={"result":True,"matched_record":paid_record("TX1"),"toronet_line":line_for("TX1")})
         with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
             await self.verify(payments["TX2"],"TX2")
         await self.db.refresh(self.wallet)
