@@ -325,7 +325,44 @@ The sweep is part of the worker (`app/infrastructure/workers/line_worker.py`): a
 so a lost job, a Redis restart or a dropped delayed job only delays events. Nothing else has to be
 scheduled; `tools.sync_line wake` does the same by hand.
 
-Events are never dropped for their age. Retries are counted, and stop after five.
+### Two worker processes: emails apart from the clinics' work
+
+`python -m app.infrastructure.workers` starts two RQ workers and watches them (owner,
+2026-12-10), so a sign-up code, a password reset or an invite goes out within seconds however busy
+the clinics are. One worker did one job at a time: a code waited behind a clinic job that ran for
+minutes.
+
+| Process | Queues, first served first | Does |
+|---|---|---|
+| `emails` | `account_emails`, `alert_emails` | sign-up codes, resets, invites, receipts and other account emails; then clinic alert emails |
+| `clinics` | `appointments` | clinic lines, first loads, a dental system's changes switched off and on, stuck actions, the recovery sweep |
+
+Within a process the queues take turns, so a code waits for at most one alert-email job. On a
+deploy, the stop signal is passed to both once, and each finishes its job first. If one stops on
+its own, the other is stopped too and the command exits with an error, so the host restarts both.
+The start command stays `python -m app.infrastructure.workers`; `... workers emails` or
+`... workers clinics` runs one alone, for a host that runs them as separate services. Both, idle,
+take about 115 MB; each job runs in a short-lived copy of its worker (about 130 MB at most).
+
+Events are never dropped for their age. Retries are counted, and stop after five. The one exception:
+the events older code saved under GoHighLevel's old name, which migration `f4a100000018` retired.
+
+### GoHighLevel's name: `ghl` (migration f4a100000018)
+
+The integrations restructure named GoHighLevel `ghl`, the name its adapter answers to. Clinics
+registered before it still said `gohighlevel`, which no adapter answers to, so their webhooks were
+refused and the worker failed every change they had waiting. `f4a100000018` (owner, 2026-12-10):
+
+- renames it in `registered_clinics.crm_type`, a CRM connection's `clinic_integrations.provider` and
+  `inbound_events.crm_type`;
+- first retires their events still open in the line: months old, they would put old bookings in
+  the dental system today. They are closed as `retired` (kept for the record, never sent);
+- takes each such clinic's lock before it changes anything, waiting for a worker's turn there to
+  end, so a worker can never save one of them as retrying over `retired`.
+
+The webhook address of those clinics now names `ghl` (Settings shows it): a CRM workflow still
+sending to the old address needs the new one. Downgrade changes nothing: the code before it
+already says `ghl`, and reopening the retired events would send them.
 
 | What happened | What the line does | Who is told |
 | --- | --- | --- |
@@ -560,7 +597,7 @@ Notifications: `GET /notifications`, `POST /notifications/{id}/read`, `POST /not
 switched off: see "Switching a clinic off" and "Clearing the bell").
 
 ```bash
-python -m app.infrastructure.workers                         # the worker: account emails, clinic lines, then alert emails; scheduler and recovery sweep
+python -m app.infrastructure.workers                         # both workers: emails (codes first), and clinic work; scheduler and recovery sweep
 .venv/bin/python -m tools.sync_line status                   # waiting, dead and stray events, open alerts (read-only)
 .venv/bin/python -m tools.sync_line replay --clinic <id> --by "<name>"   # resend the dead queue once fixed
 .venv/bin/python -m tools.sync_line resume --clinic <id> --by "<name>"   # after fixing a clinic's keys
@@ -1878,7 +1915,14 @@ the only time anyone outside FumiSync sees it. Once KYC is verified the answer i
 (see "Wallet passwords: custodial").
 
 5. Check KYC status (the "I'm done" button; `refresh=true` asks ToroForge, and the first
-"verified" also gives the wallet its new password):
+"verified" also gives the wallet its new password). FumiSync asks ToroForge's check that goes
+with its project-verify page (owner, 2026-12-10), with the project's admin login:
+`GET {TOROFORGE_CONNECTW_URL}/api/verified/project/{wallet address}/check-kyc`, headers `admin` and
+`adminpwd`. The wallet is verified when ToroForge answers `"verified": true`, whichever provider
+checked the person (`yativo`, `toronet`, ...). `"verified": false` is "not yet"; any other answer is
+an error, never a quiet "no": ToroForge answers "Invalid admin credentials." with HTTP 200, and
+read as "not verified" it would show every wallet unverified with nobody told
+(`app/infrastructure/providers/toroforge/kyc_client.py`):
 
 ```http
 GET /toroforge/wallets/{wallet_id}/kyc-status?refresh=true
@@ -2098,8 +2142,8 @@ Redis rules are skipped.
 A few things only the real services can prove: the lock that lets one process at a time set up a
 dental system's sending (a PostgreSQL advisory lock, checked directly and through a transaction
 pooler, as production reaches Supabase), the OpenDental pace in a real Redis, across two
-processes, and migration `f4a100000012` run by Alembic up and back down (in a schema of its own,
-dropped after). `tests/test_real_services.py` runs them against throwaway local containers (never
+processes, migrations `f4a100000012`, `f4a100000017` and `f4a100000018` run by Alembic (in a
+schema of their own, dropped after), and the two worker processes on a real Redis. `tests/test_real_services.py` runs them against throwaway local containers (never
 Supabase or Render), and is skipped without them:
 
 ```bash

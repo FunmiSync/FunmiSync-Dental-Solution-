@@ -64,7 +64,7 @@ CRM_APPOINTMENT_GONE = "crm_appointment_gone"  # deleted in the CRM
 CRM_DUPLICATES = "crm_duplicates"              # the contact has several CRM appointments at that time
 
 # An event's statuses once it is closed (clinic_line.DONE; not imported: clinic_line imports this module).
-_CLOSED = ("processed", "superseded")
+_CLOSED = ("processed", "superseded", "retired")
 
 CRM_CREATE = "crm_appointment_create"  # the journal's action for a booking made in the CRM
 # A booking whose answer was lost and that the CRM does not list is only taken as not made once

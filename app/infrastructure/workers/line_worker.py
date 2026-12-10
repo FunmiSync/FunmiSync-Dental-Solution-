@@ -22,9 +22,10 @@ class LineWorker(RoundRobinWorker):
 
     Its queues take turns (Codex review, 2026-12-09): after a job, the queue it came from goes
     last, so while every queue has work, each gets one job in turn. With a fixed order, a queue
-    that never empties (a flood of sign-ups, a busy morning of clinic changes) would keep the
-    ones after it waiting for as long as it lasts. A person waiting for their code waits for at
-    most one job from each other queue."""
+    that never empties (a flood of sign-ups, a busy morning of alert emails) would keep the
+    ones after it waiting for as long as it lasts. Emails have a process of their own, apart from
+    the clinics' work (workers.__main__): a person waiting for their code waits for at most one
+    alert-email job."""
 
     def __init__(self, *args, **kwargs):
         kwargs.setdefault("maintenance_interval", line_queue.SWEEP_EVERY)

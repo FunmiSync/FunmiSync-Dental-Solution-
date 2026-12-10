@@ -70,7 +70,7 @@ class WalletKycTestCase(ClinicTeamTestCase):
         # ToroForge: whether the address passed KYC, and the keystore that changes passwords.
         self.toroforge_says = {"verified": True, "provider": "toronet"}
         self.kyc_client = SimpleNamespace(
-            check_address_verified=AsyncMock(side_effect=lambda address, currency: dict(self.toroforge_says)),
+            check_address_verified=AsyncMock(side_effect=lambda address: dict(self.toroforge_says)),
             client=SimpleNamespace(config=SimpleNamespace(connectw_url="https://kyc.invalid/")))
         self.keystore = SimpleNamespace(update_key_password=AsyncMock(return_value={"result": True}),
                                         verify_key=AsyncMock(return_value=True))

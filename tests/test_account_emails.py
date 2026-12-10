@@ -372,8 +372,10 @@ class OutboxTests(AccountEmailTestCase):
         self.ring.assert_awaited_once()
 
     def test_the_worker_serves_account_emails_first_when_it_starts(self):
-        # A person is at the code screen; after that the queues take turns (test_clinic_line).
-        self.assertEqual(worker_main.QUEUES[0], "account_emails")
+        # A person is at the code screen: in the emails process, apart from the clinics' work
+        # (test_worker_start), and first in it; after that its queues take turns (test_clinic_line).
+        self.assertEqual(worker_main.ROLES["emails"][0], "account_emails")
+        self.assertNotIn("account_emails", worker_main.ROLES["clinics"])
 
 
 class CodeTests(AccountEmailTestCase):

@@ -490,7 +490,8 @@ class InboundEvent(Base, Autoid):
     job_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     # Each clinic's waiting events form a line, worked through oldest first
     # (app/services/clinic_line.py). Waiting: queued, waiting, retrying, needs_attention and
-    # processing (only left behind by a worker that died). Done: processed, superseded.
+    # processing (only left behind by a worker that died). Done: processed, superseded, and
+    # retired (closed unsent: the old events migration f4a100000018 retired, never sent).
     # Dead: retries used up, kept until replayed. An event joins the line as queued in the
     # same commit that saves it, and stays there even if its job cannot be queued. No event
     # is dropped for its age; tools.sync_line status reports any other status.
