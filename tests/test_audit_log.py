@@ -28,6 +28,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from test_clinic_team import ClinicTeamTestCase
+import toroforge_shapes as shapes
 from app.controllers import audit_log as audit_routes
 from app.controllers.webhooks import webhook_config as webhook_routes
 from app.models.entities import (
@@ -408,11 +409,11 @@ class FundingEventsTests(MoneyTestCase):
     def funding(self, **answer):
         client = SimpleNamespace(
             initialize_payment=AsyncMock(return_value={"result": True, "txid": "TX1"}, **answer),
-            # As ToroForge really answers (test_toroforge_replies): result false, the paid record in it,
-            # paid into FumiSync's project wallet and minted.
-            get_payment_by_txid=AsyncMock(return_value={"result": False, "data": [
-                {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": pay_to_address(), "TX_AmountToken": 10,
-                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, "ChainTXID": "0xminted"}]}),
+            # As ToroForge and Toronet really answer (toroforge_shapes): result false, the paid record
+            # in it, minted into FumiSync's project wallet, and Toronet's line for that money.
+            get_payment_by_txid=AsyncMock(return_value=shapes.looked_up(
+                shapes.paid_record(address=pay_to_address(), asked="10.00"))),
+            get_address_history=AsyncMock(return_value=[shapes.toronet_line(address=pay_to_address(), asked="10.00")]),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
         return ToroForgeFundingService(self.db, client)
 

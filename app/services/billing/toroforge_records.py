@@ -1,30 +1,32 @@
 """ToroForge's replies about a top-up, read as they really come.
 
 ToroForge's docs never showed a reply, and our first reading of them was wrong. These rules come
-from a real top-up (2026-12-10: $5.00 by card through Stripe, started and not paid):
+from real top-ups (2026-12-10, both by card through Stripe):
 
 - starting a payment (paymentinitialize) answers with its id as "txid", next to the checkout
   "url" (the docs' "TX_ID" is still read);
 - looking it up (getfiattransactions_txid) answers "result": false even when it found it ("...
   has been queried"), so its records are read whatever "result" says;
-- a record's TX_AmountToken is what is minted into the address paid, in whole units (5 for $5.00).
-  TX_Amount and TX_Fee are Stripe's: the card charge and its processing fee, in cents (657.5 and
-  157.5);
-- unpaid, TX_StatusID, TX_Approved and TX_PaidAmount are 0 and there is no chain transaction.
+- unpaid ($5.00, exchange 0): TX_StatusID, TX_Approved and TX_PaidAmount are 0, there is no chain
+  transaction, and TX_Amount and TX_Fee are in cents (657.5 and 157.5);
+- paid ($3.00, exchange 72, which mints the money into FumiSync's project wallet): none of those
+  three fields at all, TX_AmountToken 0, TX_Amount and TX_Fee in dollars (4.56 and 1.5468), and
+  the chain transaction in TX_ChainTXID (ChainTXID empty).
 
-A paid record has not been seen yet, so paid() asks for both: a chain transaction (the money was
-minted into FumiSync's project wallet) and every sign of payment above 0. Only then is the
-customer's balance credited (funding_service.record_verified_funding_success).
+So a record is paid when it names its chain transaction (paid), and that alone adds nothing: the
+money is proven by Toronet's line for that transaction into the project wallet, of at least what
+ToroForge was asked for (arrival). Only then is the customer's balance credited
+(funding_service.record_verified_funding_success). Every customer's money lands in the one
+project wallet, so its balance cannot say whose payment arrived; the payment's own line must.
 """
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from typing import Any
 
-from app.infrastructure.providers.toroforge.exceptions import ToroForgeValidationError
-from app.services.billing.money import checked_decimal, to_amount_minor
-
-# A sign of payment in each; all of them empty or 0 is an unpaid payment.
+# A sign of payment in each on an unpaid record; all of them 0 is an unpaid payment.
 PAID_FIELDS = ("TX_StatusID", "TX_Approved", "TX_PaidAmount")
-CHAIN_FIELDS = ("ChainTXID", "TX_ChainTXID")
+# Where a record names the chain transaction that minted its money (the paid one used the second).
+CHAIN_FIELDS = ("TX_ChainTXID", "ChainTXID")
+CENT = Decimal("0.01")
 
 
 def _text_id(value: Any) -> str | None:
@@ -59,30 +61,6 @@ def records(answer: Any) -> list[dict]:
     return [record for record in data if isinstance(record, dict)] if isinstance(data, list) else []
 
 
-def wallet_amount_minor(record: dict, currency: str) -> int | None:
-    """What the payment puts into the wallet (TX_AmountToken), in minor units; None when missing or
-    not an exact amount. Never TX_Amount: that is the card charge, fee included, in cents."""
-    value = record.get("TX_AmountToken") if isinstance(record, dict) else None
-    if value is None:
-        return None
-    try:
-        return to_amount_minor(amount=checked_decimal(value), currency=currency)
-    except ToroForgeValidationError:
-        return None
-
-
-def processing_fee_minor(record: Any) -> int | None:
-    """ToroForge's processing fee (TX_Fee), already in minor units (cents), rounded to the cent as
-    a card is charged; None when missing or not a readable amount."""
-    value = record.get("TX_Fee") if isinstance(record, dict) else None
-    if value is None:
-        return None
-    try:
-        return int(checked_decimal(value, allow_zero=True).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-    except ToroForgeValidationError:
-        return None
-
-
 def unpaid(record: dict) -> bool:
     """ToroForge says nobody has paid it: every sign of payment present and empty. A record missing
     one of them is not called unpaid, so nothing is expired on a guess."""
@@ -96,19 +74,68 @@ def unpaid(record: dict) -> bool:
     return not any(record.get(field) for field in CHAIN_FIELDS)
 
 
-def paid(record: dict) -> bool:
-    """ToroForge shows the payment made and its money on chain: a top-up is credited on this alone
-    (owner, 2026-12-10). Every customer's money is in FumiSync's one project wallet, so that
-    wallet's balance cannot say whose payment arrived; the payment's own record must.
+def chain_hash(record: Any) -> str | None:
+    """The chain transaction a record names (in lower case), or None: not minted yet."""
+    if not isinstance(record, dict):
+        return None
+    for field in CHAIN_FIELDS:
+        value = record.get(field)
+        if isinstance(value, str) and value.strip():
+            return value.strip().lower()
+    return None
 
-    The chain transaction that minted the money into the project wallet must be there, and all
-    three signs of payment must be there and above zero (approved, a status past 0, an amount
-    paid): a field ToroForge leaves out is no proof, so the record waits. Nothing is credited on
-    a guess. Only unpaid records have been seen so far (they carry all three fields), so the first
-    real paid top-up confirms these fields."""
-    if not isinstance(record, dict) or not any(record.get(field) for field in CHAIN_FIELDS):
-        return False
+
+def paid(record: Any) -> bool:
+    """ToroForge says the payment was made and minted: its record names the chain transaction.
+    Its word only: nothing is credited before Toronet shows that transaction's money (arrival)."""
+    return chain_hash(record) is not None
+
+
+def _dollars(value: Any) -> Decimal | None:
+    """A JSON amount as ToroForge and Toronet send it (a number, or text), or None if it isn't one."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Decimal)):
+        return None
     try:
-        return all(field in record and Decimal(str(record[field] or 0)) > 0 for field in PAID_FIELDS)
+        amount = Decimal(str(value).strip())
     except ArithmeticError:
-        return False
+        return None
+    return amount if amount.is_finite() and amount >= 0 else None
+
+
+def arrival(rows: Any, *, chain_hash: str, address: str, currency: str, at_least_minor: int) -> dict | None:
+    """Toronet's line for this chain transaction, into this address, of at least at_least_minor
+    (in the currency's whole units, rounded down to the cent), or None: the money is not there.
+    rows: Toronet's history of the address (ToroForgePaymentClient.get_address_history)."""
+    want_hash, want_address = (chain_hash or "").strip().lower(), (address or "").strip().lower()
+    if not want_hash or not want_address or not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("EV_Hash") or "").strip().lower() != want_hash:
+            continue
+        if str(row.get("EV_To") or "").strip().lower() != want_address:
+            continue
+        value = _dollars(row.get("EV_Value"))
+        if value is None or int((value / CENT).to_integral_value(rounding=ROUND_DOWN)) < at_least_minor:
+            continue
+        return row
+    return None
+
+
+def processing_fee_minor(record: Any, line: Any) -> int | None:
+    """ToroForge's own fee (TX_Fee) in cents, rounded as a card is charged, or None when it can't
+    be told. Its unit changed between records (cents, then dollars), so the record must add up:
+    its card charge (TX_Amount) less its fee is what Toronet shows arrived (line), in dollars or in
+    cents. The receipt leaves a fee it can't tell out of its total, and says so."""
+    if not isinstance(record, dict) or not isinstance(line, dict):
+        return None
+    charge, fee, arrived = _dollars(record.get("TX_Amount")), _dollars(record.get("TX_Fee")), _dollars(line.get("EV_Value"))
+    if charge is None or fee is None or not arrived:
+        return None
+    arrived = arrived.quantize(CENT, rounding=ROUND_HALF_UP)
+    if (charge - fee).quantize(CENT, rounding=ROUND_HALF_UP) == arrived:
+        return int((fee / CENT).quantize(Decimal(1), rounding=ROUND_HALF_UP))  # dollars
+    if ((charge - fee) / 100).quantize(CENT, rounding=ROUND_HALF_UP) == arrived:
+        return int(fee.quantize(Decimal(1), rounding=ROUND_HALF_UP))  # cents
+    return None

@@ -39,23 +39,29 @@ from app.services.billing_service import to_ledger_row
 from app.services.errors import NotFound, PermissionDenied
 from test_clinic_team import setUpModule, tearDownModule  # noqa: F401 (the module's guard)
 from test_funding_receipts import FundingReceiptTestCase
+import toroforge_shapes as shapes
 
 NOT_FOUND = {"result": True, "data": []}
 
 
 def record(**changes):
-    """TX1 as ToroForge's lookup shows it: $500.00 paid into FumiSync's project wallet and minted,
-    unless changed."""
-    return {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": pay_to_address(), "TX_AmountToken": 500,
-            "TX_Amount": 51393, "TX_Fee": 1393, "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 51393,
-            "ChainTXID": "0xminted", **changes}
+    """TX1 as ToroForge's lookup shows it once paid (toroforge_shapes): the $500.00 asked for (fees
+    are off here) minted into FumiSync's project wallet, ToroForge's fee $13.93, unless changed."""
+    return shapes.paid_record(address=pay_to_address(), asked="500.00", toroforge_fee="13.93", **changes)
+
+
+def line(**changes):
+    """Toronet's line for TX1's money arriving in the project wallet."""
+    return shapes.toronet_line(address=pay_to_address(), asked="500.00", toroforge_fee="13.93", **changes)
 
 
 def unpaid():
-    return record(TX_StatusID=0, TX_Approved=0, TX_PaidAmount=0, ChainTXID=None)
+    """As the real unpaid record came (test_toroforge_replies): every sign of payment 0, no chain
+    transaction."""
+    return {**record(), "TX_ChainTXID": None, "TX_StatusID": 0, "TX_Approved": 0, "TX_PaidAmount": 0}
 
 
-NOT_MINTED = {"ChainTXID": None}  # paid at checkout, not yet minted into the project wallet
+NOT_MINTED = {"TX_ChainTXID": ""}  # paid at checkout, not yet minted into the project wallet
 
 
 def looked_up(*records):
@@ -84,12 +90,16 @@ class TopUpTestCase(FundingReceiptTestCase):
         payment.created_at = datetime.now(timezone.utc) - timedelta(hours=hours_ago)
         await self.db.commit()
 
-    def toroforge(self, *, answer=None, error: Exception | None = None):
-        """What ToroForge says about TX1. By default: paid, $500, minted into the project wallet."""
+    def toroforge(self, *, answer=None, error: Exception | None = None, history=None,
+                  history_error: Exception | None = None):
+        """What ToroForge says about TX1 (by default: paid, minted into the project wallet), and what
+        Toronet's history of the project wallet shows (by default: its money)."""
         lookup = AsyncMock(side_effect=error) if error else AsyncMock(
             return_value=answer if answer is not None else looked_up(record()))
+        toronet = AsyncMock(side_effect=history_error) if history_error else AsyncMock(
+            return_value=[line()] if history is None else history)
         return SimpleNamespace(
-            get_payment_by_txid=lookup,
+            get_payment_by_txid=lookup, get_address_history=toronet,
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
 
     async def payment(self, payment_id):
@@ -185,6 +195,30 @@ class PayersCheckTests(TopUpTestCase):
         self.assertEqual(await self.balance(self.treasury), 20000)
 
 
+    async def test_paid_by_its_record_it_is_added_only_once_toronet_shows_its_money(self):
+        """The first real paid top-up ($3.00, 2026-12-10) was refused with "belongs to a different
+        payment" though its money had arrived: its record had none of the fields we looked for. A
+        record naming its chain transaction is ToroForge's word; the proof is Toronet's line for that
+        transaction into the project wallet, so "I've paid, check it" waits for it."""
+        payment_id = await self.start(self.treasury, self.bisi)
+        check = dict(wallet_id=self.treasury.id, payment_transaction_id=payment_id, txid="TX1",
+                     checked_by=person(self.bisi))
+        for history in ([], [line(EV_Value=499.99)], [line(EV_Hash="0x" + "11" * 32)]):
+            with self.subTest(history=history):
+                service = self.service(self.treasury, history=history)
+                with self.assertRaisesRegex(ToroForgeValidationError, "hasn't reached FumiSync's wallet yet"):
+                    await service.verify_wallet_deposit(**check)
+                service.payment_client.get_address_history.assert_awaited_once_with(address=pay_to_address(),
+                                                                                    currency="USD")
+                self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+                self.assertEqual(await self.balance(self.treasury), 20000)
+
+        self.assertEqual((await self.service(self.treasury).verify_wallet_deposit(**check))["status"], "succeeded")
+        payment = await self.payment(payment_id)
+        # ToroForge's fee, in dollars on the paid record, is on the receipt in cents.
+        self.assertEqual((payment.status, payment.provider_fee_minor), (PaymentTransactionStatus.SUCCEEDED, 1393))
+        self.assertEqual(await self.balance(self.treasury), 70000)
+
     async def test_checking_one_already_added_answers_from_our_records_without_toroforge(self):
         """The worker added it while the payer was on the checkout; now ToroForge is down. The money
         is in the wallet, so the payer's check says so instead of "couldn't check"."""
@@ -227,6 +261,34 @@ class PaidTests(TopUpTestCase):
         self.assertEqual(counts, {"waiting": 1})
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
         self.assertEqual(await self.balance(self.treasury), 20000)
+
+    async def test_paid_by_its_record_but_not_on_toronet_yet_it_waits(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.5)
+        for history in ([], [line(EV_Value=499.99)], [line(EV_Hash="0x" + "11" * 32)],
+                        [line(EV_To="0x" + "99" * 20)]):
+            with self.subTest(history=history):
+                payments = self.toroforge(history=history)
+                self.assertEqual(await self.settle(payments), {"waiting": 1})
+                payments.get_address_history.assert_awaited_once_with(address=pay_to_address(), currency="USD")
+                self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+                self.assertEqual(await self.balance(self.treasury), 20000)
+        self.assertEqual(await self.settle(self.toroforge()), {"added": 1})  # now Toronet shows it
+        self.assertEqual(await self.balance(self.treasury), 70000)
+
+    async def test_paid_by_its_record_but_not_on_toronet_after_an_hour_it_is_left_for_a_person(self):
+        """Never expired: ToroForge says the card was charged. Our team is told in the log."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
+        with self.assertLogs("app.services.billing.top_up_confirmation", "ERROR"):
+            self.assertEqual(await self.settle(self.toroforge(history=[])), {"needs a person": 1})
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+        self.assertEqual(await self.notified(), [])
+
+    async def test_toronet_not_answering_never_expires_it(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
+        with self.assertLogs("app.services.billing.top_up_confirmation", "WARNING"):
+            counts = await self.settle(self.toroforge(history_error=ToroForgeTimeoutError("down")))
+        self.assertEqual(counts, {"error": 1})
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
 
     async def test_a_record_that_does_not_match_is_left_for_a_person(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
@@ -411,6 +473,15 @@ class CancelTests(TopUpTestCase):
         not_minted = self.toroforge(answer=looked_up(record(**NOT_MINTED)))
         self.assertEqual(await self.cancel(payment_id, not_minted), "pending")
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_paid_but_not_on_toronet_yet_it_stays_pending(self):
+        """Never cancelled: the card was charged, and its money may arrive any moment."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        for payments in (self.toroforge(history=[]), self.toroforge(history_error=ToroForgeTimeoutError("down"))):
+            with self.subTest(history=payments.get_address_history):
+                self.assertEqual(await self.cancel(payment_id, payments), "pending")
+                self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+        self.assertEqual(await self.balance(self.treasury), 20000)
 
     async def test_a_record_that_does_not_match_stays_for_a_person(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)

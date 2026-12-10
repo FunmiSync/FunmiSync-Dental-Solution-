@@ -65,8 +65,8 @@ def quote(*, amount: str, payment_type: str, currency: str) -> toroforge_funding
         amount_display=shown(amount_minor), fee_display=shown(fee_minor))
 
 
-def amounts_toroforge_may_report(payment: PaymentTransaction) -> set[int]:
-    """What a top-up's payment record may show paid in (TX_AmountToken, toroforge_records): the
-    amount with our fee, as ToroForge is asked for since 2026-12-10, or the amount alone, for a
-    top-up started before, when the fee was sent apart as a commission rate."""
-    return {payment.amount_minor, payment.amount_minor + (payment.fee_minor or 0)}
+def asked_minor(payment: PaymentTransaction) -> int:
+    """What ToroForge was asked to take for a top-up, and so the least that must arrive in the
+    project wallet for it (toroforge_records.arrival): the amount with our fee, as ToroForge is
+    asked for it since 2026-12-10. The wallet is credited the amount; the fee stays FumiSync's."""
+    return payment.amount_minor + (payment.fee_minor or 0)

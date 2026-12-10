@@ -9,14 +9,16 @@ tab was closed) left it pending for good.
 Now the worker's sweep asks ToroForge about each one, every few minutes, from FIRST_CHECK_AFTER
 (the payer may still be on the checkout page before that) (workers.stuck_actions):
 
-- ToroForge's record shows it paid and minted into FumiSync's project wallet
-  (toroforge_records.paid): added to the wallet's balance, the same way the payer's own check adds
-  it (funding_service.record_verified_funding_success), receipt and notices included;
-- paid by its record, but not minted yet: asked again, never expired;
+- ToroForge's record names the chain transaction that minted it (toroforge_records.paid) and
+  Toronet shows that transaction's money in FumiSync's project wallet (toroforge_records.arrival):
+  added to the wallet's balance, the same way the payer's own check adds it
+  (funding_service.record_verified_funding_success), receipt and notices included;
+- paid by its record, but not minted yet, or its money not on Toronet yet: asked again, never
+  expired; an hour on with the money still not on Toronet, our team is told in the log;
 - not paid (no record, or the record says so) EXPIRE_AFTER after it started (an hour, the owner's
   choice): closed as expired, no money taken, and whoever started it gets a notice in the bell
   (`top_up_expired`). Nobody else was waiting for it, so nobody else is told;
-- ToroForge not answering: asked again on the next sweep, never expired;
+- ToroForge or Toronet not answering: asked again on the next sweep, never expired;
 - a record for this id that does not match the top-up (another wallet or amount): left pending
   for a person, with an error in the log.
 
@@ -166,7 +168,20 @@ async def check(db: AsyncSession, payment_id: UUID, payments, *, now: datetime |
                                                    txid=payment.external_payment_id) if records else None
 
     if match is not None and toroforge_records.paid(match):
-        return await _add(db, service, payment, wallet, answer, match, late=late, now=now, log_ctx=log_ctx)
+        line = await _money_arrived(service, payment, match, log_ctx)
+        if isinstance(line, dict):
+            return await _add(db, service, payment, wallet, answer, match, line, late=late, now=now, log_ctx=log_ctx)
+        await _asked(db, payment, now, late=late)
+        if isinstance(line, Exception):
+            return ERROR
+        # ToroForge says the card was charged: never expired. Its money not on Toronet an hour on
+        # is for a person (the line may have fallen out of the history read, or never come).
+        if not late and now - as_utc(payment.created_at) >= EXPIRE_AFTER:
+            logger.error("ToroForge says this top-up was paid, but Toronet has not shown its money in the project "
+                         "wallet for an hour; a person must check it", extra=log_ctx)
+            return NEEDS_PERSON
+        logger.info("ToroForge says this top-up was paid; its money is not on Toronet yet", extra=log_ctx)
+        return WAITING
     if match is not None and not toroforge_records.unpaid(match):
         # Paid by its record, but not minted into the project wallet yet: never expired on a guess.
         await _asked(db, payment, now, late=late)
@@ -191,9 +206,23 @@ async def _asked(db: AsyncSession, payment: PaymentTransaction, now: datetime, *
         await db.commit()
 
 
+async def _money_arrived(service: ToroForgeFundingService, payment: PaymentTransaction, match: dict,
+                        log_ctx: dict) -> dict | None | Exception:
+    """Toronet's line for a payment ToroForge calls paid (toroforge_records.arrival); None while its
+    money is not in the project wallet; the error when Toronet did not answer."""
+    try:
+        return await service.money_arrived(payment, match)
+    except Exception as exc:
+        # Only the kind: Toronet's messages repeat the address.
+        logger.warning("Could not ask Toronet about a paid top-up (%s); asked again on the next sweep",
+                       type(exc).__name__, extra=log_ctx)
+        return exc
+
+
 async def _add(db: AsyncSession, service: ToroForgeFundingService, payment: PaymentTransaction, wallet: Wallet,
-               answer: dict, match: dict, *, late: bool, now: datetime, log_ctx: dict) -> str:
-    """ToroForge has the payment, minted into the project wallet: add it to the wallet's balance."""
+               answer: dict, match: dict, line: dict, *, late: bool, now: datetime, log_ctx: dict) -> str:
+    """ToroForge has the payment, and Toronet shows its money in the project wallet (line): add it
+    to the wallet's balance."""
     if late:
         # Paid after it was closed (expired, or cancelled by the payer): open it again, so it is
         # added the normal way, with its receipt and notices. Saved together with the money, or not at all.
@@ -217,8 +246,8 @@ async def _add(db: AsyncSession, service: ToroForgeFundingService, payment: Paym
 
     try:
         await service.record_verified_funding_success(
-            payment_transaction_id=payment.id, provider_response={**answer, "matched_record": match},
-            by=FUMISYNC)
+            payment_transaction_id=payment.id,
+            provider_response={**answer, "matched_record": match, "toronet_line": line}, by=FUMISYNC)
     except ToroForgeValidationError:
         # The service refused it (the balance would pass its limit, say) and rolled everything
         # back, a reopened closed top-up included; the next sweep asks again.
@@ -273,8 +302,8 @@ async def cancel(db: AsyncSession, payment_id: UUID, payments, *, wallet_id: UUI
     now instead of after the hour. payments: ToroForgePaymentClient.
 
     ToroForge is asked first. Paid already (in another tab, before cancel was pressed in an old
-    one): it is added, never cancelled. Paid but not minted yet, or a record that does not
-    match: left pending, as the worker leaves it. No payment, or no answer: cancelled, and still
+    one): it is added once Toronet shows its money, never cancelled. Paid but not minted yet, its
+    money not on Toronet yet, or a record that does not match: left pending, as the worker leaves it. No payment, or no answer: cancelled, and still
     watched for a late payment, so money that turns up anyway is added (LATE_FOR).
 
     Only whoever started it may cancel it: the page that does it is in their browser. Returns
@@ -311,7 +340,11 @@ async def cancel(db: AsyncSession, payment_id: UUID, payments, *, wallet_id: UUI
         match = service.find_matching_fiat_transaction(records=records, payment=payment,
                                                        txid=payment.external_payment_id) if records else None
         if match is not None and toroforge_records.paid(match):
-            added = await _add(db, service, payment, wallet, answer, match, late=False, now=now, log_ctx=log_ctx)
+            line = await _money_arrived(service, payment, match, log_ctx)
+            if not isinstance(line, dict):
+                return STILL_PENDING  # the card was charged; its money not on Toronet yet: never cancelled
+            added = await _add(db, service, payment, wallet, answer, match, line, late=False, now=now,
+                               log_ctx=log_ctx)
             return ADDED if added == ADDED else STILL_PENDING
         if match is not None and not toroforge_records.unpaid(match):
             return STILL_PENDING  # paid by its record, not minted yet: never cancelled
