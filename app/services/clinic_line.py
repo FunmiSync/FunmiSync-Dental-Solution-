@@ -5,7 +5,9 @@ and rings the clinic's doorbell (app.infrastructure.line_queue). A worker then t
 clinic's lock and calls take_turn, which works through the clinic's waiting events,
 oldest first. This module is the rules; the worker only supplies a session and the lock.
 
-No event is dropped, whatever its age. One that does not go through yet:
+No event is dropped, whatever its age (the one exception: the events older code saved under a
+CRM name no adapter answers to, retired unsent by migration f4a100000018). One that does not
+go through yet:
 - The CRM keeps another clock than the clinic: asked once a turn, before anything is sent,
   because a change read on the wrong clock is booked hours off. The clinic's line pauses and
   the clinic is alerted; it is asked again every 10 minutes for as long as it takes, and this
@@ -95,7 +97,10 @@ logger = logging.getLogger(__name__)
 
 WAITING = ("queued", "waiting", "retrying", "needs_attention", "processing")  # "processing": its worker died
 DEAD = "dead"  # stopped after MAX_RETRIES retries; kept until tools.sync_line replay resends it
-DONE = ("processed", "superseded")
+# "retired": closed unsent by FumiSync, kept for the record, never sent (migration f4a100000018:
+# months old, saved by older code under a CRM name no adapter answers to).
+RETIRED = "retired"
+DONE = ("processed", "superseded", RETIRED)
 # Short waits keep a later change to the same appointment behind them; long ones do not.
 HOLDS_LATER_CHANGES = ("queued", "waiting", "processing")
 BATCH_SIZE = 20             # events per turn, then other clinics get the worker

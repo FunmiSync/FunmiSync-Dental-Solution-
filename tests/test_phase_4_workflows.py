@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000017"])
+        self.assertEqual(script.get_heads(),["f4a100000018"])
+        self.assertEqual(script.get_revision("f4a100000018").down_revision,"f4a100000017")
         self.assertEqual(script.get_revision("f4a100000017").down_revision,"f4a100000016")
         self.assertEqual(script.get_revision("f4a100000016").down_revision,"f4a100000015")
         self.assertEqual(script.get_revision("f4a100000015").down_revision,"f4a100000014")
@@ -580,6 +581,20 @@ class MigrationPreparationTests(unittest.TestCase):
             self.assertEqual(index.kwargs.get("unique",False),bool(model_index.unique),index.args[0])
             where=model_index.dialect_options["postgresql"]["where"]
             self.assertEqual(str(index.kwargs.get("postgresql_where")),str(where) if where is not None else "None",index.args[0])
+    def test_ghl_name_migration_uses_the_apps_lock_and_statuses(self):
+        # f4a100000018 (owner, 2026-12-10): GoHighLevel renamed "ghl", the name its adapter answers to;
+        # the old open events retired under the clinic's own lock. Its copies must match the app's.
+        import importlib.util
+        from app.infrastructure.clinic_lock import lock_key
+        from app.integrations.crm.registry import crm_adapter_for
+        from app.services import clinic_line
+        spec=importlib.util.spec_from_file_location("ghl_name_migration","alembic/versions/f4a100000018_ghl_name.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        clinic=uuid4()
+        self.assertEqual(module.lock_key(clinic),lock_key(clinic))
+        self.assertEqual((module.RETIRED,set(module.CLOSED)),(clinic_line.RETIRED,set(clinic_line.DONE)))
+        self.assertIsNotNone(crm_adapter_for(module.NEW))  # the new name has an adapter ...
+        self.assertIsNone(crm_adapter_for(module.OLD))  # ... the old one none
     def test_funding_receipts_migration_adds_what_the_model_declares(self):
         # f4a100000017: who started a top-up (they get its receipt), ToroForge's fee, and notices about a DSO's wallet.
         import importlib.util

@@ -14,6 +14,7 @@ app's own connection settings (ASYNC_CONNECT_ARGS; no SSL on a local container).
 """
 import asyncio
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -375,6 +376,207 @@ class NoticeMigrationTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT column_name FROM information_schema.columns "
                 "WHERE table_schema = :schema AND table_name = 'payment_transactions'"), {"schema": self.schema})).scalars()
             self.assertEqual(list(columns), ["id"])
+
+
+
+@unittest.skipUnless(REDIS, "needs FUMISYNC_TEST_REDIS_URL (docker-compose.test.yml)")
+class WorkerProcessesTests(unittest.TestCase):
+    """`python -m app.infrastructure.workers` itself (owner, 2026-12-10): two RQ workers on a real
+    Redis, emails apart from the clinics' work; stopped together, restarted together."""
+
+    def setUp(self):
+        import signal
+        from datetime import datetime, timezone
+        from redis import Redis
+        from app.infrastructure import line_queue
+        self.signal = signal
+        self.redis = Redis.from_url(REDIS)
+        # No sweep: it would read a database these tests do not give the workers.
+        self.redis.set(line_queue.SWEEP_KEY, "1", ex=120)
+        self.addCleanup(self.redis.delete, line_queue.SWEEP_KEY)
+        self.started_at = datetime.now(timezone.utc).replace(microsecond=0)
+        env = {**os.environ, "REDIS_URL": REDIS, "redis_url": REDIS}
+        self.process = subprocess.Popen([sys.executable, "-m", "app.infrastructure.workers"], cwd=ROOT, env=env,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(self.stop_all)
+
+    def stop_all(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        for worker in self.ours():
+            try:
+                os.kill(worker.pid, self.signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+    def ours(self):
+        from rq import Worker
+        return [worker for worker in Worker.all(connection=self.redis)
+                if worker.birth_date and worker.birth_date.replace(tzinfo=self.started_at.tzinfo) >= self.started_at
+                and worker.hostname == os.uname().nodename]
+
+    def wait_for(self, check, seconds=30):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            found = check()
+            if found:
+                return found
+            time.sleep(0.2)
+        self.fail("timed out")
+
+    def started_workers(self):
+        def both():
+            workers = {tuple(worker.queue_names()): worker for worker in self.ours()}
+            return workers if len(workers) == 2 else None
+        return self.wait_for(both)
+
+    def test_it_starts_an_email_worker_and_a_clinic_worker_and_stops_both_after_their_jobs(self):
+        workers = self.started_workers()
+        self.assertEqual(set(workers), {("account_emails", "alert_emails"), ("appointments",)})
+        self.process.send_signal(self.signal.SIGTERM)  # a deploy
+        self.assertEqual(self.process.wait(timeout=30), 0)
+        self.assertEqual(self.wait_for(lambda: self.ours() == [] or None, seconds=10), True)
+
+    def test_one_dying_stops_the_other_so_the_host_restarts_both(self):
+        workers = self.started_workers()
+        os.kill(workers[("account_emails", "alert_emails")].pid, self.signal.SIGKILL)
+        self.assertEqual(self.process.wait(timeout=90), 1)
+        clinics = workers[("appointments",)]
+        self.wait_for(lambda: not _alive(clinics.pid), seconds=10)
+
+
+def _alive(pid) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+GHL_TABLES = (  # just what f4a100000018 reads and writes
+    "CREATE TABLE registered_clinics (id UUID PRIMARY KEY, crm_type VARCHAR NOT NULL)",
+    "CREATE TABLE clinic_integrations (id UUID PRIMARY KEY, clinic_id UUID NOT NULL, kind VARCHAR NOT NULL, "
+    "provider VARCHAR NOT NULL)",
+    "CREATE TABLE inbound_events (id UUID PRIMARY KEY, clinic_id UUID NOT NULL, crm_type VARCHAR NOT NULL, "
+    "processing_status VARCHAR NOT NULL, next_attempt_at TIMESTAMPTZ, failure_reason VARCHAR, processed_at TIMESTAMPTZ)",
+)
+
+
+@unittest.skipUnless(POSTGRES, "needs FUMISYNC_TEST_POSTGRES_URL (docker-compose.test.yml)")
+class GhlNameMigrationTests(unittest.IsolatedAsyncioTestCase):
+    """f4a100000018 on PostgreSQL itself (owner, 2026-12-10): GoHighLevel's old name renamed "ghl",
+    the events older code saved under it retired unsent, never saved as anything else by a worker
+    partway through the clinic's line."""
+
+    async def asyncSetUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("ghl_migration", ROOT / "alembic/versions/f4a100000018_ghl_name.py")
+        self.migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.migration)
+        self.engine = create_async_engine(POSTGRES, connect_args={**ASYNC_CONNECT_ARGS, "ssl": False})
+        self.addAsyncCleanup(self.engine.dispose)
+        self.schema = f"ghl_{uuid4().hex[:12]}"
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"CREATE SCHEMA {self.schema}"))
+            await connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
+            for statement in GHL_TABLES:
+                await connection.execute(text(statement))
+        self.addAsyncCleanup(self.drop_schema)
+        self.old, self.hubspot, self.new = uuid4(), uuid4(), uuid4()
+        self.events = {}
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
+            for clinic, crm in ((self.old, "gohighlevel"), (self.hubspot, "hubspot"), (self.new, "ghl")):
+                await connection.execute(text("INSERT INTO registered_clinics VALUES (:id, :crm)"), {"id": clinic, "crm": crm})
+                await connection.execute(text("INSERT INTO clinic_integrations VALUES (:id, :clinic, 'crm', :crm)"),
+                                         {"id": uuid4(), "clinic": clinic, "crm": crm})
+                await connection.execute(text("INSERT INTO clinic_integrations VALUES (:id, :clinic, 'practice', 'opendental')"),
+                                         {"id": uuid4(), "clinic": clinic})
+            for name, clinic, crm, status in (
+                    ("queued", self.old, "gohighlevel", "queued"), ("retrying", self.old, "gohighlevel", "retrying"),
+                    ("processing", self.old, "gohighlevel", "processing"), ("dead", self.old, "gohighlevel", "dead"),
+                    ("processed", self.old, "gohighlevel", "processed"),
+                    ("hubspot", self.hubspot, "hubspot", "queued"), ("live", self.new, "ghl", "queued")):
+                self.events[name] = uuid4()
+                await connection.execute(text(
+                    "INSERT INTO inbound_events (id, clinic_id, crm_type, processing_status, next_attempt_at) "
+                    "VALUES (:id, :clinic, :crm, :status, now())"),
+                    {"id": self.events[name], "clinic": clinic, "crm": crm, "status": status})
+
+    async def drop_schema(self):
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"DROP SCHEMA {self.schema} CASCADE"))
+
+    def alembic(self, step):
+        from alembic.migration import MigrationContext
+        from alembic.operations import Operations
+
+        def run(connection):
+            with Operations.context(MigrationContext.configure(connection)):
+                step()
+        return run
+
+    async def migrate(self, step):
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
+            await connection.run_sync(self.alembic(step))
+
+    async def rows(self, sql):
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
+            return (await connection.execute(text(sql))).all()
+
+    async def event_states(self):
+        names = {value: key for key, value in self.events.items()}
+        return {names[row.id]: (row.crm_type, row.processing_status, row.next_attempt_at is None,
+                                row.processed_at is not None, row.failure_reason)
+                for row in await self.rows("SELECT * FROM inbound_events")}
+
+    async def test_it_retires_the_old_open_events_renames_and_leaves_the_rest(self):
+        await self.migrate(self.migration.upgrade)
+        retired = ("ghl", "retired", True, True, self.migration.REASON)
+        self.assertEqual(await self.event_states(), {
+            "queued": retired, "retrying": retired, "processing": retired, "dead": retired,
+            "processed": ("ghl", "processed", False, False, None),  # closed already: only renamed
+            "hubspot": ("hubspot", "queued", False, False, None),  # another CRM: untouched
+            "live": ("ghl", "queued", False, False, None),  # saved under the new name: sent as usual
+        })
+        self.assertEqual(sorted(await self.rows("SELECT crm_type FROM registered_clinics")),
+                         [("ghl",), ("ghl",), ("hubspot",)])
+        self.assertEqual(sorted(await self.rows("SELECT kind, provider FROM clinic_integrations")),
+                         [("crm", "ghl"), ("crm", "ghl"), ("crm", "hubspot")] + [("practice", "opendental")] * 3)
+
+        before = await self.event_states()
+        await self.migrate(self.migration.downgrade)  # nothing reopened, nothing renamed back
+        self.assertEqual(await self.event_states(), before)
+        await self.migrate(self.migration.upgrade)  # and run again, nothing more changes
+        self.assertEqual(await self.event_states(), before)
+
+    async def test_it_waits_for_the_worker_on_the_clinic_so_a_retired_event_is_never_saved_as_retrying(self):
+        from app.infrastructure.clinic_lock import lock_key
+        self.assertEqual(self.migration.lock_key(self.old), lock_key(self.old))
+        worker = await self.engine.connect()  # the worker's turn: the clinic's lock, as clinic_sync_lock takes it
+        self.addAsyncCleanup(worker.close)
+        self.assertTrue((await worker.execute(text("SELECT pg_try_advisory_xact_lock(:key)"),
+                                              {"key": lock_key(self.old)})).scalar_one())
+        migrating = asyncio.create_task(self.migrate(self.migration.upgrade))
+        await asyncio.sleep(1)
+        self.assertFalse(migrating.done())  # it waits for the turn to end
+
+        # The worker, partway through its turn, saves the event it was on as retrying.
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
+            await connection.execute(text("UPDATE inbound_events SET processing_status = 'retrying', "
+                                          "next_attempt_at = now() WHERE id = :id"), {"id": self.events["queued"]})
+        await worker.rollback()  # its turn ends, and with it the lock
+        await asyncio.wait_for(migrating, 30)
+        self.assertEqual((await self.event_states())["queued"][:2], ("ghl", "retired"))
+
+        # Its next turn: the lock is free again.
+        self.assertTrue((await worker.execute(text("SELECT pg_try_advisory_xact_lock(:key)"),
+                                              {"key": lock_key(self.old)})).scalar_one())
+        await worker.rollback()
 
 
 if __name__ == "__main__":

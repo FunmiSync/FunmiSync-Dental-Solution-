@@ -701,6 +701,22 @@ class OurProblemTests(ClinicLineTestCase):
         self.assertEqual((await self.reload(john)).processing_status, "processed")
         self.assertIsNotNone((await self.reload(alert)).resolved_at)
 
+    async def test_a_retired_event_is_closed_and_never_sent(self):
+        # f4a100000018 retired the events older code saved under GoHighLevel's old name (owner, 2026-12-10).
+        old = await self.event("John", "Ade", "09:00", appointment="john")
+        old.processing_status = line.RETIRED
+        await self.db.commit()
+        await self.run_line()
+        self.assertEqual((await self.reload(old)).processing_status, "retired")
+        self.assertEqual(self.od.creates, [])
+        from app.services import crm_appointment_service
+        self.assertEqual(set(crm_appointment_service._CLOSED), set(line.DONE))  # closed in both places
+
+        later = await self.event("John", "Ade", "11:00", appointment="john")  # not held behind it
+        await self.run_line()
+        self.assertEqual((await self.reload(later)).processing_status, "processed")
+        self.assertEqual([a["AptDateTime"][11:16] for a in self.od.creates], ["11:00"])
+
     async def test_a_quick_retry_waits_one_minute_first(self):
         john = await self.event("John", "Ade", "09:00")
         self.od.break_last_names.add("Ade")
@@ -1588,9 +1604,9 @@ class AlertEmailTests(ClinicLineTestCase):
         module, name = line_queue.ACCOUNT_EMAIL_JOB.rsplit(".", 1)
         self.assertEqual(module, worker.__name__)
         self.assertIs(getattr(worker, name), worker.account_emails_job)
-        from app.infrastructure.workers.__main__ import QUEUES
-        # Sign-up codes first (a person waits at the screen), then clinic lines, then alert emails.
-        self.assertEqual(QUEUES, ["account_emails", "appointments", "alert_emails"])
+        from app.infrastructure.workers.__main__ import ROLES
+        # Emails apart from the clinics' work (owner, 2026-12-10); sign-up codes first, then alert emails.
+        self.assertEqual(ROLES, {"emails": ["account_emails", "alert_emails"], "clinics": ["appointments"]})
 
 
 class NoteTests(ClinicLineTestCase):
@@ -2340,24 +2356,17 @@ class RecoverySweepTests(ClinicLineTestCase):
         # Codex review, 2026-12-09: in a fixed order, a queue that never empties starved the rest.
         from app.infrastructure.workers import __main__ as start
         from app.infrastructure.workers.line_worker import LineWorker
-        worker = LineWorker(start.QUEUES, connection=appointments_queue.connection, prepare_for_work=False)
-        waiting = {"account_emails": 100, "appointments": 3, "alert_emails": 3}  # a flood of sign-ups
+        emails = start.ROLES["emails"]
+        worker = LineWorker(emails, connection=appointments_queue.connection, prepare_for_work=False)
+        waiting = {"account_emails": 100, "alert_emails": 2}  # a flood of sign-ups
         served = []
-        for _ in range(7):  # as RQ does: the first queue in the worker's order with a job, then reorder
+        for _ in range(5):  # as RQ does: the first queue in the worker's order with a job, then reorder
             queue = next(queue for queue in worker._ordered_queues if waiting[queue.name])
             waiting[queue.name] -= 1
             served.append(queue.name)
             worker.reorder_queues(reference_queue=queue)
-        self.assertEqual(served, start.QUEUES * 2 + ["account_emails"])
-        self.assertEqual(waiting, {"account_emails": 97, "appointments": 1, "alert_emails": 1})
-
-    async def test_one_command_starts_the_worker_with_the_scheduler(self):
-        from app.infrastructure.workers import __main__ as start
-        with patch.object(start, "LineWorker") as line_worker:
-            start.main()
-        # Sign-up codes first (a person waits for them), then clinic lines, then alert emails; then they take turns.
-        self.assertEqual(line_worker.call_args.args, (["account_emails", "appointments", "alert_emails"],))
-        line_worker.return_value.work.assert_called_once_with(with_scheduler=True)
+        self.assertEqual(served, emails * 2 + ["account_emails"])
+        self.assertEqual(waiting, {"account_emails": 97, "alert_emails": 0})
 
 
 class ReadinessTests(unittest.IsolatedAsyncioTestCase):

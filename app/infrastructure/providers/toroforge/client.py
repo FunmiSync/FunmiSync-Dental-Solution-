@@ -254,10 +254,11 @@ class ToroForgeClient:
             *,
             method: str,
             path: str,
-            json_body: dict[str, Any],
+            json_body: dict[str, Any] | None,
             headers: dict[str, str] | None = None,
             base_url: str | None = None
     ) -> dict[str, Any]:
+        """json_body None: no body (a GET)."""
         if self.breaker is not None and not self.breaker.allow_request():
             raise ToroForgeNotReachedError(
             "ToroForge circuit breaker is open. Upstream is temporarily unavailable."
