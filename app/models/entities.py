@@ -7,6 +7,7 @@ from sqlalchemy import Index, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.dialects.postgresql import JSON, UUID
 from typing import Any, Optional
+from app.domain.wallet_address import new_address
 from app.infrastructure.database import Base
 from datetime import datetime
 import uuid
@@ -83,12 +84,6 @@ class WalletAuthorizationStatus(str, enum.Enum):
     REVOKED = "revoked"
     FAILED = "failed"
 
-
-
-class WalletCreationRequestStatus(str, enum.Enum):
-    IN_PROGRESS = "in_progress"
-    SUCCEEDED = "succeeded"
-    FAILED = "failed"
 
 
 class PaymentProvider(str, enum.Enum):
@@ -850,26 +845,20 @@ class Wallet(Base, Autoid):
 
     wallet_type: Mapped[WalletType] = mapped_column(Enum(WalletType, name="wallet_type_enum"), nullable= False, index= True)
 
-    status: Mapped[WalletStatus] =mapped_column(Enum(WalletStatus, name= "wallet_status_enum"), nullable = False , default= WalletStatus.PENDING, server_default= WalletStatus.PENDING.name, index= True)
+    status: Mapped[WalletStatus] =mapped_column(Enum(WalletStatus, name= "wallet_status_enum"), nullable = False , default= WalletStatus.ACTIVE, server_default= WalletStatus.ACTIVE.name, index= True)
 
-    
-    external_wallet_username: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True)
-    
-    external_wallet_password_encrypted: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # A balance in FumiSync's ledger, not a ToroForge wallet (owner, 2026-12-10): no password, no
+    # KYC. Its address (FSW-XXXX-XXXX-XXXX, domain.wallet_address) is FumiSync's own and unique
+    # (uq_wallet_address): a transfer goes to it. Its name need not be unique.
+    name: Mapped[str] = mapped_column(String, nullable=False)
 
-    external_wallet_address: Mapped[Optional[str]] = mapped_column(String, nullable= True, index= True) 
+    address: Mapped[str] = mapped_column(String(18), nullable=False, default=new_address)
 
     currency: Mapped[str] = mapped_column(String, nullable=False, default= "USD", server_default="USD")
 
     cached_balance_minor: Mapped[int] = mapped_column(BigInteger, nullable= False, default= 0, server_default= "0")
 
     auto_debit_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default= False, server_default= "false", index= True)
-
-    last_balance_sync_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable= True)
-
-    kyc_verified: Mapped[bool] = mapped_column(Boolean, nullable= False, index= True, server_default="false")
-
-    failure_reason: Mapped[Optional[str]] = mapped_column(String, nullable= True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone= True), nullable= False, server_default=func.now())
 
@@ -880,6 +869,7 @@ class Wallet(Base, Autoid):
         Index("uq_wallet_dso_treasury", "dso_id", unique=True,
               postgresql_where=text("wallet_type = 'DSO_TREASURY'")),
         UniqueConstraint("clinic_id", "wallet_type", name= "uq_wallet_clinic_type"),
+        Index("uq_wallet_address", "address", unique=True),
         Index("ix_walletss_dso_clinic_parent", "dso_id", "clinic_id", "parent_wallet_id")
     )
 
@@ -903,83 +893,6 @@ class ExternalOperation(Base, Autoid):
     __table_args__ = (
         Index("uq_external_operation_active_resource", "resource_id", "action", unique=True,
               postgresql_where=text("state IN ('in_flight', 'uncertain', 'succeeded')")),
-    )
-
-
-class WalletCreationRequest(Base, Autoid):
-    __tablename__ = "wallet_creation_requests"
-
-    idempotency_key: Mapped[str] = mapped_column(String, nullable=False, unique=True, index=True)
-
-    scope_type: Mapped[ScopeType] = mapped_column(
-        Enum(ScopeType, name="wallet_creation_scope_type_enum"),
-        nullable=False,
-        index=True,
-    )
-
-    clinic_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("registered_clinics.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
-
-    dso_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("Dsos.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
-
-    wallet_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("wallets.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
-
-    wallet_type: Mapped[WalletType] = mapped_column(
-        Enum(WalletType, name="wallet_creation_wallet_type_enum"),
-        nullable=False,
-        index=True,
-    )
-
-    username: Mapped[str] = mapped_column(String, nullable=False)
-
-    initiated_by_user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="SET NULL"),
-        nullable=True,
-        index=True,
-    )
-
-    status: Mapped[WalletCreationRequestStatus] = mapped_column(
-        Enum(WalletCreationRequestStatus, name="wallet_creation_request_status_enum"),
-        nullable=False,
-        default=WalletCreationRequestStatus.IN_PROGRESS,
-        server_default=WalletCreationRequestStatus.IN_PROGRESS.name,
-        index=True,
-    )
-
-    failure_reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-    )
-
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.now(),
-        onupdate=func.now(),
-    )
-
-    __table_args__ = (
-        Index("ix_wallet_creation_requests_scope_status", "scope_type", "status"),
-        Index("ix_wallet_creation_requests_clinic_status", "clinic_id", "status"),
-        Index("ix_wallet_creation_requests_dso_status", "dso_id", "status"),
     )
 
 
@@ -1176,21 +1089,13 @@ class WalletTransfer(Base, Autoid):
 
     status: Mapped[WalletTransferStatus] = mapped_column(Enum(WalletTransferStatus, name="wallet_transfer_status_enum"), nullable=False, default=WalletTransferStatus.PENDING, server_default=WalletTransferStatus.PENDING.name, index=True)
 
-    external_transaction_id: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True)
-
+    # A move in FumiSync's ledger (owner, 2026-12-10; billing.wallet_transfer_service): completed
+    # when it is saved. Older rows may be pending or failed, from when it went through ToroForge.
     idempotency_key: Mapped[str] = mapped_column(String, nullable=False, unique=True, index=True)
 
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
-    failure_reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
-
-    # A transfer ToroForge never answered (owner, 2026-12-09): when the worker next asks ToroForge
-    # whether the money moved, and when our team (and the DSO) were told it needs a person
-    # (services.billing.transfer_confirmation). Empty for a transfer ToroForge answered.
-    next_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
-    person_told_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 

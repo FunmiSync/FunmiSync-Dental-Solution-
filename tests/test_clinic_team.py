@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from local_database import close_local_session, local_session
+from app.domain.wallet_address import new_address
 from app.infrastructure.providers.toroforge.exceptions import ToroForgeValidationError
 from app.controllers.errors import status_code_for
 from app.controllers.workspaces import team_members as team_routes
@@ -31,10 +32,9 @@ from app.models.entities import (
 )
 from app.schemas.api import change_team_member_role_request
 from app.security import rbac, wallet_access
-from app.security.encryption import encrypt_secret
 from app.infrastructure import line_queue
 from app.services import alert_emails, notification_service, sync_alerts
-from app.services.billing.wallet_transfer_service import ToroForgeWalletTransferService
+from app.services.billing.wallet_transfer_service import WalletTransferService
 from app.services import billing_service
 from app.services.errors import NotFound, ServiceError
 from clinic_rows import connections
@@ -191,7 +191,8 @@ class WhoHandlesClinicMoneyTests(ClinicTeamTestCase):
     DSO's own clinics. Nobody funds a DSO clinic's wallet directly; a stand-alone clinic funds its own."""
 
     async def wallet(self, clinic):
-        wallet = Wallet(id=uuid4(), clinic_id=clinic.id, dso_id=clinic.dso_id, wallet_type=WalletType.CLINIC)
+        wallet = Wallet(id=uuid4(), clinic_id=clinic.id, dso_id=clinic.dso_id, wallet_type=WalletType.CLINIC,
+                        name=clinic.clinic_name)
         self.db.add(wallet)
         await self.db.commit()
         return wallet
@@ -213,7 +214,7 @@ class WhoHandlesClinicMoneyTests(ClinicTeamTestCase):
         self.assertEqual(refused.exception.detail, "Clinics under a DSO receive funds by transfer from the DSO")
 
     async def test_the_dso_funds_its_own_wallet(self):
-        treasury = Wallet(id=uuid4(), dso_id=self.dso.id, wallet_type=WalletType.DSO_TREASURY)
+        treasury = Wallet(id=uuid4(), dso_id=self.dso.id, wallet_type=WalletType.DSO_TREASURY, name="Treasury")
         self.db.add(treasury)
         await self.db.commit()
         self.assertEqual([await self.funds(user, treasury) for user in (self.tola, self.kemi)], [True, False])
@@ -228,14 +229,12 @@ class WhoHandlesClinicMoneyTests(ClinicTeamTestCase):
         await rbac.require_dso_manage(self.db, self.tola.id, self.dso.id)
 
     async def test_the_dso_disburses_only_to_its_own_clinics(self):
-        client = AsyncMock()
-        service = ToroForgeWalletTransferService(self.db, client)
+        service = WalletTransferService(self.db)
         for clinic in (self.lagoon, await self.clinic("Elsewhere", owner=self.femi, dso=await self.other_dso())):
             with self.assertRaisesRegex(ToroForgeValidationError, "does not belong to this DSO"):
                 await service.transfer_from_dso_to_clinic(
-                    dso_id=self.dso.id, clinic_id=clinic.id, amount="10.00", currency="USD",
+                    dso_id=self.dso.id, clinic_id=clinic.id, to_address=new_address(), amount="10.00", currency="USD",
                     idempotency_key=f"pay-{clinic.clinic_name}", initiated_by_user_id=self.tola.id)
-        self.assertEqual(client.mock_calls, [])  # refused before ToroForge is asked anything
 
     async def other_dso(self):
         dso = Dso(id=uuid4(), name="Other Group", user_id=self.femi.id)
@@ -653,10 +652,10 @@ class WhoseActivityAWalletPageShowsTests(ClinicTeamTestCase):
     """Owner, 2026-12-09: the DSO's page shows the treasury's own activity, each clinic's page its own."""
 
     async def test_a_transfer_shows_once_on_each_side(self):
-        treasury = Wallet(id=uuid4(), dso_id=self.dso.id, wallet_type=WalletType.DSO_TREASURY,
+        treasury = Wallet(id=uuid4(), dso_id=self.dso.id, wallet_type=WalletType.DSO_TREASURY, name="Treasury",
                           cached_balance_minor=1_234_050)
         harbour = Wallet(id=uuid4(), dso_id=self.dso.id, clinic_id=self.harbour.id, wallet_type=WalletType.CLINIC,
-                         cached_balance_minor=92_400)
+                         name="Harbour", cached_balance_minor=92_400)
         self.db.add_all([treasury, harbour])
         await self.db.commit()
         now = datetime.now(timezone.utc)

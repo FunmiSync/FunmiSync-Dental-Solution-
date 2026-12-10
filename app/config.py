@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     toroforge_deployer_url: str = Field(...)
     toroforge_admin: str = Field(...)
     toroforge_adminpwd: str = Field(...)
+    # Where every card top-up is paid: FumiSync's own project wallet at ToroForge (owner,
+    # 2026-12-10). Customers' wallets are balances in FumiSync's ledger, not ToroForge wallets.
+    # Empty means the admin address above, which is that wallet.
+    toroforge_project_address: str = ""
     cors_origins: list[str] = ['https://www.fumisync.com']
     # Every FumiSync email goes through one provider's SMTP server (Resend, SendGrid, Gmail...),
     # sent by the worker only (services.account_emails, services.alert_emails), never the API.

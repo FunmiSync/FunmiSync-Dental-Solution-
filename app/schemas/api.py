@@ -1,14 +1,13 @@
-from pydantic import BaseModel, EmailStr, ConfigDict, StringConstraints, Field, model_validator
+from pydantic import BaseModel, EmailStr, ConfigDict, Field, model_validator
 from datetime import date, time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import re
 from datetime import datetime
 from typing import Optional, Literal
-from typing import Literal, Annotated, List, Dict,Any
+from typing import Literal, List, Dict,Any
 from uuid import UUID
 
 
-Datestr = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 
 def _username(value):
     """A DSO's or clinic's name."""
@@ -502,17 +501,20 @@ class change_team_member_role_request(BaseModel):
 
 ######Wallet creation 
 class toroforge_wallet_create_request(BaseModel):
-    username: str = Field(min_length=1, max_length=128)
+    """The wallet's name: shown on its pages, and need not be unique (its address is)."""
+    name: str = Field(min_length=1, max_length=200)
 
 
 class toroforge_wallet_create_response(BaseModel):
+    """A balance in FumiSync's ledger (owner, 2026-12-10), with FumiSync's own address; no password or KYC."""
     wallet_id: UUID
     scope_type: Literal["clinic", "dso"]
     clinic_id: Optional[UUID] = None
     dso_id: Optional[UUID] = None
-    external_wallet_address: str
-    external_wallet_username: str
-    # No password: the wallets are custodial (see app/services/billing/kyc_service.py).
+    name: str
+    address: str
+    status: str
+    currency: str
 
 
 class toroforge_wallet_funding_initialize_request(BaseModel):
@@ -569,38 +571,16 @@ class toroforge_wallet_deposit_verify_response(BaseModel):
     provider_response: Dict[str, Any]
 
 
-class toroforge_kyc_submit_request(BaseModel):
-    first_name: str = Field(min_length=1, max_length=100)
-    middle_name: Optional[str] = Field(default=None, max_length=100)
-    last_name: str = Field(min_length=1, max_length=100)
-    bvn: str = Field(min_length=1, max_length=32)
-    currency: str = Field(min_length=1, max_length=16)
-    phone_number: str = Field(min_length=1, max_length=32)
-    dob: Datestr
-    address: str = Field(min_length=1, max_length=255)
+class toroforge_wallet_funding_cancel_response(BaseModel):
+    """What came of cancelling a top-up from ToroForge's checkout page (owner, 2026-12-10).
 
-
-class toroforge_kyc_submit_response(BaseModel):
-    wallet_id: UUID
-    result: bool
-    message: Optional[str] = None
-    provider_response: Dict[str, Any]
-
-
-class toroforge_wallet_kyc_status_response(BaseModel):
-    wallet_id: UUID
-    verified: bool
-    provider: Optional[str] = None
-
-
-###### Wwallet kyc 
-class toroforge_kyc_link_response(BaseModel):
-    wallet_id: UUID
-    external_wallet_address: str
-    kyc_url: str
-
-
-
+    outcome "cancelled": closed, no money taken (now, or before: cancelled, expired or failed).
+    "added": ToroForge already had the payment, so it went into the wallet instead. "pending":
+    ToroForge may have it (paid but not yet in the wallet, or a record FumiSync must check), so it
+    was not cancelled; FumiSync keeps checking it and closes it within the hour if no money came."""
+    payment_transaction_id: UUID
+    outcome: Literal["cancelled", "added", "pending"]
+    message: str
 
 
 ######## wallet reading##########
@@ -616,10 +596,9 @@ class toroforge_wallet_read_item_out(BaseModel):
     available_balance_minor: int 
     available_balance: Optional[str] = None
     available_balance_display: Optional[str] = None
-    external_wallet_username: Optional[str] = None
-    external_wallet_address: Optional[str] = None
+    name: str
+    address: str  # FSW-XXXX-XXXX-XXXX: what a transfer to this wallet goes to
     auto_debit_enabled: bool 
-    last_balance_sync_at: Optional[datetime] = None 
 
 
 
@@ -668,13 +647,10 @@ class toroforge_dso_billing_out(BaseModel):
     generated_at: Optional[datetime] = None
     dso_id: UUID
     treasury_wallet: Optional[toroforge_wallet_read_item_out] = None
-    # What the treasury can send now: its balance less what transfers still being confirmed with
-    # ToroForge set aside (owner, 2026-12-09); confirming_* is that amount, 0 when there is none.
+    # What the treasury can send now: its balance (a transfer is done the moment it is saved).
     available_balance_minor: int = 0
     available_balance: Optional[str] = None
     available_balance_display: Optional[str] = None
-    confirming_minor: int = 0
-    confirming_display: Optional[str] = None
     clinic_wallet_count: int = 0
     clinic_wallets: List[toroforge_wallet_read_item_out] = Field(default_factory=list)
     wallet_inflow_this_month_minor: int = 0
@@ -719,6 +695,8 @@ class toroforge_clinic_billing_out(BaseModel):
 
 ##### wallet transfers
 class toroforge_wallet_transfer_request(BaseModel):
+    """to_address: the clinic's wallet address (FSW-XXXX-XXXX-XXXX); it must be that clinic's wallet."""
+    to_address: str = Field(min_length=1, max_length=64)
     amount: str = Field(min_length=1, max_length=32)
     currency: str = Field(min_length=1, max_length=16)
 
@@ -733,14 +711,9 @@ class toroforge_wallet_transfer_response(BaseModel):
     status: str
     amount_minor: int
     currency: str
-    external_transaction_id: Optional[str] = None
     sender_new_cached_balance_minor: Optional[int] = None
     receiver_new_cached_balance_minor: Optional[int] = None
-    provider_response: Optional[Dict[str, Any]] = None
-    reused: bool = False
-    # status "pending": ToroForge has not confirmed it yet (HTTP 202); message says so in words for
-    # the DSO. The worker finds out and tells the DSO's team (owner, 2026-12-09).
-    message: Optional[str] = None
+    reused: bool = False  # the same Idempotency-Key again: the transfer already made, not a new one
 
 
 
@@ -760,9 +733,9 @@ class notification_out(BaseModel):
     kind "clinic_switched_on": the clinic's DSO switched it back on (same people, same links as
     clinic_switched_off). message says who, what happens to its appointments, and that what the
     CRM sent while it was off must be saved again there; never resolved.
-    kind "transfer_update": to the DSO's team, about a transfer to this clinic ToroForge did not
-    confirm at once: arrived, not sent (send it again), still being checked by our team, or arrived
-    after it was marked not sent. message says which; never resolved.
+    kind "transfer_update": older notices only (until 2026-12-10, when a transfer went through
+    ToroForge): to the DSO's team, about a transfer ToroForge did not confirm at once. A transfer
+    is now done the moment it is saved, so no new ones are written; never resolved.
     kind "wallet_topped_up": money came into a wallet the reader can see: someone else topped it up
     (the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent
     it ("Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet."). message says which wallet, how

@@ -1,6 +1,5 @@
 """Billing safety regressions; all provider and database boundaries are fake."""
 import unittest
-from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,14 +13,10 @@ from app.infrastructure.providers.toroforge.exceptions import ToroForgeValidatio
 from app.services.audit_logs import FUMISYNC
 from app.services.billing.funding_service import ToroForgeFundingService
 from app.services.external_operations import ExternalOperations, ReconciliationRequired, DefinitiveRejection
-from app.services.billing.wallet_transfer_service import CONFIRMING, TransferStillConfirming
-from app.models.entities import ExternalOperation, Wallet, WalletType, WalletStatus, RegisteredClinics, WalletTransfer, WalletTransferStatus
-from app.models.entities import ScopeType, WalletCreationRequest
-from app.security.encryption import encrypt_secret, decode_json_secret
+from app.models.entities import ExternalOperation, Wallet, WalletType, WalletStatus
+from app.security.encryption import decode_json_secret
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
 from local_database import close_local_session, fake_async_session, local_session
-from clinic_rows import connections
 
 _guard = None
 def setUpModule():
@@ -29,6 +24,17 @@ def setUpModule():
     _guard = guarded_local_services();_guard.__enter__()
 def tearDownModule():
     _guard.__exit__(None,None,None)
+
+
+# FumiSync's project wallet at ToroForge: every top-up is paid into it (owner, 2026-12-10).
+PROJECT = "0xproject"
+
+
+def paid_record(txid="TX1", amount=10, **changes):
+    """ToroForge's record of a top-up paid into the project wallet, as its lookup shows it: every
+    sign of payment above zero and the chain transaction that minted the money (toroforge_records.paid)."""
+    return {"TX_ID": txid, "TX_Currency": "usd", "TX_Address": PROJECT, "TX_AmountToken": amount,
+            "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, "ChainTXID": f"0xchain{txid}", **changes}
 
 
 class MoneySafetyTests(unittest.TestCase):
@@ -55,36 +61,49 @@ class FundingSafetyTests(unittest.IsolatedAsyncioTestCase):
         self.provider = MagicMock()
         self.provider.initialize_payment = AsyncMock()
         self.service = ToroForgeFundingService(self.db, self.provider)
-        self.payment = SimpleNamespace(currency="USD", amount_minor=10000, fee_minor=0, external_payment_id="TX1")
-        self.wallet = SimpleNamespace(id=uuid4(), external_wallet_address="0xabc", currency="USD")
+        self.payment = self.started_with({"paid_to": "0xabc"})
+
+    def started_with(self, details):
+        """A $100.00 top-up, no fee, that ToroForge started as TX1; details as saved at its start."""
+        return SimpleNamespace(currency="USD", amount_minor=10000, fee_minor=0, external_payment_id="TX1", details=details)
+
+    def matches(self, record, payment=None):
+        return self.service.find_matching_fiat_transaction(records=[record], payment=payment or self.payment, txid="TX1")
 
     async def test_currency_mismatch_is_rejected_before_provider(self):
-        self.db.scalar.return_value = SimpleNamespace(
-            id=self.wallet.id, currency="USD", status=__import__('app.models.entities',fromlist=['WalletStatus']).WalletStatus.ACTIVE,
-            external_wallet_address="0xabc", kyc_verified=True)
+        self.db.scalar.return_value = SimpleNamespace(id=uuid4(), currency="USD", status=WalletStatus.ACTIVE)
         with self.assertRaises(ToroForgeValidationError):
-            await self.service.initialize_wallet_funding(wallet_id=self.wallet.id, request_id="one", amount="100",
+            await self.service.initialize_wallet_funding(wallet_id=uuid4(), request_id="one", amount="100",
                 currency="NGN", payment_type="card", success_url="https://example.com/ok", cancel_url="https://example.com/no",
                 started_by=FUMISYNC)
         self.provider.initialize_payment.assert_not_awaited()
 
     async def test_incomplete_or_mismatched_record_never_matches(self):
-        # TX_AmountToken is what goes into the wallet; TX_Amount is the card charge in cents (toroforge_records).
+        # TX_AmountToken is what the top-up pays in; TX_Amount is the card charge in cents (toroforge_records).
         record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xabc", "TX_AmountToken":"100"}
         for bad in (None, record | {"TX_AmountToken":None}, record | {"TX_ID":"TX2"},
                     record | {"TX_Address":"0xother"}, record | {"TX_Currency":"NGN"}, record | {"TX_AmountToken":"101"},
                     {k: v for k, v in record.items() if k != "TX_AmountToken"} | {"TX_Amount":"100"}):
-            self.assertIsNone(self.service.find_matching_fiat_transaction(records=[bad],payment=self.payment,
-                              wallet=self.wallet,txid="TX1"))
+            self.assertIsNone(self.matches(bad))
 
     async def test_matching_deposit_needs_no_extra_status_field(self):
         record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xabc", "TX_AmountToken":"100"}
-        self.assertEqual(self.service.find_matching_fiat_transaction(records=[record],payment=self.payment,
-                         wallet=self.wallet,txid="TX1"),record)
+        self.assertEqual(self.matches(record), record)
         for key in record:
             bad = record.copy(); bad.pop(key)
-            self.assertIsNone(self.service.find_matching_fiat_transaction(records=[bad],payment=self.payment,
-                              wallet=self.wallet,txid="TX1"))
+            self.assertIsNone(self.matches(bad))
+
+    async def test_a_record_must_be_paid_into_the_address_the_top_up_was_started_with(self):
+        # Since 2026-12-10 that is FumiSync's project wallet ("paid_to"); a top-up started before
+        # was paid into the customer's own ToroForge wallet ("wallet_address").
+        record = {"TX_ID":"TX1", "TX_Currency":"usd", "TX_Address":"0xProject", "TX_AmountToken":"100"}
+        for details, found in (({"paid_to": "0xproject"}, True), ({"wallet_address": "0xPROJECT"}, True),
+                               ({"paid_to": "0xother", "wallet_address": "0xproject"}, False),
+                               ({"paid_to": "0xother"}, False), ({}, False)):
+            with self.subTest(details=details):
+                self.assertEqual(self.matches(record, self.started_with(details)), record if found else None)
+        # No address saved at the start: nothing matches, not even a record with no address either.
+        self.assertIsNone(self.matches(record | {"TX_Address": ""}, self.started_with({})))
 
 
 class ExternalOperationTests(unittest.IsolatedAsyncioTestCase):
@@ -214,7 +233,7 @@ class ToroForgeNeverSentTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.client.aclose)
 
     async def write(self):
-        return await self.client.call_write(method="POST", path="/keystore", op="createkey", params=[])
+        return await self.client.call_write(method="POST", path="/api/payment/toro/", op="paymentinitialize", params=[])
 
     async def test_only_failures_before_sending_are_marked_not_sent(self):
         import httpx
@@ -242,358 +261,19 @@ class ToroForgeNeverSentTests(unittest.IsolatedAsyncioTestCase):
                 await self.write()
         request.assert_not_awaited()
 
-    async def test_a_name_toroforge_refuses_is_a_definite_no(self):
-        from app.infrastructure.providers.toroforge.tns_client import ToroForgeTNSClient
-        tns = ToroForgeTNSClient(SimpleNamespace(call_write=AsyncMock(return_value={"result": False})))
-        with self.assertRaisesRegex(DefinitiveRejection, "refused to register the name clinic1"):
-            await tns.set_name(address="0xabc", password="pwd", username="clinic1")
-        tns.client.call_write.return_value = {}  # no clear answer: not a refusal
-        with self.assertRaises(ToroForgeValidationError) as raised:
-            await tns.set_name(address="0xabc", password="pwd", username="clinic1")
-        self.assertNotIsInstance(raised.exception, DefinitiveRejection)
-
-    async def test_a_top_up_is_minted_into_the_wallet_not_fronted_by_ours(self):
-        # exchange 72: ToroForge mints the top-up into the customer's wallet (owner, 2026-12-10).
+    async def test_a_top_up_is_minted_and_carries_no_commission_rate(self):
+        # exchange 72: ToroForge mints the top-up into the address it is paid to, FumiSync's project
+        # wallet. Our fee is part of the amount asked for (owner, 2026-12-10), so the commission rate is 0.
         from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
         payments = ToroForgePaymentClient(SimpleNamespace(
             config=SimpleNamespace(payment_url="https://pay.example"),
             call_write=AsyncMock(return_value={"result": True, "data": [{"TX_ID": "TX1"}]})))
         await payments.initialize_payment(
-            admin="a", adminpwd="p", currency="USD", token="USD", address="0xabc", amount="10",
-            success_url="https://ok", cancel_url="https://no", payment_type="card", commission_rate="0.003")
+            admin="a", adminpwd="p", currency="USD", token="USD", address=PROJECT, amount="10.03",
+            success_url="https://ok", cancel_url="https://no", payment_type="card")
         sent = {p["name"]: p["value"] for p in payments.client.call_write.await_args.kwargs["params"]}
-        self.assertEqual(sent["exchange"], "72")
-        self.assertEqual(sent["commissionrate"], "0.003")
-
-
-    async def test_the_treasury_balance_is_read_as_toroforge_gives_it_or_refused(self):
-        # Portal API v1.1, 6.2 getbalance. A balance we cannot read is never taken as zero: the
-        # automatic check then leaves the transfer for a person.
-        from app.infrastructure.providers.toroforge.wallet_transfer_client import ToroForgeWalletTransferClient
-        transfers = ToroForgeWalletTransferClient(SimpleNamespace(call_read=AsyncMock(
-            return_value={"result": True, "balance": "128.40", "message": ""})))
-        self.assertEqual(await transfers.get_dollar_balance(address=" 0xabc "), "128.40")
-        transfers.client.call_read.assert_awaited_once_with(
-            method="POST", path="/currency/dollar", op="getbalance", params=[{"name": "addr", "value": "0xabc"}])
-        for answer in ({"result": False, "balance": "0"}, {"result": True}, {"result": True, "balance": ""}, ["0"]):
-            with self.subTest(answer=answer):
-                transfers.client.call_read.return_value = answer
-                with self.assertRaisesRegex(ToroForgeValidationError, "balance query failed"):
-                    await transfers.get_dollar_balance(address="0xabc")
-        with self.assertRaisesRegex(ToroForgeValidationError, "address is required"):
-            await transfers.get_dollar_balance(address="  ")
-
-class DurableTransferTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.db, self.engine = await local_session()
-        self.dso_id, self.clinic_id = uuid4(), uuid4()
-        self.db.add(RegisteredClinics(id=self.clinic_id, crm_type="ghl", clinic_name="Test",clinic_number=1,
-            clinic_timezone="UTC", integrations=connections(), owner_id=uuid4(),dso_id=self.dso_id))
-        self.sender = Wallet(id=uuid4(),dso_id=self.dso_id,wallet_type=WalletType.DSO_TREASURY,status=WalletStatus.ACTIVE,
-            currency="USD",cached_balance_minor=10000,external_wallet_address="0xsender",external_wallet_password_encrypted=encrypt_secret("password"))
-        self.receiver = Wallet(id=uuid4(),clinic_id=self.clinic_id,dso_id=self.dso_id,wallet_type=WalletType.CLINIC,
-            status=WalletStatus.ACTIVE,currency="USD",cached_balance_minor=0,external_wallet_address="0xreceiver")
-        self.db.add_all([self.sender,self.receiver]); await self.db.commit()
-        self.client = SimpleNamespace(make_inter_wallet_transfer=AsyncMock(return_value={"result":True,"data":[{"TX_ID":"TRANSFER1"}]}))
-        from app.services.billing.wallet_transfer_service import ToroForgeWalletTransferService
-        self.service = ToroForgeWalletTransferService(self.db,self.client)
-        self.cache = patch("app.services.billing.wallet_transfer_service.invalidate_billing_scope");self.cache.start()
-        self.ring = patch("app.infrastructure.line_queue.ring_transfer_check", AsyncMock()); self.ringer = self.ring.start()
-
-    async def asyncTearDown(self):
-        self.cache.stop();self.ring.stop();await close_local_session(self.db,self.engine)
-
-    async def send(self,key="one",amount="25",clinic_id=None):
-        return await self.service.transfer_from_dso_to_clinic(dso_id=self.dso_id,clinic_id=clinic_id or self.clinic_id,amount=amount,
-            currency="USD",idempotency_key=key,initiated_by_user_id=uuid4())
-
-    async def second_clinic(self):
-        clinic_id = uuid4()
-        self.db.add(RegisteredClinics(id=clinic_id, crm_type="ghl", clinic_name="Second", clinic_number=2,
-            clinic_timezone="UTC", integrations=connections(), owner_id=uuid4(), dso_id=self.dso_id))
-        self.db.add(Wallet(id=uuid4(), clinic_id=clinic_id, dso_id=self.dso_id, wallet_type=WalletType.CLINIC,
-            status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0, external_wallet_address="0xsecond"))
-        await self.db.commit()
-        return clinic_id
-
-    def answers(self, txid):
-        self.client.make_inter_wallet_transfer.side_effect = None
-        self.client.make_inter_wallet_transfer.return_value = {"result": True, "data": [{"TX_ID": txid}]}
-
-    async def test_a_transfer_that_never_left_is_failed_and_the_next_one_goes(self):
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeNotReachedError
-        self.client.make_inter_wallet_transfer.side_effect = ToroForgeNotReachedError("circuit breaker is open")
-        with self.assertRaises(ToroForgeNotReachedError):
-            await self.send()
-        transfer = (await self.db.scalars(select(WalletTransfer).execution_options(populate_existing=True))).one()
-        self.assertEqual((transfer.status, transfer.failure_reason),
-                         (WalletTransferStatus.FAILED, "ToroForge could not be reached; nothing was sent"))
-        self.client.make_inter_wallet_transfer.side_effect = None
-        self.assertEqual((await self.send(key="two"))["status"], "completed")  # not blocked as pending
-
-    async def test_confirmed_transfer_posts_once_and_mismatch_is_rejected(self):
-        result = await self.send()
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(self.sender.cached_balance_minor,7500)
-        self.assertEqual(self.receiver.cached_balance_minor,2500)
-        self.assertTrue((await self.send())["reused"])
-        with self.assertRaises(ToroForgeValidationError): await self.send(amount="30")
-        self.client.make_inter_wallet_transfer.assert_awaited_once()
-
-    async def test_a_transfer_toroforge_never_answers_is_confirming_and_holds_only_its_amount(self):
-        # Owner, 2026-12-09: ToroForge's silence is not an error for the DSO. The transfer stays
-        # pending, holding its 25.00; it is never sent again; the worker's first look is booked.
-        self.client.make_inter_wallet_transfer.side_effect = TimeoutError("unknown")
-        result = await self.send()
-        self.assertEqual((result["status"], result["message"]), ("pending", CONFIRMING))
-        transfer = (await self.db.scalars(select(WalletTransfer))).one()
-        self.assertEqual(transfer.status,WalletTransferStatus.PENDING)
-        self.assertIsNotNone(transfer.next_check_at)
-        self.ringer.assert_awaited_once_with(transfer.id, at=transfer.next_check_at)
-        again = await self.send()  # the same request again: the same answer, nothing sent
-        self.assertEqual((again["status"], again["reused"], again["message"]), ("pending", True, CONFIRMING))
-        # Another to the same clinic waits: on Toronet two alike could not be told apart.
-        with self.assertRaisesRegex(TransferStillConfirming, "25.00 USD to Test is still being confirmed"):
-            await self.send(key="different")
-        self.client.make_inter_wallet_transfer.assert_awaited_once()
-
-        # The other clinics are not blocked: they get what the treasury has left.
-        second = await self.second_clinic()
-        self.answers("TRANSFER2")
-        self.assertEqual((await self.send(key="other", amount="50", clinic_id=second))["status"], "completed")
-        await self.db.refresh(self.sender)
-        self.assertEqual(self.sender.cached_balance_minor, 5000)  # 25.00 is still only held, not taken
-        with self.assertRaisesRegex(ToroForgeValidationError, "25.00 USD available; 25.00 USD is set aside"):
-            await self.send(key="too much", amount="30", clinic_id=second)
-
-    async def test_the_treasury_page_shows_what_is_set_aside_and_what_can_be_sent(self):
-        from app.services import billing_service
-        self.client.make_inter_wallet_transfer.side_effect = TimeoutError("unknown")
-        await self.send()
-        page = await billing_service._build_dso_billing_command_center(self.db, dso_id=self.dso_id)
-        self.assertEqual((page.available_balance_minor, page.confirming_minor, page.confirming_display),
-                         (7500, 2500, "$25"))
-        transfer = (await self.db.scalars(select(WalletTransfer))).one()
-        transfer.status = WalletTransferStatus.FAILED  # settled as not sent: nothing set aside any more
-        await self.db.commit()
-        page = await billing_service._build_dso_billing_command_center(self.db, dso_id=self.dso_id)
-        self.assertEqual((page.available_balance_minor, page.confirming_minor, page.confirming_display),
-                         (10000, 0, None))
-
-    async def test_local_failure_after_remote_success_can_resume_without_sending(self):
-        with patch.object(self.service,"post_confirmed_transfer",side_effect=RuntimeError("local failure")):
-            self.assertEqual((await self.send())["status"], "pending")  # moved, not yet posted here
-        result = await self.send()
-        self.assertEqual(result["status"], "completed")
-        self.client.make_inter_wallet_transfer.assert_awaited_once()
-
-    async def test_result_true_with_transaction_id_posts_without_extra_status_fields(self):
-        # ToroForge's contract: result=true plus a TX_ID means the money moved.
-        result = await self.send()
-        self.assertEqual(result["status"], "completed")
-        self.assertEqual(result["external_transaction_id"], "TRANSFER1")
-        await self.db.refresh(self.sender); await self.db.refresh(self.receiver)
-        self.assertEqual((self.sender.cached_balance_minor, self.receiver.cached_balance_minor), (7500, 2500))
-
-    async def test_acknowledgement_without_transaction_id_does_not_post_balances(self):
-        self.client.make_inter_wallet_transfer.return_value = {"result":True,"data":[]}
-        self.assertEqual((await self.send())["status"], "pending")
-        await self.db.refresh(self.sender); await self.db.refresh(self.receiver)
-        self.assertEqual(self.sender.cached_balance_minor,10000)
-        self.assertEqual(self.receiver.cached_balance_minor,0)
-        # The outcome is unknown: the same key reports pending, another to this clinic waits.
-        self.assertEqual((await self.send())["status"], "pending")
-        with self.assertRaises(TransferStillConfirming): await self.send(key="different")
-        self.client.make_inter_wallet_transfer.assert_awaited_once()
-
-
-class WalletTestCase(unittest.IsolatedAsyncioTestCase):
-    """One clinic wallet to create, with fake ToroForge key and name services."""
-    async def asyncSetUp(self):
-        self.db,self.engine=await local_session()
-        self.keys=SimpleNamespace(create_keystore=AsyncMock(return_value="0xnew"),verify_key=AsyncMock(return_value=True),
-                                  update_key_password=AsyncMock(return_value={"result":True}))
-        self.tns=SimpleNamespace(assert_name_available=AsyncMock(),set_name=AsyncMock(),
-                                 get_address_for_name=AsyncMock(return_value="0xnew"))
-        from app.services.billing.wallet_service import ToroForgeWalletService
-        self.service=ToroForgeWalletService(self.db,self.keys,self.tns)
-        self.cache=patch("app.services.billing.wallet_service.invalidate_billing_scope");self.cache.start()
-        self.clinic_id=uuid4()
-    async def asyncTearDown(self):self.cache.stop();await close_local_session(self.db,self.engine)
-    async def provision(self, username="testname"):
-        return await self.service.create_and_provision_wallet(username=username,wallet_type=WalletType.CLINIC,
-                                                              clinic_id=self.clinic_id,dso_id=None)
-    async def wallet(self):
-        return (await self.db.scalars(select(Wallet).execution_options(populate_existing=True))).one()
-    async def naming(self):
-        rows = (await self.db.scalars(select(ExternalOperation).where(ExternalOperation.action == "wallet_tns"))).all()
-        return sorted((row.state, "#retired-" in row.operation_key) for row in rows)
-
-
-class WalletRecoveryTests(WalletTestCase):
-    async def test_a_taken_username_can_be_replaced_by_another(self):
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeDuplicateNameError
-        self.tns.assert_name_available.side_effect = ToroForgeDuplicateNameError("Toroforge username is already taken")
-        with self.assertRaises(ToroForgeDuplicateNameError):
-            await self.provision("taken")
-        self.tns.assert_name_available.side_effect = None
-        result = await self.provision("another")
-        wallet = await self.wallet()
-        self.assertEqual((wallet.id, wallet.external_wallet_username, wallet.status),
-                         (result.wallet_id, "another", WalletStatus.ACTIVE))
-        self.assertEqual(self.tns.set_name.await_args.kwargs["username"], "another")
-        self.keys.create_keystore.assert_awaited_once()
-    async def test_a_name_toroforge_refuses_is_never_sent_again_but_another_name_is(self):
-        from app.domain.operations import AlreadyRefused
-        from app.infrastructure.providers.toroforge.exceptions import DefinitiveRejection as Refused
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeDuplicateNameError
-        self.tns.set_name.side_effect = Refused("ToroForge refused to register the name taken")
-        with self.assertRaises(Refused):
-            await self.provision("taken")
-        # The same name again: the check answers "taken" before anything is written ...
-        self.tns.assert_name_available.side_effect = ToroForgeDuplicateNameError("Toroforge username is already taken")
-        with self.assertRaises(ToroForgeDuplicateNameError):
-            await self.provision("taken")
-        # ... and if the check passes, the journal still never resends the refused name.
-        self.tns.assert_name_available.side_effect = None
-        with self.assertRaises(AlreadyRefused):
-            await self.provision("taken")
-        self.assertEqual(self.tns.set_name.await_count, 1)
-
-        self.tns.set_name.side_effect = None
-        await self.provision("another")
-        self.assertEqual(((await self.wallet()).status, self.tns.set_name.await_count), (WalletStatus.ACTIVE, 2))
-        self.keys.create_keystore.assert_awaited_once()  # the key made first is kept
-        self.assertEqual(await self.naming(), [("applied", False), ("failed", True)])
-    async def test_a_new_username_waits_while_the_old_name_may_be_registered(self):
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeWalletCreationError
-        self.tns.set_name.side_effect = TimeoutError("unknown")
-        with self.assertRaises(TimeoutError):
-            await self.provision("first")
-        with self.assertRaisesRegex(ToroForgeWalletCreationError, "partial external state"):
-            await self.provision("second")
-    async def test_a_keystore_call_that_never_left_is_made_on_the_next_try(self):
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeNotReachedError
-        self.keys.create_keystore.side_effect = [ToroForgeNotReachedError("circuit breaker is open"), "0xnew"]
-        with self.assertRaises(ToroForgeNotReachedError):
-            await self.provision()
-        await self.provision()
-        self.assertEqual(((await self.wallet()).status, self.keys.create_keystore.await_count), (WalletStatus.ACTIVE, 2))
-    async def test_naming_timeout_recovers_by_read_without_creating_another_wallet(self):
-        self.tns.set_name.side_effect=TimeoutError("unknown")
-        with self.assertRaises(TimeoutError):await self.provision()
-        wallet=(await self.db.scalars(select(Wallet))).one()
-        self.assertEqual(wallet.external_wallet_address,"0xnew")
-        self.assertTrue(wallet.external_wallet_password_encrypted)
-        result=await self.provision()
-        self.assertEqual(result.wallet_id,wallet.id)
-        self.assertEqual(wallet.status,WalletStatus.ACTIVE)
-        self.keys.create_keystore.assert_awaited_once()
-        self.tns.set_name.assert_awaited_once()
-        self.tns.get_address_for_name.assert_awaited_once()
-    async def test_keystore_timeout_never_mints_a_second_key(self):
-        self.keys.create_keystore.side_effect=TimeoutError("unknown")
-        with self.assertRaises(TimeoutError):await self.provision()
-        with self.assertRaises(ReconciliationRequired):await self.provision()
-        self.keys.create_keystore.assert_awaited_once()
-    async def test_rotation_recovers_only_after_new_password_is_verified(self):
-        from app.security.encryption import decode_secret
-        wallet=Wallet(id=uuid4(),clinic_id=self.clinic_id,wallet_type=WalletType.CLINIC,
-                      external_wallet_address="0xnew",external_wallet_password_encrypted=encrypt_secret("old"))
-        self.db.add(wallet);await self.db.commit()
-        self.keys.update_key_password.side_effect=TimeoutError("unknown")
-        with self.assertRaises(TimeoutError):await self.service.update_wallet_password(wallet_id=wallet.id,source="tools",why={"by":"test"})
-        op=(await self.db.scalars(select(ExternalOperation))).one()
-        candidate=decode_json_secret(op.secrets_encrypted)["new_password"]
-        await self.db.refresh(wallet)
-        self.assertEqual(decode_secret(wallet.external_wallet_password_encrypted),"old")
-        self.keys.verify_key.return_value=False
-        with self.assertRaises(ReconciliationRequired):await self.service.update_wallet_password(wallet_id=wallet.id,source="tools",why={"by":"test"})
-        self.keys.verify_key.return_value=True
-        await self.service.update_wallet_password(wallet_id=wallet.id,source="tools",why={"by":"test"})
-        self.assertEqual(decode_secret(wallet.external_wallet_password_encrypted),candidate)
-        self.assertEqual(op.state,"applied")
-        self.keys.update_key_password.assert_awaited_once()
-
-
-class WalletRequestTests(WalletTestCase):
-    """A wallet creation request (one Idempotency-Key) ends succeeded or failed. A worker that
-    stops part way must not leave it "in progress" for good, refusing every retry."""
-
-    async def create(self, key="click-1", username="testname"):
-        return await self.service.create_and_provision_wallet_with_idempotency(
-            idempotency_key=key, scope_type=ScopeType.CLINIC, wallet_type=WalletType.CLINIC,
-            clinic_id=self.clinic_id, dso_id=None, username=username)
-
-    async def statuses(self):
-        rows = (await self.db.scalars(select(WalletCreationRequest).execution_options(populate_existing=True))).all()
-        return sorted(row.status.value for row in rows)
-
-    async def stopped_while_verifying(self, key="click-1"):
-        """The worker stops once the key is made and the name registered, before the check."""
-        self.keys.verify_key.side_effect = SystemExit("worker stopped")
-        with self.assertRaises(SystemExit):
-            await self.create(key)
-        await self.db.rollback()  # only what was saved counts
-        self.keys.verify_key.side_effect = None
-
-    async def ten_minutes_pass(self):
-        for row in (await self.db.scalars(select(WalletCreationRequest))).all():
-            row.updated_at = datetime.now(timezone.utc) - timedelta(minutes=11)
-        await self.db.commit()
-
-    async def test_the_wallet_turns_active_in_the_same_save_as_its_request_succeeds(self):
-        real_commit = AsyncSession.commit
-
-        async def then_stop_once_active(session):
-            await real_commit(session)
-            if await session.scalar(select(Wallet.status)) == WalletStatus.ACTIVE:
-                raise SystemExit("worker stopped")
-        with patch.object(AsyncSession, "commit", then_stop_once_active), self.assertRaises(SystemExit):
-            await self.create()
-        await self.db.rollback()
-        self.assertEqual(await self.statuses(), ["succeeded"])
-        result = await self.create()  # the client's retry gets the wallet
-        self.assertEqual((result.wallet_id, result.external_wallet_address), ((await self.wallet()).id, "0xnew"))
-
-    async def test_a_request_its_stopped_worker_left_in_progress_is_finished_by_a_later_retry(self):
-        await self.stopped_while_verifying()
-        with self.assertRaisesRegex(ToroForgeValidationError, "already in progress"):
-            await self.create()  # it may still be running: left alone
-        await self.ten_minutes_pass()
-        result = await self.create()
-        wallet = await self.wallet()
-        self.assertEqual((result.wallet_id, wallet.status), (wallet.id, WalletStatus.ACTIVE))
-        self.assertEqual(await self.statuses(), ["succeeded"])
-        self.keys.create_keystore.assert_awaited_once()  # nothing done already is done again
-        self.tns.set_name.assert_awaited_once()
-
-    async def test_a_retry_that_takes_a_request_over_holds_it_for_another_ten_minutes(self):
-        await self.stopped_while_verifying()
-        await self.ten_minutes_pass()
-        await self.stopped_while_verifying()  # the retry that took it over stops too
-        with self.assertRaisesRegex(ToroForgeValidationError, "already in progress"):
-            await self.create()
-
-    async def test_a_request_whose_wallet_another_request_finished_ends_with_that_wallet(self):
-        await self.stopped_while_verifying("click-1")
-        await self.create("click-2")  # a new click finished the same wallet
-        await self.ten_minutes_pass()
-        result = await self.create("click-1")
-        self.assertEqual(result.wallet_id, (await self.wallet()).id)
-        self.assertEqual(await self.statuses(), ["succeeded", "succeeded"])
-        self.keys.create_keystore.assert_awaited_once()
-
-    async def test_a_request_whose_clinic_got_a_wallet_under_another_name_fails(self):
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeWalletCreationError
-        await self.stopped_while_verifying()
-        wallet = await self.wallet()
-        wallet.status, wallet.external_wallet_username = WalletStatus.ACTIVE, "another"
-        await self.db.commit()
-        await self.ten_minutes_pass()
-        with self.assertRaisesRegex(ToroForgeWalletCreationError, "already exists"):
-            await self.create()
-        self.assertEqual(await self.statuses(), ["failed"])
+        self.assertEqual((sent["exchange"], sent["commissionrate"]), ("72", "0"))
+        self.assertEqual((sent["address"], sent["amount"]), (PROJECT, "10.03"))
 
 
 class FundingFeeTests(unittest.IsolatedAsyncioTestCase):
@@ -611,19 +291,15 @@ class FundingFeeTests(unittest.IsolatedAsyncioTestCase):
         return funding_fee(payment_type=payment_type, amount_minor=amount_minor, currency=currency)
 
     def test_card_is_its_rate_of_the_amount_rounded_to_the_cent(self):
-        for amount_minor, fee_minor in ((100000, 300), (10000, 30), (2555, 8), (100, 0)):
+        # Half a cent rounds up: 0.3% of $15.00 is 4.5 cents, charged as 5.
+        for amount_minor, fee_minor in ((100000, 300), (10000, 30), (2555, 8), (1500, 5), (100, 0)):
             with self.subTest(amount_minor=amount_minor):
-                fee = self.fee("card", amount_minor)
-                self.assertEqual((fee.fee_minor, fee.commission_rate), (fee_minor, "0.003"))
+                self.assertEqual(self.fee("card", amount_minor).fee_minor, fee_minor)
 
-    def test_bank_is_one_dollar_sent_as_the_rate_that_comes_to_it(self):
-        for amount_minor, rate in ((50000, "0.002"), (100000, "0.001"), (30000, "0.0033333334"), (101, "0.9900990100")):
+    def test_bank_is_one_flat_dollar_whatever_the_amount(self):
+        for amount_minor in (50000, 100000, 30000, 101):
             with self.subTest(amount_minor=amount_minor):
-                fee = self.fee("bank", amount_minor)
-                self.assertEqual(fee.fee_minor, 100)
-                self.assertEqual(fee.rate, Decimal(rate))
-                # ToroForge's amount x rate reaches the dollar, never a cent more or less.
-                self.assertTrue(100 <= Decimal(amount_minor) * fee.rate < 101)
+                self.assertEqual(self.fee("bank", amount_minor).fee_minor, 100)
 
     def test_a_bank_top_up_must_be_more_than_its_fee(self):
         for amount_minor in (100, 50):
@@ -637,8 +313,7 @@ class FundingFeeTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(settings, "funding_card_fee_rate", Decimal(0)), \
                 patch.object(settings, "funding_bank_fee_usd", Decimal(0)):
             for payment_type in ("card", "bank"):
-                fee = self.fee(payment_type, 100000)
-                self.assertEqual((fee.fee_minor, fee.commission_rate), (0, "0"))
+                self.assertEqual(self.fee(payment_type, 100000).fee_minor, 0)
 
     def test_another_payment_type_or_no_amount_is_refused(self):
         with self.assertRaisesRegex(ToroForgeValidationError, "Unsupported payment type"):
@@ -674,14 +349,17 @@ class FundingFeeTests(unittest.IsolatedAsyncioTestCase):
 
 class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        from app.config import settings
+        project = patch.object(settings, "toroforge_project_address", PROJECT)
+        project.start()
+        self.addCleanup(project.stop)
         self.db,self.engine=await local_session()
         self.wallet=Wallet(id=uuid4(),clinic_id=uuid4(),wallet_type=WalletType.CLINIC,status=WalletStatus.ACTIVE,
-            external_wallet_address="0xabc",kyc_verified=True,currency="USD",cached_balance_minor=0)
+            name="Lagoon",currency="USD",cached_balance_minor=0)
         self.db.add(self.wallet);await self.db.commit()
         self.wallet_id=self.wallet.id
-        self.client=SimpleNamespace(initialize_payment=AsyncMock(return_value={"result":True,"data":[{"TX_ID":"TX1"}]}),
-            # Toronet's real wallet balance (getaddrbalance); 10 USD has arrived.
-            get_address_balance=AsyncMock(return_value={"result":True,"bal_dollar":"10"}))
+        # No Toronet balance query: a top-up is credited on ToroForge's record of it alone.
+        self.client=SimpleNamespace(initialize_payment=AsyncMock(return_value={"result":True,"data":[{"TX_ID":"TX1"}]}))
         self.client.client=SimpleNamespace(config=SimpleNamespace(admin="test",adminpwd="test"))
         self.service=ToroForgeFundingService(self.db,self.client)
         self.cache=patch("app.services.billing.funding_service.invalidate_billing_scope");self.cache.start()
@@ -695,7 +373,7 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first["payment_transaction_id"],(await self.initialize())["payment_transaction_id"])
         with self.assertRaises(ToroForgeValidationError):await self.initialize(amount="20")
         second=Wallet(id=uuid4(),clinic_id=uuid4(),wallet_type=WalletType.CLINIC,status=WalletStatus.ACTIVE,
-            external_wallet_address="0xsecond",kyc_verified=True,currency="USD")
+            name="Harbour",currency="USD")
         self.db.add(second);await self.db.commit()
         self.client.initialize_payment.return_value={"result":True,"data":[{"TX_ID":"TX2"}]}
         self.assertNotEqual(first["payment_transaction_id"],(await self.initialize(wallet_id=second.id))["payment_transaction_id"])
@@ -724,9 +402,7 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         from app.models.entities import PaymentTransaction
         await self.initialize()
         payment=(await self.db.scalars(select(PaymentTransaction))).one()
-        evidence={"result":False,"data":[{"TX_ID":"TX1","TX_Currency":"usd","TX_Address":"0xabc","TX_AmountToken":10,
-                                          "TX_StatusID":1,"TX_Approved":1,"TX_PaidAmount":1}]}
-        self.client.get_payment_by_txid=AsyncMock(return_value=evidence)
+        self.client.get_payment_by_txid=AsyncMock(return_value={"result":False,"data":[paid_record()]})
         for _ in range(2):
             result=await self.service.verify_wallet_deposit(wallet_id=self.wallet.id,
                 payment_transaction_id=payment.id,txid="TX1",checked_by=FUMISYNC)
@@ -742,8 +418,7 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         payment=(await self.db.scalars(select(PaymentTransaction))).one()
         # Capture ids once: each rejection rolls back, which expires the loaded rows.
         payment_id,wallet_id=payment.id,self.wallet.id
-        record={"TX_ID":"TX1","TX_Currency":"usd","TX_Address":"0xabc","TX_AmountToken":10,
-                "TX_StatusID":0,"TX_Approved":0,"TX_PaidAmount":0,"ChainTXID":None}
+        record=paid_record(TX_StatusID=0,TX_Approved=0,TX_PaidAmount=0,ChainTXID=None)
         for flag in (False,True,None):
             self.client.get_payment_by_txid=AsyncMock(return_value={"result":flag,"data":[record]})
             with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
@@ -751,9 +426,30 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
                                                          checked_by=FUMISYNC)
             with self.assertRaises(ToroForgeValidationError):
                 await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payment_id,
-                    provider_response={"result":flag,"matched_record":record},onchain_balance_minor=1000)
+                    provider_response={"result":flag,"matched_record":record})
             await self.db.refresh(self.wallet)
             self.assertEqual(self.wallet.cached_balance_minor,0)
+
+    async def test_a_record_on_chain_with_any_sign_of_payment_at_zero_is_not_credited(self):
+        # Paid means every sign of payment ToroForge gives is above zero, not just a chain transaction.
+        from app.models.entities import PaymentTransaction
+        await self.initialize()
+        payment_id=(await self.db.scalars(select(PaymentTransaction))).one().id
+        for field in ("TX_StatusID","TX_Approved","TX_PaidAmount"):
+            with self.subTest(field=field):
+                record=paid_record(**{field:0})
+                self.lookup_finds(record)
+                with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
+                    await self.verify(payment_id,"TX1")
+                with self.assertRaises(ToroForgeValidationError):
+                    await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payment_id,
+                        provider_response={"result":True,"matched_record":record})
+                await self.db.refresh(self.wallet)
+                self.assertEqual(self.wallet.cached_balance_minor,0)
+        self.lookup_finds(paid_record())  # the same record with every sign above zero is credited
+        self.assertEqual((await self.verify(payment_id,"TX1"))["status"],"succeeded")
+        await self.db.refresh(self.wallet)
+        self.assertEqual(self.wallet.cached_balance_minor,1000)
 
 
     def fees(self, card="0.003", bank="1.00"):
@@ -764,32 +460,43 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
             active.start()
             self.addCleanup(active.stop)
 
-    async def test_no_fee_is_sent_or_kept_while_fees_are_off(self):
+    def sent(self):
+        """What ToroForge was last asked to start."""
+        return self.client.initialize_payment.await_args.kwargs
+
+    async def test_no_fee_is_asked_for_or_kept_while_fees_are_off(self):
         result = await self.initialize()
-        self.assertEqual(self.client.initialize_payment.await_args.kwargs["commission_rate"], "0")
+        self.assertEqual((self.sent()["address"], self.sent()["amount"]), (PROJECT, "10.00"))
+        self.assertNotIn("commission_rate", self.sent())
         self.assertEqual((result["amount_minor"], result["fee_minor"]), (1000, 0))
         self.assertNotIn("total_minor", result)
 
-    async def test_a_card_top_up_sends_our_rate_and_keeps_the_fee(self):
+    async def test_a_card_top_up_asks_for_the_amount_and_our_fee_as_one_payment_into_the_project_wallet(self):
+        # Not the wallet's own address, and no commission rate: the client's "0" goes out and
+        # the fee stays in the project wallet with the rest (owner, 2026-12-10).
         from app.models.entities import Audit_logs, PaymentTransaction
         self.fees()
         result = await self.initialize(amount="1000")
-        self.assertEqual(self.client.initialize_payment.await_args.kwargs["commission_rate"], "0.003")
+        self.assertEqual((self.sent()["address"], self.sent()["amount"]), (PROJECT, "1003.00"))
+        self.assertNotIn("commission_rate", self.sent())
         self.assertEqual((result["amount_minor"], result["fee_minor"]), (100000, 300))
         self.assertNotIn("total_minor", result)  # ToroForge adds its own fee at checkout: no total
         payment = (await self.db.scalars(select(PaymentTransaction))).one()
-        self.assertEqual((payment.amount_minor, payment.fee_minor, payment.details["commission_rate"]),
-                         (100000, 300, "0.003"))
+        self.assertEqual((payment.amount_minor, payment.fee_minor, payment.details["paid_to"],
+                          payment.details["provider_amount"]), (100000, 300, PROJECT, "1003.00"))
+        self.assertNotIn("commission_rate", payment.details)
+        self.assertNotIn("wallet_address", payment.details)
         self.assertEqual((await self.initialize(amount="1000"))["fee_minor"], 300)  # the same request: the same fee
         self.client.initialize_payment.assert_awaited_once()
         started = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_started"))).one()
         self.assertIn("1,000.00 USD", started.summary)
         self.assertTrue(started.summary.endswith(", plus a 3.00 USD fee"), started.summary)
 
-    async def test_a_bank_top_up_sends_the_rate_that_comes_to_one_dollar(self):
+    async def test_a_bank_top_up_asks_for_the_amount_and_one_dollar_as_one_payment(self):
         self.fees()
         result = await self.initialize(amount="500", payment_type="bank")
-        self.assertEqual(self.client.initialize_payment.await_args.kwargs["commission_rate"], "0.002")
+        self.assertEqual((self.sent()["address"], self.sent()["amount"]), (PROJECT, "501.00"))
+        self.assertNotIn("commission_rate", self.sent())
         self.assertEqual((result["amount_minor"], result["fee_minor"]), (50000, 100))
 
     async def test_a_deposit_is_found_with_or_without_our_fee_and_credits_only_the_amount(self):
@@ -797,67 +504,66 @@ class FundingPersistenceTests(unittest.IsolatedAsyncioTestCase):
         self.fees()
         await self.initialize(amount="10")  # fee 0.03
         payment_id = (await self.db.scalars(select(PaymentTransaction))).one().id
-        self.lookup_finds({"txid": "TX1", "amount": "10.04"})  # neither: refused
+        self.lookup_finds(paid_record(amount="10.04"))  # neither: refused
         with self.assertRaisesRegex(ToroForgeValidationError, "does not match"):
             await self.verify(payment_id, "TX1")
         for reported in ("10.03", "10"):
             with self.subTest(reported=reported):
-                self.lookup_finds({"txid": "TX1", "amount": reported})
+                self.lookup_finds(paid_record(amount=reported))
                 self.assertEqual((await self.verify(payment_id, "TX1"))["status"], "succeeded")
                 await self.db.refresh(self.wallet)
                 self.assertEqual(self.wallet.cached_balance_minor, 1000)  # the fee is ours, never the wallet's
 
-    def lookup_finds(self,*payments):
+    def lookup_finds(self,*records):
         # getfiattransactions_txid: ToroForge returns the record for whichever txid is asked.
-        # As it really answers (test_toroforge_replies): result false, the paid record in it.
-        records={p["txid"]:{"TX_ID":p["txid"],"TX_Currency":"usd","TX_Address":"0xabc","TX_AmountToken":p["amount"],
-                            "TX_StatusID":1,"TX_Approved":1,"TX_PaidAmount":1} for p in payments}
+        # As it really answers (test_toroforge_replies): result false, the record in it.
+        found={record["TX_ID"]:record for record in records}
         async def lookup(*,admin,adminpwd,txid):
-            return {"result":False,"data":[records[txid]]}
+            return {"result":False,"data":[found[txid]]}
         self.client.get_payment_by_txid=AsyncMock(side_effect=lookup)
     async def verify(self,payment_id,txid):
         # The wallet id comes from the URL in the API; a refused attempt's rollback expires self.wallet.
         return await self.service.verify_wallet_deposit(wallet_id=self.wallet_id,payment_transaction_id=payment_id,txid=txid,
                                                         checked_by=FUMISYNC)
-    async def test_a_deposit_is_credited_only_once_it_shows_in_the_toronet_balance(self):
+    async def test_a_deposit_waits_for_its_chain_transaction_then_is_credited(self):
+        # Every top-up lands in the one project wallet, so its balance cannot say whose payment
+        # arrived: ToroForge's record must show the chain transaction that minted this one.
         from app.models.entities import PaymentTransaction
         await self.initialize()
         payment_id=(await self.db.scalars(select(PaymentTransaction))).one().id
-        self.lookup_finds({"txid":"TX1","amount":"10"})
-        self.client.get_address_balance.return_value={"result":True,"bal_dollar":"0"}  # gateway says paid, money not there yet
-        with self.assertRaisesRegex(ToroForgeValidationError,"does not show this deposit yet"):
+        self.lookup_finds(paid_record(ChainTXID=None))  # the gateway says paid, nothing on chain yet
+        with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
             await self.verify(payment_id,"TX1")
         await self.db.refresh(self.wallet)
         self.assertEqual(self.wallet.cached_balance_minor,0)
-        self.client.get_address_balance.return_value={"result":True,"bal_dollar":"10"}  # now it has arrived
+        self.lookup_finds(paid_record())  # now it is on chain
         self.assertEqual((await self.verify(payment_id,"TX1"))["status"],"succeeded")
         await self.db.refresh(self.wallet)
         self.assertEqual(self.wallet.cached_balance_minor,1000)
-    async def test_two_deposits_cannot_both_be_credited_from_one_arrival(self):
+    async def test_one_payment_record_credits_only_its_own_top_up(self):
+        # Both top-ups are paid into the same project wallet: only a top-up's own TX_ID credits it.
         from app.models.entities import PaymentTransaction
         await self.initialize(key="one")
         self.client.initialize_payment.return_value={"result":True,"data":[{"TX_ID":"TX2"}]}
         await self.initialize(key="two")
         payments={p.external_payment_id:p.id for p in (await self.db.scalars(select(PaymentTransaction))).all()}
-        self.lookup_finds({"txid":"TX1","amount":"10"},{"txid":"TX2","amount":"10"})
-        # Only one $10 has reached the wallet so far.
+        self.lookup_finds(paid_record("TX1"),paid_record("TX2",TX_StatusID=0,TX_Approved=0,TX_PaidAmount=0,ChainTXID=None))
         self.assertEqual((await self.verify(payments["TX1"],"TX1"))["status"],"succeeded")
-        with self.assertRaisesRegex(ToroForgeValidationError,"does not show this deposit yet"):
+        # The first one's paid record cannot credit the second, however it is offered.
+        with self.assertRaisesRegex(ToroForgeValidationError,"does not match"):
+            await self.verify(payments["TX2"],"TX1")
+        with self.assertRaises(ToroForgeValidationError):
+            await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payments["TX2"],
+                provider_response={"result":True,"matched_record":paid_record("TX1")})
+        with self.assertRaisesRegex(ToroForgeValidationError,"not been paid yet"):
             await self.verify(payments["TX2"],"TX2")
-        self.client.get_address_balance.return_value={"result":True,"bal_dollar":"20"}  # the second one arrives
+        await self.db.refresh(self.wallet)
+        self.assertEqual(self.wallet.cached_balance_minor,1000)
+        self.lookup_finds(paid_record("TX1"),paid_record("TX2"))  # the second one is paid
         self.assertEqual((await self.verify(payments["TX2"],"TX2"))["status"],"succeeded")
+        self.assertEqual((await self.verify(payments["TX1"],"TX1"))["status"],"succeeded")  # checked again: no second credit
         await self.db.refresh(self.wallet)
         self.assertEqual(self.wallet.cached_balance_minor,2000)
-    async def test_crediting_directly_without_the_toronet_balance_is_refused(self):
-        from app.models.entities import PaymentTransaction
-        await self.initialize()
-        payment_id=(await self.db.scalars(select(PaymentTransaction))).one().id
-        record={"TX_ID":"TX1","TX_Currency":"usd","TX_Address":"0xabc","TX_AmountToken":10,"TX_StatusID":1,"TX_Approved":1,"TX_PaidAmount":1}
-        with self.assertRaisesRegex(ToroForgeValidationError,"does not show this deposit yet"):
-            await self.service.record_verified_funding_success(by=FUMISYNC,payment_transaction_id=payment_id,
-                provider_response={"result":True,"matched_record":record},onchain_balance_minor=None)
-        await self.db.refresh(self.wallet)
-        self.assertEqual(self.wallet.cached_balance_minor,0)
 
 
 class DatabaseInvariantTests(unittest.IsolatedAsyncioTestCase):
@@ -866,14 +572,26 @@ class DatabaseInvariantTests(unittest.IsolatedAsyncioTestCase):
     async def test_multiple_clinic_wallets_allowed_but_second_treasury_rejected(self):
         from sqlalchemy.exc import IntegrityError
         dso=uuid4()
-        self.db.add_all([Wallet(id=uuid4(),dso_id=dso,clinic_id=uuid4(),wallet_type=WalletType.CLINIC),
-                         Wallet(id=uuid4(),dso_id=dso,clinic_id=uuid4(),wallet_type=WalletType.CLINIC),
-                         Wallet(id=uuid4(),dso_id=dso,wallet_type=WalletType.DSO_TREASURY)])
+        self.db.add_all([Wallet(id=uuid4(),dso_id=dso,clinic_id=uuid4(),wallet_type=WalletType.CLINIC,name="Harbour"),
+                         Wallet(id=uuid4(),dso_id=dso,clinic_id=uuid4(),wallet_type=WalletType.CLINIC,name="Lagoon"),
+                         Wallet(id=uuid4(),dso_id=dso,wallet_type=WalletType.DSO_TREASURY,name="Bright Smiles")])
         await self.db.commit()
-        self.db.add(Wallet(id=uuid4(),dso_id=dso,wallet_type=WalletType.DSO_TREASURY))
+        self.db.add(Wallet(id=uuid4(),dso_id=dso,wallet_type=WalletType.DSO_TREASURY,name="Bright Smiles 2"))
         with self.assertRaises(IntegrityError):await self.db.commit()
         await self.db.rollback()
         self.assertEqual(await self.db.scalar(select(func.count()).select_from(Wallet)),3)
+    async def test_wallets_may_share_a_name_but_never_an_address(self):
+        # Owner, 2026-12-10: the address is unique (uq_wallet_address), the name need not be.
+        from sqlalchemy.exc import IntegrityError
+        from app.domain.wallet_address import new_address
+        address=new_address()
+        self.db.add_all([Wallet(id=uuid4(),clinic_id=uuid4(),wallet_type=WalletType.CLINIC,name="Harbour Dental",address=address),
+                         Wallet(id=uuid4(),clinic_id=uuid4(),wallet_type=WalletType.CLINIC,name="HARBOUR dental")])
+        await self.db.commit()
+        self.db.add(Wallet(id=uuid4(),clinic_id=uuid4(),wallet_type=WalletType.CLINIC,name="Other",address=address))
+        with self.assertRaises(IntegrityError):await self.db.commit()
+        await self.db.rollback()
+        self.assertEqual(await self.db.scalar(select(func.count()).select_from(Wallet)),2)
     async def test_duplicate_active_membership_is_rejected_but_inactive_history_allowed(self):
         from sqlalchemy.exc import IntegrityError
         from app.models.entities import RoleAssignment,RoleType,ScopeType

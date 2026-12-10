@@ -22,7 +22,6 @@ from app.controllers.workspaces import workspace
 from app.controllers.workspaces import team_members
 from app.controllers.sync_logs import sync_log_dso
 from app.controllers.sync_logs import sync_log_clinic
-from app.controllers.billing import toroforge_kyc
 from app.controllers.billing import toroforge_wallet_transfer
 from app.controllers.billing import toroforge_wallet_creation
 from app.controllers.billing import toroforge_billing_wallet_read
@@ -76,7 +75,6 @@ app.include_router(sync_log_dso.router)
 app.include_router(dso_clinic_page.router)
 app.include_router(dso_dental_system.router)
 app.include_router(sync_log_clinic.router)
-app.include_router(toroforge_kyc.router)
 app.include_router(toroforge_wallet_creation.router)
 app.include_router(toroforge_billing_wallet_read.router)
 app.include_router(toroforge_funding.router)

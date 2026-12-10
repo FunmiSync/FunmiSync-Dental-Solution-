@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 61  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09)
+    assert len(app.openapi()["paths"]) == 60  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -185,7 +185,9 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + PATCH and DELETE a DSO's and a clinic's team member (2026-12-09)
         # + GET a top-up's fee before it starts (2026-12-09)
         # + PATCH switch a clinic back on, PATCH my name, DELETE one notice and DELETE all (2026-12-09)
-        self.assertEqual(len(captured["routes"]), 68)
+        # + POST cancel a top-up from ToroForge's checkout page (2026-12-10)
+        # - POST /kyc and GET /kyc-status (2026-12-10: wallets are FumiSync's own, no KYC)
+        self.assertEqual(len(captured["routes"]), 67)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
         # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
         # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
@@ -196,7 +198,9 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + change_team_member_role_request (2026-12-09)
         # + toroforge_funding_fee_out, a top-up's amount and FumiSync's fee (2026-12-09)
         # + dso_clinic_enabled_out, change_full_name_request, my_profile_out, notifications_cleared_out (2026-12-09)
-        self.assertEqual(len(captured["schemas"]), 87)
+        # + toroforge_wallet_funding_cancel_response (2026-12-10)
+        # - the 4 KYC shapes (2026-12-10: wallets are FumiSync's own, no KYC)
+        self.assertEqual(len(captured["schemas"]), 84)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -320,7 +324,8 @@ class ModelMetadataTests(unittest.TestCase):
         self.assertIs(Users.__table__, Base.metadata.tables["users"])
         # + SyncAlert, UserNotification, AlertEmail, ClinicIntegrations, PendingSignup, EmailCode, OutboundEmail
         # + DsoPracticeFeed
-        self.assertEqual(len(Base.registry.mappers), 29)  # + ClinicFirstLoad (f4a100000013)
+        # + ClinicFirstLoad (f4a100000013) - WalletCreationRequest (f4a100000019: a wallet is made in one step)
+        self.assertEqual(len(Base.registry.mappers), 28)
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -352,11 +357,14 @@ class ModelMetadataTests(unittest.TestCase):
                                         "practice_sending_cleanups",
                                         # each clinic's start: keys tested, then its first load (f4a100000013)
                                         "clinic_first_loads",
-                                        # a transfer ToroForge never answered: its next look, who was told (f4a100000014)
+                                        # a transfer ToroForge never answered: its next look, who was told (f4a100000014);
+                                        # then a move in FumiSync's ledger, those gone (f4a100000019)
                                         "wallet_transfers",
                                         # FumiSync's fee on a wallet top-up (f4a100000015)
                                         "payment_transactions"})
         # user_notifications also carries the bell's notices about a clinic (f4a100000012).
+        # wallets: a name, FumiSync's own unique address, and no ToroForge wallet (f4a100000019).
+        expected.pop("wallet_creation_requests")  # a wallet is made in one step (f4a100000019)
         expected.update(changes)
         self.assertEqual(expected, actual)
 

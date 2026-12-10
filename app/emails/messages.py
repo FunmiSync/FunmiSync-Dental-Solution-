@@ -273,30 +273,6 @@ def clinic_switched_on(*, name: str, who: str | None, who_email: str | None, cli
                 small(f"Didn't expect this? Check with your team, or write to {SUPPORT}.")])
 
 
-TRANSFER_HEADLINES = {
-    "arrived": ("Your {amount} to {clinic} arrived", "{amount} reached {clinic}"),
-    "not_sent": ("Your {amount} to {clinic} was not sent", "No money left the treasury"),
-    "checking": ("Your {amount} to {clinic} is still being confirmed", "Our team is checking it with ToroForge"),
-    "arrived_late": ("Your {amount} to {clinic} arrived after all", "It had been marked as not sent"),
-}
-
-
-def transfer_update(*, name: str, state: str, amount: str, clinic: str, detail: str, link: str) -> Email:
-    """To the person who sent a transfer ToroForge never answered, and to the DSO's owner: what
-    became of it (services.billing.transfer_confirmation). state: arrived, not_sent, checking or
-    arrived_late; detail: the words the DSO's team also reads in the bell."""
-    subject, headline = (words.format(amount=amount, clinic=clinic) for words in TRANSFER_HEADLINES[state])
-    return _email(
-        subject=subject,
-        preview=headline,
-        headline=headline,
-        blocks=[para(f"Hi {name},"),
-                para(detail),
-                button("Open the wallet", link),
-                link_fallback(link),
-                small(f"Questions? Reply to this email or write to {SUPPORT}.")])
-
-
 PROVIDER_FEE_NOTE = "Charged by ToroForge, our payment provider"
 PROVIDER_FEE_MISSING = "ToroForge, our payment provider, did not report its fee for this payment"
 
@@ -357,7 +333,6 @@ MESSAGES = {
     "clinic_registered": clinic_registered,
     "clinic_switched_off": clinic_switched_off,
     "clinic_switched_on": clinic_switched_on,
-    "transfer_update": transfer_update,
     "funding_receipt": funding_receipt,
 }
 

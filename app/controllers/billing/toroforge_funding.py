@@ -12,11 +12,11 @@ from app.controllers.billing.dependencies import get_toroforge_funding_service
 from app.controllers.billing.errors import raise_funding_http_error
 from app.infrastructure.database import get_db
 from app.models.entities import Users
-from app.schemas.api import toroforge_funding_fee_out, toroforge_wallet_deposit_verify_request, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
+from app.schemas.api import toroforge_funding_fee_out, toroforge_wallet_deposit_verify_request, toroforge_wallet_funding_cancel_response, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
 from app.security.oauth2 import get_current_user
 from app.security.wallet_access import get_wallet_for_access_check, require_wallet_funding_access
 from app.services.audit_logs import person
-from app.services.billing import funding_fees
+from app.services.billing import funding_fees, top_up_confirmation
 from app.services.billing.funding_service import ToroForgeFundingService
 
 logger = logging.getLogger(__name__)
@@ -151,3 +151,41 @@ async def verify_wallet_deposit(
         extra={**log_ctx, "new_cached_balance_minor": result.get("new_cached_balance_minor")},
     )
     return result
+
+
+CANCEL_MESSAGES = {
+    top_up_confirmation.CANCELLED_NOW: "Top-up cancelled; no money was taken",
+    top_up_confirmation.ADDED: "ToroForge already had this payment, so it was added to the wallet",
+    top_up_confirmation.STILL_PENDING: "ToroForge may already have this payment, so it was not cancelled; "
+                                       "FumiSync keeps checking it",
+}
+
+
+@router.post(
+    "/wallets/{wallet_id}/funding/{payment_transaction_id}/cancel",
+    status_code=status.HTTP_200_OK,
+    response_model=toroforge_wallet_funding_cancel_response,
+)
+async def cancel_wallet_funding(
+    wallet_id: UUID,
+    payment_transaction_id: UUID,
+    request: Request,
+    current_user: Users = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    funding_service: ToroForgeFundingService = Depends(get_toroforge_funding_service),
+):
+    """The payer pressed cancel on ToroForge's checkout page (billing.top_up_confirmation.cancel).
+    Only whoever started the top-up may cancel it (403 otherwise); 404 for one not in this wallet."""
+    wallet = await get_wallet_for_access_check(db=db, wallet_id=wallet_id)
+    await require_wallet_funding_access(db=db, user_id=current_user.id, wallet=wallet)
+    log_ctx = {
+        "request_id": getattr(request.state, "request_id", None),
+        "user_id": str(current_user.id),
+        "wallet_id": str(wallet_id),
+        "payment_transaction_id": str(payment_transaction_id),
+    }
+    outcome = await top_up_confirmation.cancel(db, payment_transaction_id, funding_service.payment_client,
+                                               wallet_id=wallet_id, by=current_user)
+    logger.info("ToroForge wallet top-up cancel answered", extra={**log_ctx, "outcome": outcome})
+    return toroforge_wallet_funding_cancel_response(
+        payment_transaction_id=payment_transaction_id, outcome=outcome, message=CANCEL_MESSAGES[outcome])

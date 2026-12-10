@@ -2,7 +2,7 @@
 
 The owner's decisions (2026-12-03):
 - Each DSO and each clinic has its own log, read by its whole team (staff included).
-- A DSO's log shows the DSO's own events (the DSO, its team, its wallet, KYC, funding) and,
+- A DSO's log shows the DSO's own events (the DSO, its team, its wallet, funding) and,
   of its clinics, only who created a clinic, who switched one off, and money sent to a clinic
   and by whom. Everything else about a clinic is in that clinic's own log.
 - A row shows who did it by name and email, or "FumiSync (automatic)" / "FumiSync support";
@@ -39,8 +39,9 @@ from app.services.audit_logs import FUMISYNC, person, record_audit, record_event
 from app.services.billing import funding_service as funding_module, wallet_service as wallet_module
 from app.services.billing import wallet_transfer_service as transfer_module
 from app.services.billing.funding_service import ToroForgeFundingService
-from app.services.billing.wallet_service import ToroForgeWalletService
-from app.services.billing.wallet_transfer_service import ToroForgeWalletTransferService
+from app.services.billing.project_wallet import pay_to_address
+from app.services.billing.wallet_service import WalletService
+from app.services.billing.wallet_transfer_service import WalletTransferService
 from app.services.errors import InvalidRequest
 
 _guard = None
@@ -118,8 +119,8 @@ class RowTests(AuditLogTestCase):
         self.assertNotIn(str(self.tola.id), json.dumps(row))
 
     async def test_rows_done_by_fumisync_name_fumisync(self):
-        record_event(self.db, by=FUMISYNC, action="kyc_verified", category="money", summary="KYC verified",
-                     dso_id=self.dso.id, entity_type="wallet", entity_id=uuid4())
+        record_event(self.db, by=FUMISYNC, action="funding_expired", category="money",
+                     summary="Closed an unpaid top-up", dso_id=self.dso.id, entity_type="payment", entity_id=uuid4())
         record_event(self.db, by=support("Funmi"), action="changes_resent", category="support",
                      summary="Resent 2 failed changes to OpenDental", dso_id=self.dso.id,
                      entity_type="clinic", entity_id=uuid4())
@@ -373,58 +374,45 @@ class MoneyTestCase(AuditLogTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.treasury = Wallet(id=uuid4(), dso_id=self.dso.id, wallet_type=WalletType.DSO_TREASURY,
-                               status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=100000,
-                               external_wallet_address="0xtreasury", kyc_verified=True,
-                               external_wallet_password_encrypted=encrypt_secret("password"))
+                               name="Bright Smiles", status=WalletStatus.ACTIVE, currency="USD",
+                               cached_balance_minor=100000)
         self.harbour_wallet = Wallet(id=uuid4(), clinic_id=self.harbour.id, dso_id=self.dso.id,
-                                     wallet_type=WalletType.CLINIC, status=WalletStatus.ACTIVE, currency="USD",
-                                     cached_balance_minor=0, external_wallet_address="0xharbour", kyc_verified=True)
+                                     wallet_type=WalletType.CLINIC, name="Harbour", status=WalletStatus.ACTIVE,
+                                     currency="USD", cached_balance_minor=0)
         self.lagoon_wallet = Wallet(id=uuid4(), clinic_id=self.lagoon.id, wallet_type=WalletType.CLINIC,
-                                    status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0,
-                                    external_wallet_address="0xlagoon", kyc_verified=True)
+                                    name="Lagoon", status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0)
         self.db.add_all([self.treasury, self.harbour_wallet, self.lagoon_wallet])
         await self.db.commit()
 
 
 class TransferEventsTests(MoneyTestCase):
-    def transfers(self, **answer):
-        client = SimpleNamespace(make_inter_wallet_transfer=AsyncMock(
-            return_value={"result": True, "data": [{"TX_ID": "TRANSFER1"}]}, **answer))
-        return ToroForgeWalletTransferService(self.db, client)
+    async def send(self, amount="250", key="pay-1"):
+        return await WalletTransferService(self.db).transfer_from_dso_to_clinic(
+            dso_id=self.dso.id, clinic_id=self.harbour.id, to_address=self.harbour_wallet.address, amount=amount,
+            currency="USD", idempotency_key=key, initiated_by_user_id=self.tola.id)
 
-    async def send(self, service, key="pay-1"):
-        return await service.transfer_from_dso_to_clinic(dso_id=self.dso.id, clinic_id=self.harbour.id, amount="250",
-                                                         currency="USD", idempotency_key=key,
-                                                         initiated_by_user_id=self.tola.id)
-
-    async def test_money_sent_to_a_clinic_is_sending_then_reached_in_the_dsos_log(self):
-        # "Sending" is written before ToroForge is asked; "reached" once it confirms (owner, 2026-12-09).
-        await self.send(self.transfers())
-        self.assertEqual(self.lines(await self.dso_log()), [("tola", "Sending 250.00 USD to Harbour"),
-                                                            ("FumiSync (automatic)", "250.00 USD reached Harbour")])
+    async def test_money_sent_to_a_clinic_is_one_row_in_the_dsos_log(self):
+        # A move in FumiSync's ledger, done at once (owner, 2026-12-10): one row, by who sent it.
+        await self.send()
+        self.assertEqual(self.lines(await self.dso_log()), [("tola", "Sent 250.00 USD to Harbour")])
         self.assertEqual(await self.clinic_log(), [])  # the clinic's wallet ledger has it already
 
-    async def test_a_transfer_that_failed_says_so(self):
-        from app.infrastructure.providers.toroforge.exceptions import ToroForgeNotReachedError
-        with self.assertRaises(ToroForgeNotReachedError):
-            await self.send(self.transfers(side_effect=ToroForgeNotReachedError("down")))
-        rows = await self.dso_log()
-        self.assertEqual([(row["summary"], row["result"]) for row in reversed(rows)],
-                         [("Sending 250.00 USD to Harbour", "success"),
-                          ("Sending 250.00 USD to Harbour failed: ToroForge could not be reached; nothing was sent",
-                           "failed")])
-        self.assertEqual(await self.clinic_log(), [])
+    async def test_a_transfer_refused_writes_nothing(self):
+        from app.infrastructure.providers.toroforge.exceptions import ToroForgeValidationError
+        with self.assertRaises(ToroForgeValidationError):
+            await self.send(amount="2000")  # more than the treasury holds
+        self.assertEqual((await self.db.scalars(select(Audit_logs))).all(), [])
 
 
 class FundingEventsTests(MoneyTestCase):
-    def funding(self, address="0xlagoon", balance="10", **answer):
+    def funding(self, **answer):
         client = SimpleNamespace(
             initialize_payment=AsyncMock(return_value={"result": True, "txid": "TX1"}, **answer),
-            get_address_balance=AsyncMock(return_value={"result": True, "bal_dollar": balance}),
-            # As ToroForge really answers (test_toroforge_replies): result false, the paid record in it.
+            # As ToroForge really answers (test_toroforge_replies): result false, the paid record in it,
+            # paid into FumiSync's project wallet and minted.
             get_payment_by_txid=AsyncMock(return_value={"result": False, "data": [
-                {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": address, "TX_AmountToken": 10,
-                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1}]}),
+                {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": pay_to_address(), "TX_AmountToken": 10,
+                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, "ChainTXID": "0xminted"}]}),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
         return ToroForgeFundingService(self.db, client)
 
@@ -433,23 +421,22 @@ class FundingEventsTests(MoneyTestCase):
             wallet_id=wallet.id, request_id="fund-1", amount="10", currency="USD", payment_type="card",
             success_url="https://example.com/ok", cancel_url="https://example.com/no", started_by=person(user))
 
-    async def fund(self, wallet, user, address):
-        # ToroForge's balance shows what the wallet had plus the 10.00 USD deposit.
-        service = self.funding(address, balance=f"{wallet.cached_balance_minor / 100 + 10:.2f}")
+    async def fund(self, wallet, user):
+        service = self.funding()
         started = await self.start(service, wallet, user)
         await service.verify_wallet_deposit(wallet_id=wallet.id,
                                             payment_transaction_id=UUID(started["payment_transaction_id"]), txid="TX1",
                                             checked_by=person(user))
 
     async def test_the_dso_funding_its_wallet_is_in_the_dso_log(self):
-        await self.fund(self.treasury, self.tola, "0xtreasury")
+        await self.fund(self.treasury, self.tola)
         rows = await self.dso_log()
         self.assertEqual(self.lines(rows), [("tola", "Started adding 10.00 USD to the DSO's wallet"),
                                             ("tola", "10.00 USD added to the DSO's wallet")])
         self.assertEqual([row["action"] for row in reversed(rows)], ["funding_started", "funding_succeeded"])
 
     async def test_a_standalone_clinic_funding_its_wallet_is_in_its_log(self):
-        await self.fund(self.lagoon_wallet, self.femi, "0xlagoon")
+        await self.fund(self.lagoon_wallet, self.femi)
         self.assertEqual(self.lines(await self.clinic_log(self.lagoon)),
                          [("femi", "Started adding 10.00 USD to Lagoon's wallet"),
                           ("femi", "10.00 USD added to Lagoon's wallet")])
@@ -475,33 +462,20 @@ class FundingEventsTests(MoneyTestCase):
 
 class WalletEventsTests(AuditLogTestCase):
     async def test_a_new_wallet_is_in_its_owners_log(self):
-        keys = SimpleNamespace(create_keystore=AsyncMock(return_value="0xnew"), verify_key=AsyncMock(return_value=True))
-        names = SimpleNamespace(assert_name_available=AsyncMock(), set_name=AsyncMock(),
-                                get_address_for_name=AsyncMock(return_value="0xnew"))
-        wallets = ToroForgeWalletService(self.db, keys, names)
-        await wallets.create_and_provision_dso_wallet(dso_id=self.dso.id, username="brightsmiles",
-                                                      idempotency_key="wallet-1", initiated_by_user_id=self.tola.id)
-        self.assertEqual(self.lines(await self.dso_log()), [("tola", "Created the wallet brightsmiles")])
+        await WalletService(self.db).open_dso_wallet(dso_id=self.dso.id, name="Bright Smiles", by_user_id=self.tola.id)
+        self.assertEqual(self.lines(await self.dso_log()), [("tola", "Created the wallet Bright Smiles")])
 
     async def test_a_dso_clinics_wallet_is_in_the_clinic_log_only(self):
-        keys = SimpleNamespace(create_keystore=AsyncMock(return_value="0xnew"), verify_key=AsyncMock(return_value=True))
-        names = SimpleNamespace(assert_name_available=AsyncMock(), set_name=AsyncMock(),
-                                get_address_for_name=AsyncMock(return_value="0xnew"))
-        wallets = ToroForgeWalletService(self.db, keys, names)
-        await wallets.create_and_provision_clinic_wallet(clinic_id=self.harbour.id, username="harbour",
-                                                         idempotency_key="wallet-2", initiated_by_user_id=self.kemi.id)
-        self.assertEqual(self.lines(await self.clinic_log()), [("kemi", "Created the wallet harbour")])
+        await WalletService(self.db).open_clinic_wallet(clinic_id=self.harbour.id, name="Harbour",
+                                                        by_user_id=self.kemi.id)
+        self.assertEqual(self.lines(await self.clinic_log()), [("kemi", "Created the wallet Harbour")])
+        self.assertEqual(await self.dso_log(), [])
 
     async def test_whoever_creates_the_clinics_wallet_is_named_a_manager_too(self):
         ola = await self.user("ola")
         await self.role(ola, self.harbour, RoleType.MANAGER)
-        keys = SimpleNamespace(create_keystore=AsyncMock(return_value="0xnew"), verify_key=AsyncMock(return_value=True))
-        names = SimpleNamespace(assert_name_available=AsyncMock(), set_name=AsyncMock(),
-                                get_address_for_name=AsyncMock(return_value="0xnew"))
-        wallets = ToroForgeWalletService(self.db, keys, names)
-        await wallets.create_and_provision_clinic_wallet(clinic_id=self.harbour.id, username="harbour",
-                                                         idempotency_key="wallet-3", initiated_by_user_id=ola.id)
-        self.assertEqual(self.lines(await self.clinic_log()), [("ola", "Created the wallet harbour")])
+        await WalletService(self.db).open_clinic_wallet(clinic_id=self.harbour.id, name="Harbour", by_user_id=ola.id)
+        self.assertEqual(self.lines(await self.clinic_log()), [("ola", "Created the wallet Harbour")])
         self.assertEqual(await self.dso_log(), [])
 
 

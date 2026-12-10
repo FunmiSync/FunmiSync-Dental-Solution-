@@ -11,7 +11,7 @@ from app.infrastructure.cache.toroforge_billing_cache import (
     dso_billing_cache_key, dso_billing_scope,
 )
 from app.infrastructure.cache.versioned import cached
-from app.models.entities import BillingSubscription, LedgerDirection, LedgerEntryType, LedgerStatus, PaymentTransaction, PaymentTransactionStatus, RegisteredClinics, ScopeType, SubscriptionStatus, Wallet, WalletLedgerEntry, WalletTransfer, WalletTransferStatus, WalletType
+from app.models.entities import BillingSubscription, LedgerDirection, LedgerEntryType, LedgerStatus, PaymentTransaction, PaymentTransactionStatus, RegisteredClinics, ScopeType, SubscriptionStatus, Wallet, WalletLedgerEntry, WalletType
 from app.schemas.api import toroforge_billing_subscription_out, toroforge_clinic_billing_out, toroforge_dso_billing_out, toroforge_wallet_ledger_row_out, toroforge_wallet_read_item_out
 
 
@@ -95,12 +95,12 @@ def optional_money_display_string(
 def wallet_label(*, wallet: Wallet, clinic_name: str | None = None) -> str:
     if wallet.wallet_type == WalletType.DSO_TREASURY:
         return "DSO Treasury"
-    return clinic_name or wallet.external_wallet_username or "Clinic Wallet"
+    return clinic_name or wallet.name
 
 
 def event_label(entry_type: LedgerEntryType) -> str:
     labels = {
-        LedgerEntryType.TOP_UP: "ToroForge wallet top-up",
+        LedgerEntryType.TOP_UP: "Wallet top-up",
         LedgerEntryType.TRANSFER_OUT: "Funded clinic wallet",
         LedgerEntryType.TRANSFER_IN: "Treasury allocation received",
         LedgerEntryType.SUBSCRIPTION_CHARGE: "FumiSync subscription",
@@ -203,7 +203,7 @@ def ledger_event_label(
         return f"Received from {source_name}" if source_name else "Treasury allocation received"
 
     if entry.entry_type == LedgerEntryType.TOP_UP:
-        return "ToroForge wallet top-up"
+        return "Wallet top-up"
 
     return event_label(entry.entry_type)
 
@@ -231,21 +231,23 @@ def to_wallet_item(
             amount_minor=wallet.cached_balance_minor,
             currency=wallet.currency,
         ),
-        external_wallet_username=wallet.external_wallet_username,
-        external_wallet_address=wallet.external_wallet_address,
+        name=wallet.name,
+        address=wallet.address,
         auto_debit_enabled=wallet.auto_debit_enabled,
-        last_balance_sync_at=wallet.last_balance_sync_at,
     )
 
 
-# A top-up nobody paid in time, closed by the worker (billing.top_up_confirmation). Its ledger
-# row is failed (no money moved); the wallet's activity calls it "expired".
+# A top-up closed unpaid (billing.top_up_confirmation): nobody paid it in time (closed by the
+# worker), or the payer cancelled on ToroForge's checkout page. Its ledger row is failed (no money
+# moved); the wallet's activity calls it "expired" or "cancelled".
 EXPIRED_STAGE = "expired_unpaid"
+CANCELLED_STAGE = "cancelled_unpaid"
+CLOSED_UNPAID_STATUS = {EXPIRED_STAGE: "expired", CANCELLED_STAGE: "cancelled"}
 
 
 def ledger_row_status(entry: WalletLedgerEntry) -> str:
-    if entry.status == LedgerStatus.FAILED and (entry.details or {}).get("stage") == EXPIRED_STAGE:
-        return "expired"
+    if entry.status == LedgerStatus.FAILED:
+        return CLOSED_UNPAID_STATUS.get((entry.details or {}).get("stage"), entry.status.value)
     return entry.status.value
 
 
@@ -472,12 +474,9 @@ async def _build_dso_billing_command_center(db: AsyncSession, *, dso_id: UUID) -
         or 0
     )
 
-    # Transfers ToroForge has not confirmed yet hold their amounts: the money may have moved
-    # (owner, 2026-12-09; billing.wallet_transfer_service). What is left is what can be sent.
-    confirming_minor = int(await db.scalar(select(func.coalesce(func.sum(WalletTransfer.amount_minor), 0)).where(
-        WalletTransfer.from_wallet_id == treasury_wallet.id,
-        WalletTransfer.status == WalletTransferStatus.PENDING)) or 0)
-    available_minor = max(treasury_wallet.cached_balance_minor - confirming_minor, 0)
+    # A transfer is done the moment it is saved (billing.wallet_transfer_service): the whole
+    # balance can be sent.
+    available_minor = treasury_wallet.cached_balance_minor
 
     # The DSO's own activity only (owner, 2026-12-09). Its clinics' wallets carry its id too, so
     # "every wallet of this DSO" put each clinic's entries, and their balances, under the treasury;
@@ -514,9 +513,6 @@ async def _build_dso_billing_command_center(db: AsyncSession, *, dso_id: UUID) -
             amount_minor=available_minor,
             currency=treasury_wallet.currency,
         ),
-        confirming_minor=confirming_minor,
-        confirming_display=money_display_string(amount_minor=confirming_minor, currency=treasury_wallet.currency)
-        if confirming_minor else None,
         clinic_wallet_count=len(clinic_wallets),
         clinic_wallets=clinic_wallets,
         wallet_inflow_this_month_minor=wallet_inflow_this_month_minor,

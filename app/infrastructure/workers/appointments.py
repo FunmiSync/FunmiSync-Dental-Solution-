@@ -16,14 +16,20 @@ from app.infrastructure import line_queue
 from app.infrastructure.clinic_lock import ClinicBusyError, clinic_sync_lock
 from app.infrastructure import http_client
 from app.infrastructure.database import worker_session
+from app.infrastructure.providers.toroforge.client import ToroForgeClient
+from app.infrastructure.providers.toroforge.config import get_toroforge_config
+from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
 from app.infrastructure.queue import async_redis
 from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, signup
 from app.services import reconciliation_service as reconciliation
-from app.services.billing import top_up_confirmation, transfer_confirmation
+from app.services.billing import project_wallet, top_up_confirmation
 
 logger = logging.getLogger(__name__)
 
 MAX_ROUNDS = 5  # turns one job takes before going to the back of the queue
+# Set for a day once the project wallet was compared with the balances (_check_project_wallet).
+PROJECT_WALLET_CHECKED = "fumisync:project-wallet-checked"
+DAY = 24 * 60 * 60
 
 
 def work_through_clinic_job(clinic_id: UUID):
@@ -50,6 +56,7 @@ async def sweep() -> dict:
     await _ring_first_loads()
     await _ring_stuck_actions()
     await _forget_old_account_rows()
+    await _check_project_wallet()
     return {"status": "swept", "woken": len(woken)}
 
 
@@ -67,18 +74,44 @@ async def _ring_first_loads() -> None:
 
 
 async def _ring_stuck_actions() -> None:
-    """Outside actions whose outcome is unknown, transfers closed as not sent still watched, and
-    top-ups nobody finished paying: settled from their providers by their own job
+    """Outside actions whose outcome is unknown, and top-ups nobody finished paying: settled from
+    their providers by their own job
     (workers.stuck_actions), so no command needs running (owner, 2026-12-09). Its trouble never
     stops the sweep."""
     try:
         async with worker_session() as db:
-            stuck = bool(await reconciliation.list_unknown_outcomes(db) or await transfer_confirmation.watched(db)
-                         or await top_up_confirmation.any_due(db))
+            stuck = bool(await reconciliation.list_unknown_outcomes(db) or await top_up_confirmation.any_due(db))
         if stuck:
             await line_queue.ring_stuck_actions()
     except Exception:
         logger.exception("Could not look for stuck actions")
+
+
+async def _check_project_wallet() -> None:
+    """Once a day: does FumiSync's project wallet hold at least every customer's balance
+    (billing.project_wallet)? A shortfall is an error for our team. Done only when ToroForge
+    answered: if it did not, the next sweep asks again. Its trouble never stops the sweep."""
+    try:
+        if await async_redis.exists(PROJECT_WALLET_CHECKED):
+            return
+        client = ToroForgeClient(config=get_toroforge_config(), breaker=ToroForgeClient.toroforge_breaker)
+        try:
+            async with worker_session() as db:
+                found = await project_wallet.compare(db, ToroForgePaymentClient(client))
+        finally:
+            await client.aclose()
+        await async_redis.set(PROJECT_WALLET_CHECKED, "1", ex=DAY)
+    except Exception as exc:
+        # Only the kind: ToroForge's refusals can repeat the address back.
+        logger.warning("Could not compare the project wallet with the balances (%s); the next sweep tries again",
+                       type(exc).__name__)
+        return
+    numbers = {"currency": found.currency, "balances_minor": found.balances_minor,
+               "project_minor": found.project_minor, "short_minor": found.short_minor}
+    if found.short_minor:
+        logger.error("The project wallet holds less than the customers' balances together", extra=numbers)
+    else:
+        logger.info("The project wallet covers the customers' balances", extra=numbers)
 
 
 async def _forget_old_account_rows() -> None:

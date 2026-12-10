@@ -27,6 +27,7 @@ from app.security.encryption import decode_json_secret
 from app.services.audit_logs import person
 from app.services.billing import funding_receipts
 from app.services.billing.funding_service import ToroForgeFundingService
+from app.services.billing.project_wallet import pay_to_address
 from test_clinic_team import ClinicTeamTestCase, setUpModule, tearDownModule  # noqa: F401 (the module's guard)
 
 RECEIPT = dict(name="Ọlọ́ṣẹ Adébáyọ̀", email="seun@clinic.example", receipt_number="3f2a9c1e-7b4d-4c2a-9e1f-5a6b7c8d9e0f",
@@ -116,11 +117,10 @@ class FundingReceiptTestCase(ClinicTeamTestCase):
         await self.role(self.bayo, self.lagoon, RoleType.STAFF)
         self.lagoon.clinic_timezone = "Africa/Lagos"
         self.treasury = Wallet(id=uuid4(), dso_id=self.dso.id, wallet_type=WalletType.DSO_TREASURY,
-                               status=WalletStatus.ACTIVE, external_wallet_address="0xtreasury", kyc_verified=True,
-                               currency="USD", cached_balance_minor=20000)
+                               name="Bright Smiles", status=WalletStatus.ACTIVE, currency="USD",
+                               cached_balance_minor=20000)
         self.lagoon_wallet = Wallet(id=uuid4(), clinic_id=self.lagoon.id, wallet_type=WalletType.CLINIC,
-                                    status=WalletStatus.ACTIVE, external_wallet_address="0xlagoon", kyc_verified=True,
-                                    currency="USD", cached_balance_minor=0)
+                                    name="Lagoon", status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0)
         self.db.add_all([self.treasury, self.lagoon_wallet])
         await self.db.commit()
         self.rung = AsyncMock()
@@ -131,16 +131,14 @@ class FundingReceiptTestCase(ClinicTeamTestCase):
 
     def service(self, wallet, *, amount="500", fee=1393, **record):
         """ToroForge as it really answers (test_toroforge_replies): the start's "txid", then a lookup
-        saying result false with TX1's record in it, paid (amount in dollars, the fee in cents), and
-        the wallet's Toronet balance with the deposit in it."""
-        found = {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": wallet.external_wallet_address,
+        saying result false with TX1's record in it, paid into FumiSync's project wallet and minted
+        (amount in dollars, the fee in cents)."""
+        found = {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": pay_to_address(),
                  "TX_AmountToken": amount, **({"TX_Fee": fee} if fee is not None else {}),
-                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, **record}
+                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, "ChainTXID": "0xminted", **record}
         client = SimpleNamespace(
             initialize_payment=AsyncMock(return_value={"result": True, "txid": "TX1",
                                                        "url": "https://checkout.example/pay"}),
-            get_address_balance=AsyncMock(return_value={
-                "result": True, "bal_dollar": f"{wallet.cached_balance_minor / 100 + float(amount):.2f}"}),
             get_payment_by_txid=AsyncMock(return_value={"result": False, "data": [found],
                                                         "message": "fiat transactions for 'TX1' has been queried"}),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))

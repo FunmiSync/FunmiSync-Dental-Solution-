@@ -20,7 +20,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from local_database import close_local_session, fake_async_session, local_session
 from app.models.entities import Audit_logs as AuditLogs, ClinicFirstLoad, ClinicIntegrations, Dso, MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
 from app.schemas.api import cliniccreate
-from app.security.encryption import decode_secret, encrypt_secret
+from app.security.encryption import decode_secret
 from app.security.oauth2 import hashpassword
 from app.security.rbac import can_manage_clinic
 from app.services import invite_service
@@ -577,49 +577,22 @@ class WalletAccessThenServiceTests(ServiceTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         from app.models.entities import Wallet, WalletStatus, WalletType
-        self.Wallet = Wallet
-        from app.security.encryption import encrypt_secret
-        wallet = Wallet(id=uuid4(), clinic_id=uuid4(), wallet_type=WalletType.CLINIC, status=WalletStatus.ACTIVE,
-                        currency="USD", cached_balance_minor=0, external_wallet_address="0xabc", kyc_verified=False,
-                        external_wallet_password_encrypted=encrypt_secret("shown-for-kyc"))
+        wallet = Wallet(id=uuid4(), clinic_id=uuid4(), wallet_type=WalletType.CLINIC, name="Harbour",
+                        status=WalletStatus.ACTIVE, currency="USD", cached_balance_minor=0)
         self.db.add(wallet)
-        self.checker = Users(id=uuid4(), full_name="checker", email="checker@example.com", password="x")
-        self.db.add(self.checker)
         await self.db.commit()
-        self.wallet_id, self.checker_id = wallet.id, self.checker.id
+        self.wallet_id = wallet.id
         self.db.expunge_all()
 
-    async def kyc_status_after_access_check(self, verified):
-        from app.security.wallet_access import get_wallet_for_access_check
-        from app.services.billing.kyc_service import ToroForgeKYCService
-        checked = await get_wallet_for_access_check(db=self.db, wallet_id=self.wallet_id)  # the endpoint keeps it
-        from app.services.billing.wallet_service import ToroForgeWalletService
-        # Verified for the first time: the wallet also gets its new password (tests/test_wallet_kyc.py).
-        keystore = SimpleNamespace(update_key_password=AsyncMock(return_value={"result": True}))
-        wallets = ToroForgeWalletService(self.db, keystore, AsyncMock())
-        service = ToroForgeKYCService(self.db, SimpleNamespace(
-            check_address_verified=AsyncMock(return_value={"verified": verified})), wallets=wallets)
-        checker = await self.db.get(Users, self.checker_id)
-        with patch("app.services.billing.wallet_service.invalidate_billing_scope", AsyncMock()):
-            result = await service.check_wallet_kyc_status(wallet_id=self.wallet_id, checked_by=checker)
-        return checked, result
-
-    async def test_refreshing_kyc_status_works_when_the_provider_changes_it(self):
-        # Regression: /kyc-status?refresh=true failed with MissingGreenlet on Render.
-        _, (status, verified) = await self.kyc_status_after_access_check(True)
-        self.assertEqual((status["verified"], verified), (True, True))
-        self.assertTrue(await self.db.scalar(select(self.Wallet.kyc_verified).where(self.Wallet.id == self.wallet_id)))
-
-    async def test_refreshing_kyc_status_works_when_nothing_changes(self):
-        _, (_, verified) = await self.kyc_status_after_access_check(False)
-        self.assertFalse(verified)
-
     async def test_the_access_check_loads_the_whole_wallet(self):
+        # Regression: the check once loaded only some columns; a service's refresh() of that same
+        # wallet then reloaded only those, and reading another failed with MissingGreenlet on Render.
         from sqlalchemy import inspect
-        checked, _ = await self.kyc_status_after_access_check(True)
+        from app.security.wallet_access import get_wallet_for_access_check
+        checked = await get_wallet_for_access_check(db=self.db, wallet_id=self.wallet_id)
         await self.db.refresh(checked)
         self.assertEqual(inspect(checked).unloaded, set())
-        self.assertEqual(checked.currency, "USD")  # readable without a lazy load
+        self.assertEqual((checked.currency, checked.name), ("USD", "Harbour"))  # readable without a lazy load
 
 
 class AuthenticationServiceTests(unittest.IsolatedAsyncioTestCase):

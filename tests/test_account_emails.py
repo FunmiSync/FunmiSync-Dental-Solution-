@@ -85,9 +85,6 @@ SAMPLES = {
                                crm_note="Anything booked or changed in GoHighLevel while it was off was not received: "
                                         "save it again in GoHighLevel to sync it.",
                                link="https://app.fumisync.test"),
-    "transfer_update": dict(name="Tola Adeyemi", state="arrived", amount="25.00 USD", clinic="Harbour Dental",
-                            detail="Your transfer of 25.00 USD to Harbour Dental arrived. ToroForge took longer than "
-                                   "usual to confirm it.", link="https://app.fumisync.test"),
     "funding_receipt": dict(name="Tola Adeyemi", email="tola@clinic.com",
                             receipt_number="3f2a9c1e-7b4d-4c2a-9e1f-5a6b7c8d9e0f", paid_on="10 December 2026",
                             paid_at="10 Dec 2026, 14:03 UTC", method="Card", wallet="Bright Smiles",
@@ -133,19 +130,6 @@ class MessageTests(unittest.TestCase):
         self.assertIn("Marina Dental&#x27;s keys", email.html)
         email = messages.render("clinic_switched_off", {**SAMPLES["clinic_switched_off"], "sending": None})
         self.assertNotIn("sending", email.text.split("--")[0])
-
-    def test_the_transfer_email_says_what_became_of_it_in_its_subject_and_words(self):
-        subjects = {"arrived": "Your 25.00 USD to Harbour Dental arrived",
-                    "not_sent": "Your 25.00 USD to Harbour Dental was not sent",
-                    "checking": "Your 25.00 USD to Harbour Dental is still being confirmed",
-                    "arrived_late": "Your 25.00 USD to Harbour Dental arrived after all"}
-        for state, subject in subjects.items():
-            with self.subTest(state=state):
-                email = messages.render("transfer_update", {**SAMPLES["transfer_update"], "state": state})
-                self.assertEqual(email.subject, subject)
-                self.assertIn("Hi Tola Adeyemi,", email.text)
-                self.assertIn(SAMPLES["transfer_update"]["detail"], email.text)  # the bell's own words
-                self.assertIn("https://app.fumisync.test", email.text)
 
     def test_the_sign_up_code_is_in_the_subject_and_large_in_the_email(self):
         email = messages.render("signup_code", SAMPLES["signup_code"])

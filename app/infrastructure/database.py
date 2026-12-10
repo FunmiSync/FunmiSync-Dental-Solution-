@@ -143,7 +143,7 @@ REQUIRED_SCHEMA = (
     "SELECT clinic_id, stage, test_at, untested_since, problem, read_at, appointments, queued "
     "FROM clinic_first_loads LIMIT 0",  # f4a100000013
     "SELECT first_load FROM inbound_events LIMIT 0",  # f4a100000013
-    "SELECT next_check_at, person_told_at FROM wallet_transfers LIMIT 0",  # f4a100000014
+    "SELECT name, address FROM wallets LIMIT 0",  # f4a100000019 (f4a100000014's transfer columns are gone)
     "SELECT fee_minor FROM payment_transactions LIMIT 0",  # f4a100000015
     "SELECT changes_resend_from FROM clinic_integrations LIMIT 0",  # f4a100000016
     "SELECT started_by_user_id, provider_fee_minor FROM payment_transactions LIMIT 0",  # f4a100000017
@@ -155,14 +155,24 @@ REQUIRED_SCHEMA = (
 REQUIRED_INDEXES = {
     "registered_clinics": ("uq_dso_clinic_number", "uq_standalone_clinic_name"),
     "member_invites": ("uq_pending_dso_invite", "uq_pending_clinic_invite"),
+    "wallets": ("uq_wallet_address",),  # a wallet's address, never two alike (f4a100000019)
 }
 
 
+def _index_names(connection, table: str) -> set[str]:
+    """Every index on the table, by name. SQLAlchemy's SQLite reader skips an index on an
+    expression, so SQLite's own catalog is read instead."""
+    if connection.dialect.name == "sqlite":
+        rows = connection.exec_driver_sql("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?",
+                                          (table,))
+        return {row[0] for row in rows}
+    return {index["name"] for index in inspect(connection).get_indexes(table)}
+
+
 def _missing_indexes(connection) -> list[str]:
-    inspector = inspect(connection)
     missing = []
     for table, names in REQUIRED_INDEXES.items():
-        present = {index["name"] for index in inspector.get_indexes(table)}
+        present = _index_names(connection, table)
         missing += [name for name in names if name not in present]
     return missing
 

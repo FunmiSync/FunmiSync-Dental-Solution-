@@ -7,12 +7,14 @@ from a real top-up (2026-12-10: $5.00 by card through Stripe, started and not pa
   "url" (the docs' "TX_ID" is still read);
 - looking it up (getfiattransactions_txid) answers "result": false even when it found it ("...
   has been queried"), so its records are read whatever "result" says;
-- a record's TX_AmountToken is what goes into the wallet, in whole units (5 for $5.00). TX_Amount
-  and TX_Fee are Stripe's: the card charge and its processing fee, in cents (657.5 and 157.5);
+- a record's TX_AmountToken is what is minted into the address paid, in whole units (5 for $5.00).
+  TX_Amount and TX_Fee are Stripe's: the card charge and its processing fee, in cents (657.5 and
+  157.5);
 - unpaid, TX_StatusID, TX_Approved and TX_PaidAmount are 0 and there is no chain transaction.
 
-A paid record has not been seen yet: any sign of payment counts as paid, and the money is still
-added only once Toronet shows it in the wallet (funding_service.record_verified_funding_success).
+A paid record has not been seen yet, so paid() asks for both: a chain transaction (the money was
+minted into FumiSync's project wallet) and every sign of payment above 0. Only then is the
+customer's balance credited (funding_service.record_verified_funding_success).
 """
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -42,6 +44,13 @@ def start_txid(reply: Any) -> str | None:
             if found:
                 return found
     return None
+
+
+def answered(answer: Any) -> bool:
+    """A lookup ToroForge really answered: its records come as a list, empty when it found none.
+    A reply without one (an error message while its API is down) says nothing about the payment,
+    so nothing may be decided on it: it is asked again later."""
+    return isinstance(answer, dict) and isinstance(answer.get("data"), list)
 
 
 def records(answer: Any) -> list[dict]:
@@ -85,3 +94,21 @@ def unpaid(record: dict) -> bool:
     except ArithmeticError:
         return False
     return not any(record.get(field) for field in CHAIN_FIELDS)
+
+
+def paid(record: dict) -> bool:
+    """ToroForge shows the payment made and its money on chain: a top-up is credited on this alone
+    (owner, 2026-12-10). Every customer's money is in FumiSync's one project wallet, so that
+    wallet's balance cannot say whose payment arrived; the payment's own record must.
+
+    The chain transaction that minted the money into the project wallet must be there, and all
+    three signs of payment must be there and above zero (approved, a status past 0, an amount
+    paid): a field ToroForge leaves out is no proof, so the record waits. Nothing is credited on
+    a guess. Only unpaid records have been seen so far (they carry all three fields), so the first
+    real paid top-up confirms these fields."""
+    if not isinstance(record, dict) or not any(record.get(field) for field in CHAIN_FIELDS):
+        return False
+    try:
+        return all(field in record and Decimal(str(record[field] or 0)) > 0 for field in PAID_FIELDS)
+    except ArithmeticError:
+        return False

@@ -2402,13 +2402,25 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
             await connection.execute(text("ALTER TABLE audit_logs DROP COLUMN actor_name"))  # f4a100000006
         self.assertEqual(await self.ready(), (False, "Database schema upgrade required"))
 
+    async def test_not_ready_without_the_wallet_names_or_addresses(self):
+        from sqlalchemy import text
+        for column in ("name", "address"):  # f4a100000019
+            with self.subTest(column=column):
+                async with self.engine.begin() as connection:
+                    if column == "address":
+                        await connection.execute(text("DROP INDEX uq_wallet_address"))
+                    await connection.execute(text(f"ALTER TABLE wallets DROP COLUMN {column}"))
+                self.assertEqual(await self.ready(), (False, "Database schema upgrade required"))
+                await close_local_session(self.db, self.engine)
+                self.db, self.engine = await local_session()  # a fresh database for the next one
+
     async def test_not_ready_without_the_indexes_that_refuse_duplicates(self):
         # f4a100000004 adds no table or column, only these: a check of tables and columns
         # alone would call a database without them ready, and two registrations of the same
         # clinic at the same moment would both go in.
         from sqlalchemy import text
         for index in ("uq_dso_clinic_number", "uq_standalone_clinic_name", "uq_pending_dso_invite",
-                      "uq_pending_clinic_invite"):
+                      "uq_pending_clinic_invite", "uq_wallet_address"):
             with self.subTest(index=index):
                 async with self.engine.begin() as connection:
                     await connection.execute(text(f"DROP INDEX {index}"))
