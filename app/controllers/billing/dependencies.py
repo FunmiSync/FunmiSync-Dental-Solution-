@@ -32,18 +32,23 @@ async def _toroforge_client() -> AsyncIterator[ToroForgeClient]:
         await client.aclose()
 
 
+def _wallet_service(db: AsyncSession, client: ToroForgeClient) -> ToroForgeWalletService:
+    return ToroForgeWalletService(
+        db=db,
+        keystore_client=ToroForgeKeyStoreClient(client),
+        tns_client=ToroForgeTNSClient(client),
+    )
+
+
 async def get_toroforge_wallet_service(db: AsyncSession = Depends(get_db)) -> AsyncIterator[ToroForgeWalletService]:
     async with _toroforge_client() as client:
-        yield ToroForgeWalletService(
-            db=db,
-            keystore_client=ToroForgeKeyStoreClient(client),
-            tns_client=ToroForgeTNSClient(client),
-        )
+        yield _wallet_service(db, client)
 
 
 async def get_toroforge_kyc_service(db: AsyncSession = Depends(get_db)) -> AsyncIterator[ToroForgeKYCService]:
     async with _toroforge_client() as client:
-        yield ToroForgeKYCService(db=db, kyc_client=ToroForgeKYCClient(client))
+        # The wallet service: once KYC is verified, the wallet gets a new password.
+        yield ToroForgeKYCService(db=db, kyc_client=ToroForgeKYCClient(client), wallets=_wallet_service(db, client))
 
 
 async def get_toroforge_funding_service(db: AsyncSession = Depends(get_db)) -> AsyncIterator[ToroForgeFundingService]:

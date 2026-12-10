@@ -3,6 +3,8 @@ import logging
 from dataclasses import dataclass , field
 from enum import Enum
 
+from app.domain.operations import RequestNotSent
+
 logger = logging.getLogger(__name__)
 
 class CircuitBreakerState(str, Enum):
@@ -11,8 +13,8 @@ class CircuitBreakerState(str, Enum):
     HALF_OPEN = "half_open"
 
 
-class CircuitBreakerOpenError(Exception):
-    pass
+class CircuitBreakerOpenError(RequestNotSent):
+    """Raised before anything is sent: the provider failed too often recently."""
 
 
 @dataclass
@@ -126,6 +128,15 @@ class CircuitBreaker:
             },
         )
 
+    def abandon(self) -> None:
+        """A call this breaker let through ended without a verdict on the provider: it was
+        cancelled, or our own code failed before it could say. Frees its half-open trial slot
+        so the next call may try; counts nothing for or against the provider."""
+        if self.state == CircuitBreakerState.HALF_OPEN and self.half_open_in_flight > 0:
+            self.half_open_in_flight -= 1
+            logger.info("Circuit breaker trial call ended without a verdict; slot freed",
+                        extra={"breaker_name": self.name})
+
     def assert_request_allowed(self) -> None:
         if not self.allow_request():
             raise CircuitBreakerOpenError(
@@ -143,6 +154,42 @@ class CircuitBreaker:
     @property
     def is_half_open(self) -> bool:
         return self.state == CircuitBreakerState.HALF_OPEN
+
+
+class BreakerCall:
+    """One call the breaker let through (allow_request() said yes), reported exactly once.
+
+        with BreakerCall(breaker) as call:
+            ... call.success() or call.failure()
+
+    When half-open, the breaker lets a single trial call through and refuses the rest until
+    that call reports. If the block ends without a report (the task was cancelled, our own
+    code raised), leaving it frees the slot: otherwise the breaker would wait forever for a
+    report that never comes, and refuse every call until the process restarts. A second
+    report of the same call is ignored. breaker may be None (a client without one)."""
+
+    def __init__(self, breaker: CircuitBreaker | None):
+        self._breaker = breaker
+        self._reported = breaker is None
+
+    def success(self) -> None:
+        if not self._reported:
+            self._reported = True
+            self._breaker.success()
+
+    def failure(self) -> None:
+        if not self._reported:
+            self._reported = True
+            self._breaker.on_failure()
+
+    def __enter__(self) -> "BreakerCall":
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        if not self._reported:
+            self._reported = True
+            self._breaker.abandon()
+        return False  # never swallows the exception
 
 
 # Backward-compatible aliases for existing imports in the repo.

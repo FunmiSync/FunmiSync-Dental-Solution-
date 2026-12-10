@@ -15,6 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from app.infrastructure.queue import async_redis
 from app.infrastructure.streams import close_pubsub
 from app.security.oauth2 import get_stream_token_from_request
+from app.services.sync_log_events import SYNC_LOGS_CHANGED
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ async def _sync_log_events(request: Request, *, channel: str, revalidate: Callab
             await revalidate()
 
             if message and message.get("type") == "message":
-                yield f"event: sync_logs_changed\ndata: {message['data']}\n\n"
+                yield f"event: {SYNC_LOGS_CHANGED}\ndata: {message['data']}\n\n"
             else:
                 yield ": keep-alive\n\n"
 

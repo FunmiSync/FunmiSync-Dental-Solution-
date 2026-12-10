@@ -19,7 +19,9 @@ def verify_webhook_secret_header (*, provided_secret: str| None, stored_secret_e
     if expected_secret is None:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Webhook secret could not be decoded")
 
-    if not hmac.compare_digest(provided_secret.strip(), expected_secret):
+    # As bytes: compare_digest refuses text that is not plain ASCII (TypeError, a 500), so a
+    # header with an accent in it crashed the check instead of failing it.
+    if not hmac.compare_digest(provided_secret.strip().encode(), expected_secret.encode()):
         raise HTTPException(status_code= status.HTTP_403_FORBIDDEN, detail= "Invalid webhook secret")
     
     

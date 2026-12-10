@@ -11,9 +11,34 @@ from uuid import UUID
 Datestr = Annotated[str, StringConstraints(pattern=r"^\d{4}-\d{2}-\d{2}$")]
 
 def _username(value):
+    """A DSO's or clinic's name."""
     value = value.strip()
     if not value or len(value) > 128:
         raise ValueError("Name must contain 1 to 128 characters")
+    return value
+
+
+# A link, a web address or an email address, or markup: none belong in a person's name. Names
+# go into emails to other people ("{name} invited you"), so they must not carry a link.
+_LINK_OR_EMAIL = re.compile(r"@|<|>|://|www\.|\b[a-z0-9-]+\.[a-z]{2,}\b", re.IGNORECASE)
+
+
+def full_name_value(value: str) -> str:
+    """A person's full name as FumiSync keeps it: spaces tidied, 2 to 80 characters, and no link
+    or email address inside (owner, 2026-12-08). Raises ValueError."""
+    value = " ".join(value.split())
+    if not 2 <= len(value) <= 80:
+        raise ValueError("Full name must be 2 to 80 characters")
+    if _LINK_OR_EMAIL.search(value):
+        raise ValueError("A full name can't contain a link, an email address, or < >")
+    return value
+
+
+def _code(value: str) -> str:
+    """The 6-digit code from an email, spaces allowed (people copy "123 456")."""
+    value = "".join(value.split())
+    if not re.fullmatch(r"\d{6}", value):
+        raise ValueError("Enter the 6-digit code from the email")
     return value
 
 
@@ -22,47 +47,8 @@ def _password(value):
         raise ValueError("Password must be nonempty and at most 72 UTF-8 bytes")
 
 
-def _valid_times(day, start, end):
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
-        raise ValueError("Date must use YYYY-MM-DD")
-    date.fromisoformat(day)
-    for value in (start, end):
-        if not re.fullmatch(r"\d{2}:\d{2}(:\d{2})?", value):
-            raise ValueError("Appointment time must use HH:MM or HH:MM:SS")
-    a, b = time.fromisoformat(start), time.fromisoformat(end)
-    seconds = (b.hour-a.hour)*3600 + (b.minute-a.minute)*60 + b.second-a.second
-    if seconds <= 0 or seconds > 32400 or seconds % 300:
-        raise ValueError("Appointment duration must be positive, five-minute aligned and at most nine hours")
 
 
-class Webhook_requests(BaseModel):
-    event_id : str
-    contact_id : str 
-    commslog: str
-    status : str
-    Date : str 
-    start_time : str
-    end_time: str   
-    first_name: str 
-    last_name : str 
-    BirthDate: str 
-    Gender: str 
-    Notes: Optional[str] = None 
-    pop_up: Optional[str] = None 
-    calendar_id : str 
-    Note : str 
-    WirelessPhone:str 
-    Email: EmailStr 
-    PriProv:str
-
-    @model_validator(mode="after")
-    def valid_event(self):
-        for name in ("event_id", "contact_id", "calendar_id", "status", "first_name", "last_name"):
-            if not getattr(self, name).strip() or len(getattr(self, name)) > 255:
-                raise ValueError(f"{name} must be nonempty and at most 255 characters")
-        _valid_times(self.Date, self.start_time, self.end_time)
-        date.fromisoformat(self.BirthDate)
-        return self
 
 
 class webhook_response(BaseModel):
@@ -71,6 +57,26 @@ class webhook_response(BaseModel):
     message: str
     clinic: UUID
     crm_type: str
+
+
+class practice_webhook_response(BaseModel):
+    """What the dental system's webhook is told: how many changes it sent, and how many joined the
+    clinic's line (the rest cannot change anything in the CRM)."""
+    status: int
+    received: int
+    queued: int
+    clinic: UUID
+
+
+class shared_practice_webhook_response(BaseModel):
+    """What the webhook of a DSO's shared dental-system database is told: how many changes it sent,
+    how many joined their clinics' lines, and how many were dropped because their clinic does not
+    take changes (not registered, switched off, or its first load not finished)."""
+    status: int
+    received: int
+    queued: int
+    ignored: int
+    dso: UUID
 
 
 
@@ -85,59 +91,17 @@ class patient_model(BaseModel):
     position: Optional[str] = None
 
 
-class Appointments_create(BaseModel):
-    PatNum:int
-    Pattern: str 
-    AptDateTime : str
-    Op: str
-    AptStatus: str
-    Note: Optional[str] = None
 
-class Appointments_update(  BaseModel):
-    Pattern : str 
-    AptDateTime : str 
-    Op : str 
-    AptStatus : str 
-    Note : Optional[str] = None  # replaces OpenDental's note when given
 
-class create_commslogs(BaseModel):
-    commlogs : str 
-    PatNum : int 
 
-class create_pop_ups(BaseModel):
-    pop_ups: str 
-    PatNum :int 
 
 
 
 ###########################################  GHL  WORKKS 
 
-class create_contact_ghl(BaseModel):
-    firstName: str 
-    lastName:str
-    email: EmailStr
-    phone:str 
-    dateOfBirth: Datestr
 
-class create_appointment_ghl(BaseModel):
-    calendarId: str 
-    locationId: str 
-    contactId : str 
-    startTime : str 
-    endTime : str 
-    ignoreFreeSlotValidation : Literal[True]
-    assignedUserId : str 
-    appointmentStatus : str 
     
 
-class update_appointment_ghl(BaseModel):
-    calendarId: str 
-    locationId: str  
-    startTime : str 
-    endTime : str 
-    ignoreFreeSlotValidation : Literal[True]
-    assignedUserId : str 
-    appointmentStatus : str 
 
 
 
@@ -168,12 +132,12 @@ class logoutresponse(BaseModel):
 
 ###################Googe registration  and login schema 
 class google_register_request(BaseModel):
-    username:str
+    full_name: Optional[str] = None  # empty: the name Google gives
     credential:str
 
     @model_validator(mode="after")
     def valid_identity(self):
-        self.username = _username(self.username)
+        self.full_name = full_name_value(self.full_name) if self.full_name and self.full_name.strip() else None
         if not self.credential.strip():
             raise ValueError("Google credential is required")
         return self
@@ -183,34 +147,83 @@ class google_login_request(BaseModel):
 
 ##################################UserRegistration and clinic registration 
 class usercreate(BaseModel):
-    username: str
+    full_name: str
     email: EmailStr
     password: str
 
     @model_validator(mode="after")
     def valid_user(self):
-        self.username = _username(self.username)
+        self.full_name = full_name_value(self.full_name)
         _password(self.password)
         return self
 
-class userout(BaseModel):
-    id : UUID 
-    email : EmailStr 
-    username : str 
 
-    model_config = ConfigDict(from_attributes=True) 
+class signup_started_out(BaseModel):
+    """The sign-up waits for its code: no account exists until the code is entered."""
+    message: str
+    email: EmailStr
+    code_expires_in: int  # seconds the emailed code works
+    resend_after: int     # seconds before another code can be asked for
+
+
+class signup_verify_request(BaseModel):
+    email: EmailStr
+    code: str
+    password: str  # the one typed at sign-up: only the person who chose it finishes the sign-up
+
+    @model_validator(mode="after")
+    def valid_code(self):
+        self.code = _code(self.code)
+        _password(self.password)
+        return self
+
+
+class email_request(BaseModel):
+    email: EmailStr
+
+
+class password_reset_request(BaseModel):
+    email: EmailStr
+    code: str
+    new_password: str
+
+    @model_validator(mode="after")
+    def valid_reset(self):
+        self.code = _code(self.code)
+        _password(self.new_password)
+        return self
+
+
+class message_out(BaseModel):
+    message: str
 
 class registerdso(BaseModel):
     name : str 
+    # Do the DSO's clinics share one dental-system database (owner, 2026-12-08)? Then its changes
+    # are sent once for all of them (services.shared_practice_changes): the DSO names the system,
+    # and may type the computer that sends them now or later, on the DSO's settings.
+    shares_practice_database: bool = False
+    emr_type: Optional[str] = None       # the shared database's dental system, e.g. "opendental"
+    computer_name: Optional[str] = None  # the computer that sends its changes (as dental_computer_in)
 
     @model_validator(mode="after")
     def valid_name(self):
         self.name = _username(self.name)
+        if not self.shares_practice_database:
+            if (self.emr_type or "").strip() or (self.computer_name or "").strip():
+                raise ValueError("emr_type and computer_name are only for clinics sharing one dental-system database")
+            self.emr_type = self.computer_name = None
+            return self
+        self.emr_type = (self.emr_type or "").strip().lower()
+        if not self.emr_type:
+            raise ValueError("emr_type is required when the clinics share one dental-system database")
+        self.computer_name = computer_name_value(self.computer_name)
         return self
 
 class dsoout(BaseModel):
     id : UUID 
     name : str 
+    shares_practice_database: bool = False
     
     model_config = ConfigDict(from_attributes=True) 
 
@@ -218,8 +231,24 @@ class operatorymap(BaseModel):
     calendar_id : str 
     operatories : List[int]
 
+
+def check_chair_map(chair_map: Dict[str, List[operatorymap]]) -> None:
+    """Every mapped status needs at least one CRM calendar, each with at least one chair."""
+    for status, mappings in chair_map.items():
+        if not status.strip() or not mappings:
+            raise ValueError("Every mapped status needs an operatory")
+        for item in mappings:
+            if not item.calendar_id.strip() or not item.operatories or any(op <= 0 for op in item.operatories):
+                raise ValueError("Calendar IDs and positive operatory numbers are required")
+
+
+def chair_map_value(chair_map: Dict[str, List[operatorymap]]) -> dict:
+    """The chair map as it is saved (registered_clinics.operatory_calendar_map)."""
+    return {status: [item.model_dump() for item in items] for status, items in chair_map.items()}
+
 class cliniccreate(BaseModel):
     crm_type: str
+    emr_type: str                  # the clinic's dental system, e.g. "opendental"; the frontend offers only those we sync
     clinic_name : str
     clinic_number : int 
     clinic_timezone : str 
@@ -229,11 +258,16 @@ class cliniccreate(BaseModel):
     location_id : str 
     calendar_id : str 
     operatory_calendar_map : Dict[str, List[operatorymap]] = Field ()  
+    # The computer that sends the dental system's changes (as dental_computer_in), if known now.
+    # Not for a clinic of a DSO sharing one database: the DSO's computer sends them.
+    computer_name: Optional[str] = None
 
     @model_validator(mode="after")
     def valid_clinic(self):
         self.clinic_name = _username(self.clinic_name)
-        for field in ("crm_type", "od_developer_key", "od_customer_key", "crm_api_key", "location_id", "calendar_id"):
+        self.computer_name = computer_name_value(self.computer_name)
+        for field in ("crm_type", "emr_type", "od_developer_key", "od_customer_key", "crm_api_key", "location_id",
+                      "calendar_id"):
             if not getattr(self, field).strip():
                 raise ValueError(f"{field} is required")
         try:
@@ -242,12 +276,7 @@ class cliniccreate(BaseModel):
             raise ValueError("clinic_timezone must be an IANA timezone") from exc
         if self.clinic_number < 0 or not self.operatory_calendar_map:
             raise ValueError("Clinic number and operatory mapping are invalid")
-        for status, mappings in self.operatory_calendar_map.items():
-            if not status.strip() or not mappings:
-                raise ValueError("Every mapped status needs an operatory")
-            for item in mappings:
-                if not item.calendar_id.strip() or not item.operatories or any(op <= 0 for op in item.operatories):
-                    raise ValueError("Calendar IDs and positive operatory numbers are required")
+        check_chair_map(self.operatory_calendar_map)
         return self
 
 class clinicout(BaseModel):
@@ -272,6 +301,7 @@ class AppointmentRequest(BaseModel):
     commslog : Optional[str] = None 
     pat_Num : int 
     clinic_timezone:  str 
+    broken_kind: Optional[str] = None  # why the CRM says a Broken one broke (no_show, cancelled), when it says
 
 ######  Invite Request
 class create_dso_invite_request(BaseModel):
@@ -316,12 +346,28 @@ class workspace_ref(BaseModel):
     clinic_id: Optional[UUID] = None
 
 
+class change_full_name_request(BaseModel):
+    """A person changing their own name on Settings > Profile (owner, 2026-12-09): the sign-up
+    rules, 2 to 80 characters with no link or email address inside."""
+    full_name: str = Field(max_length=200)
+
+    @model_validator(mode="after")
+    def valid_name(self):
+        self.full_name = full_name_value(self.full_name)
+        return self
+
+
+class my_profile_out(BaseModel):
+    full_name: str
+    email: str
+
+
 class my_workspaces_out(BaseModel):
     user_id: UUID
     workspace_count: int
     workspaces: List[workspace_item]
     default_workspace: Optional[workspace_ref] = None
-    username: str 
+    full_name: str
 
 
 
@@ -342,6 +388,8 @@ class sync_log_row_out(BaseModel):
     started_at:datetime
     clinic_id: UUID
     clinic_name:str
+    # Times are UTC; show them on this clinic's clock (an IANA name such as "Africa/Lagos").
+    clinic_timezone: str
     patient_name: Optional[str] = None
     record_label:str
     what_happened:str
@@ -388,6 +436,7 @@ class dso_clinic_actions_out(BaseModel):
     can_view: bool
     can_edit: bool
     can_disable: bool
+    can_enable: bool = False  # switch it back on: the same people as switch it off (owner, 2026-12-09)
 
 class dso_clinic_row_out(BaseModel):
     id:UUID
@@ -416,6 +465,20 @@ class dso_clinic_disabled_out(BaseModel):
     disabled_at: datetime
 
 
+class dso_clinic_enabled_out(BaseModel):
+    """A DSO's clinic switched back on (owner, 2026-12-09; services.clinic_switch_on).
+
+    sync: catching_up (off 30 days or less: its dental system sends again every change made while
+    it was off), starting_again (like a new clinic: its keys tested, then its appointments of the
+    next 60 days copied), or already_on (it was on: nothing changed, nobody told). message: what
+    happens, in the words the people told read."""
+    id: UUID
+    clinic_name: str
+    status: Literal["active"]
+    sync: Literal["catching_up", "starting_again", "already_on"]
+    message: str
+
+
 class team_member_row_out(BaseModel):
     user_id: UUID
     email: str
@@ -428,6 +491,11 @@ class team_member_list_out(BaseModel):
     generated_at: datetime
     active_count: int
     items: List[team_member_row_out]
+
+
+class change_team_member_role_request(BaseModel):
+    """A member's new role. Admin is not one: the team's admin is who set it up."""
+    role: Literal["manager", "staff"]
 
 
 
@@ -444,7 +512,7 @@ class toroforge_wallet_create_response(BaseModel):
     dso_id: Optional[UUID] = None
     external_wallet_address: str
     external_wallet_username: str
-    generated_password: Optional[str] = None
+    # No password: the wallets are custodial (see app/services/billing/kyc_service.py).
 
 
 class toroforge_wallet_funding_initialize_request(BaseModel):
@@ -471,6 +539,19 @@ class toroforge_wallet_funding_initialize_response(BaseModel):
     external_payment_id: Optional[str] = None
     provider_response: Dict[str, Any]
     amount_minor: Optional[int] = None
+    fee_minor: int = 0  # FumiSync's fee, paid on top (owner, 2026-12-09); ToroForge adds its own at checkout
+
+
+class toroforge_funding_fee_out(BaseModel):
+    """What a top-up costs, shown before it starts (owner, 2026-12-09): the amount that reaches the
+    wallet and FumiSync's fee on top. No total: ToroForge adds its own fee on its payment page and
+    does not say how much beforehand, so any total shown here would not match what is paid."""
+    payment_type: Literal["card", "bank"]
+    currency: str
+    amount_minor: int
+    fee_minor: int
+    amount_display: str
+    fee_display: str
 
 
 class toroforge_wallet_deposit_verify_request(BaseModel):
@@ -587,9 +668,13 @@ class toroforge_dso_billing_out(BaseModel):
     generated_at: Optional[datetime] = None
     dso_id: UUID
     treasury_wallet: Optional[toroforge_wallet_read_item_out] = None
+    # What the treasury can send now: its balance less what transfers still being confirmed with
+    # ToroForge set aside (owner, 2026-12-09); confirming_* is that amount, 0 when there is none.
     available_balance_minor: int = 0
     available_balance: Optional[str] = None
     available_balance_display: Optional[str] = None
+    confirming_minor: int = 0
+    confirming_display: Optional[str] = None
     clinic_wallet_count: int = 0
     clinic_wallets: List[toroforge_wallet_read_item_out] = Field(default_factory=list)
     wallet_inflow_this_month_minor: int = 0
@@ -653,6 +738,9 @@ class toroforge_wallet_transfer_response(BaseModel):
     receiver_new_cached_balance_minor: Optional[int] = None
     provider_response: Optional[Dict[str, Any]] = None
     reused: bool = False
+    # status "pending": ToroForge has not confirmed it yet (HTTP 202); message says so in words for
+    # the DSO. The worker finds out and tells the DSO's team (owner, 2026-12-09).
+    message: Optional[str] = None
 
 
 
@@ -661,11 +749,33 @@ class toroforge_wallet_transfer_response(BaseModel):
 
 
 class notification_out(BaseModel):
-    """A sync alert as one team member sees it. message says what to fix; resolved_at is
-    set once the problem is gone (the waiting CRM changes then went through)."""
+    """One notification in the bell, as one person sees it.
+
+    kind "sync_alert": a clinic's sync alert. problem is its code, message says what to fix,
+    resolved_at is set once the problem is gone (the waiting CRM changes then went through).
+    kind "clinic_switched_off": the clinic's DSO switched it off. message says who did it (and,
+    to the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never
+    resolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent
+    when sent to the clinic's own team (link to the clinic's page).
+    kind "clinic_switched_on": the clinic's DSO switched it back on (same people, same links as
+    clinic_switched_off). message says who, what happens to its appointments, and that what the
+    CRM sent while it was off must be saved again there; never resolved.
+    kind "transfer_update": to the DSO's team, about a transfer to this clinic ToroForge did not
+    confirm at once: arrived, not sent (send it again), still being checked by our team, or arrived
+    after it was marked not sent. message says which; never resolved.
+    kind "wallet_topped_up": money came into a wallet the reader can see: someone else topped it up
+    (the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent
+    it ("Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet."). message says which wallet, how
+    much and from whom.
+    About the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the
+    DSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).
+    Every other notification has a clinic_id and clinic_name."""
     id: UUID
-    clinic_id: UUID
-    clinic_name: str
+    kind: Literal["sync_alert", "clinic_switched_off", "clinic_switched_on", "transfer_update",
+                  "wallet_topped_up"] = "sync_alert"
+    dso_id: Optional[UUID] = None
+    clinic_id: Optional[UUID] = None
+    clinic_name: Optional[str] = None
     problem: str
     message: str
     created_at: datetime
@@ -680,3 +790,237 @@ class notification_page_out(BaseModel):
 
 class notifications_read_out(BaseModel):
     updated: int
+
+
+class notifications_cleared_out(BaseModel):
+    """How many notices were taken out of the person's bell."""
+    cleared: int
+
+
+AuditCategory = Literal["organization", "team", "money", "settings", "support"]
+
+
+class audit_log_row_out(BaseModel):
+    """One row of a DSO's or a clinic's audit log. Who did it by name and email, never by id."""
+    id: UUID                       # the row's own id (a key for the list), not a person's
+    at: datetime                   # UTC
+    who: str                       # their full name, or "FumiSync (automatic)" / "FumiSync support"
+    who_email: Optional[str] = None
+    who_kind: Literal["person", "fumisync", "support"]
+    action: str                    # e.g. invite_sent, for icons and filters
+    category: AuditCategory
+    summary: str                   # what happened, e.g. "Invited ade@example.com as Staff"
+    target: Optional[str] = None   # what it was done to, e.g. "ade@example.com"
+    result: Literal["success", "failed", "refused"]
+
+
+class audit_log_page_out(BaseModel):
+    items: List[audit_log_row_out]  # newest first
+    next_cursor: Optional[str] = None  # older rows: ask again with this cursor; None at the first row
+
+
+# Clinic settings (services.clinic_settings). Saved keys are never sent back: only who
+# changed them and when.
+
+class settings_changed_by_out(BaseModel):
+    name: str                      # their full name
+    email: Optional[str] = None
+
+
+class dental_changes_out(BaseModel):
+    """The dental system's own changes, sent to FumiSync (services.practice_changes)."""
+    computer_name: Optional[str] = None  # the computer that sends them, as the clinic typed it
+    status: Literal["no_computer", "waiting_for_first_load", "connecting", "connected", "problem"]
+    message: str                   # what the status means, for the clinic's team
+    connected_at: Optional[datetime] = None    # UTC: since when it sends them
+    last_change_at: Optional[datetime] = None  # UTC: when its last delivery arrived
+    # The clinic's DSO sends them for all its clinics (services.shared_practice_changes): the
+    # computer is the DSO's, and only its owner changes it, on the DSO's settings.
+    shared: bool = False
+
+
+class dental_system_settings_out(BaseModel):
+    provider: str                  # e.g. "opendental"
+    name: str                      # how staff know it, e.g. "OpenDental"
+    keys_saved: bool               # every key it needs is saved
+    keys_changed_at: Optional[datetime] = None  # UTC
+    keys_changed_by: Optional[settings_changed_by_out] = None  # None: not known, or no longer a member
+    changes: dental_changes_out
+
+
+class crm_settings_out(BaseModel):
+    provider: str                  # e.g. "ghl"
+    name: str                      # e.g. "GoHighLevel"
+    location_id: Optional[str] = None
+    calendar_id: Optional[str] = None  # not a key: shown so the team can see which calendar is used
+    keys_saved: bool               # the key and the calendar are saved
+    keys_changed_at: Optional[datetime] = None
+    keys_changed_by: Optional[settings_changed_by_out] = None
+    webhook_url: str
+    webhook_secret_changed_at: Optional[datetime] = None
+    webhook_secret_changed_by: Optional[settings_changed_by_out] = None
+
+
+class first_load_out(BaseModel):
+    """The clinic's start (services.first_load): its keys tested, then its dental system's
+    appointments of the coming 60 days copied to its CRM."""
+    # not_started: registered before this existed, saving its keys starts it; keys_wrong: the
+    # message names the key a system said is not correct.
+    stage: Literal["not_started", "testing_keys", "keys_wrong", "loading", "done"]
+    message: str                   # what it means, for the clinic's team
+    appointments: Optional[int] = None  # how many it copies, once read
+    left: Optional[int] = None          # how many still wait their turn
+
+
+class clinic_settings_out(BaseModel):
+    clinic_id: UUID
+    clinic_name: str
+    clinic_timezone: str
+    can_edit: bool                 # the clinic's admins and managers; staff only see the page
+    dental_system: dental_system_settings_out
+    crm: crm_settings_out
+    chair_map: Dict[str, List[operatorymap]]
+    first_load: first_load_out
+
+
+def _key(value: str, name: str) -> str:
+    value = value.strip()
+    if not value or len(value) > 512:
+        raise ValueError(f"{name} must contain 1 to 512 characters")
+    return value
+
+
+class dental_keys_in(BaseModel):
+    developer_key: str
+    customer_key: str
+
+    @model_validator(mode="after")
+    def valid_keys(self):
+        self.developer_key = _key(self.developer_key, "developer_key")
+        self.customer_key = _key(self.customer_key, "customer_key")
+        return self
+
+
+class crm_connection_in(BaseModel):
+    """All three together: a calendar belongs to one location, and the key must reach both."""
+    api_key: str
+    location_id: str
+    calendar_id: str               # the calendar appointments from OpenDental are booked on
+
+    @model_validator(mode="after")
+    def valid_connection(self):
+        self.api_key = _key(self.api_key, "api_key")
+        self.location_id = _key(self.location_id, "location_id")
+        self.calendar_id = _key(self.calendar_id, "calendar_id")
+        return self
+
+
+class chair_map_in(BaseModel):
+    chair_map: Dict[str, List[operatorymap]]
+
+    @model_validator(mode="after")
+    def valid_map(self):
+        if not self.chair_map:
+            raise ValueError("Map at least one status to a chair")
+        check_chair_map(self.chair_map)
+        return self
+
+
+class clinic_details_in(BaseModel):
+    """Leave out what does not change."""
+    clinic_name: Optional[str] = None
+    clinic_timezone: Optional[str] = None
+
+    @model_validator(mode="after")
+    def valid_details(self):
+        if self.clinic_name is None and self.clinic_timezone is None:
+            raise ValueError("Send clinic_name, clinic_timezone or both")
+        if self.clinic_name is not None:
+            self.clinic_name = _username(self.clinic_name)
+        if self.clinic_timezone is not None:
+            try:
+                ZoneInfo(self.clinic_timezone)
+            except (ZoneInfoNotFoundError, ValueError) as exc:
+                raise ValueError("clinic_timezone must be an IANA timezone") from exc
+        return self
+
+
+# A Windows computer name: letters, digits, "-", "_" and "."; no spaces (so never "All Workstations").
+_COMPUTER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+
+def computer_name_value(name: str | None) -> str | None:
+    """A computer name as it is saved: checked, in capitals, as Windows gives it; None when blank."""
+    name = (name or "").strip()
+    if name and not _COMPUTER_NAME.fullmatch(name):
+        raise ValueError("computer_name must be 1 to 63 letters, digits, '-', '_' or '.', with no spaces")
+    return name.upper() or None
+
+
+class dental_computer_in(BaseModel):
+    """The computer that sends the dental system's changes (OpenDental: the server running its
+    API Service). Kept in capitals, as Windows gives it. None or "": remove it."""
+    computer_name: Optional[str] = None
+
+    @model_validator(mode="after")
+    def valid_computer_name(self):
+        self.computer_name = computer_name_value(self.computer_name)
+        return self
+
+
+class dso_dental_system_in(BaseModel):
+    """A DSO's dental system (services.dso_dental_settings), set by its owner: do its clinics share
+    one database, which system it is, and the computer that sends its changes (None or "": none
+    yet). Separate databases: each clinic types its own computer, and emr_type and computer_name
+    are not sent."""
+    shares_practice_database: bool
+    emr_type: Optional[str] = None
+    computer_name: Optional[str] = None
+
+    @model_validator(mode="after")
+    def valid_dental_system(self):
+        self.emr_type = (self.emr_type or "").strip().lower() or None
+        self.computer_name = computer_name_value(self.computer_name)
+        if not self.shares_practice_database and (self.emr_type or self.computer_name):
+            raise ValueError("emr_type and computer_name are only for clinics sharing one dental-system database")
+        return self
+
+
+class dso_dental_system_out(BaseModel):
+    """A DSO's dental system, on its settings: shared or not, and its one sending when shared."""
+    dso_id: UUID
+    shares_practice_database: bool
+    can_edit: bool                      # only the DSO's owner changes it
+    emr_type: Optional[str] = None      # the shared database's system; None when not shared
+    name: Optional[str] = None          # how staff call it, e.g. "OpenDental"
+    changes: Optional[dental_changes_out] = None  # the one sending; None when not shared
+
+
+class dso_dental_system_saved_out(BaseModel):
+    shares_practice_database: bool
+    connected: bool                     # the dental system sends its changes now
+    message: str
+
+
+class dental_computer_saved_out(BaseModel):
+    connected: bool                # the dental system sends its changes from that computer now
+    message: str
+
+
+class keys_saved_out(BaseModel):
+    checked: bool                  # the provider accepted the keys; False: it could not be asked, saved unchecked
+    message: str
+    sync_restarted: bool = False   # the line was waiting for new OpenDental keys and starts again
+
+
+class webhook_secret_rotated_out(webhook_config_out):
+    message: str                   # the old secret has stopped: paste this one into the CRM workflow now
+
+
+# Vendor payloads live with their adapters; still importable here for older imports.
+from app.integrations.crm.ghl.schemas import (  # noqa: E402,F401  (re-exported)
+    Webhook_requests, create_appointment_ghl, create_contact_ghl, update_appointment_ghl,
+)
+from app.integrations.practice.opendental.schemas import (  # noqa: E402,F401  (re-exported)
+    Appointments_create, Appointments_update, create_commslogs, create_pop_ups,
+)

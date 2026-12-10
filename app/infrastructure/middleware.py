@@ -1,6 +1,7 @@
 import logging
 from typing import Callable
 import uuid
+from uuid import UUID
 from fastapi import Request, Response, status
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
@@ -55,6 +56,17 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     
 
     def _get_identifier(self, request : Request) -> str :
+        """Whose bucket a request counts in (Codex review, 2026-12-09). Health checks and each
+        webhook feed have their own, so clinics sharing an IP (a proxy, a CRM's senders) never
+        hold up each other's changes, and a busy clinic never makes the API look unhealthy. A
+        feed's bucket is per sender IP as well: someone who learns its URL cannot fill it for
+        the clinic from elsewhere."""
+        path = request.url.path
+        if path == "/" or path.startswith("/health/"):
+            return f"health:ip:{self._get_client_ip(request)}"
+        feed = webhook_feed(request.method, path)
+        if feed is not None:
+            return f"webhook:{feed}:ip:{self._get_client_ip(request)}"
         user_id = self._get_user_id_from_token(request)
         if user_id is not None :
             return f"user:{user_id}"
@@ -79,5 +91,29 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             return None
         
         return payload.get("id") if payload.get("type") == "access" else None
-        
-      
+
+
+def webhook_feed(method: str, path: str) -> str | None:
+    """The webhook feed a request is for: one clinic's CRM or dental system, or a DSO's shared
+    dental-system database. None when it is not a webhook delivery (or names no valid id)."""
+    if method != "POST":
+        return None
+    parts = path.strip("/").split("/")
+    if len(parts) < 3 or parts[0] != "webhook":
+        return None
+    if parts[1] == "practice":
+        if len(parts) >= 5 and parts[3] == "dso":
+            dso_id = _uuid(parts[4])
+            return f"practice:dso:{dso_id}" if dso_id else None
+        clinic_id = _uuid(parts[3]) if len(parts) >= 4 else None
+        return f"practice:{clinic_id}" if clinic_id else None
+    clinic_id = _uuid(parts[2]) if len(parts) == 3 else None
+    return f"crm:{clinic_id}" if clinic_id else None
+
+
+def _uuid(text: str) -> str | None:
+    """The id in one spelling, so its bucket is one bucket; None when it is not an id."""
+    try:
+        return str(UUID(text))
+    except ValueError:
+        return None

@@ -2,8 +2,7 @@
 
 Run with: .venv/bin/python -B -m unittest discover -s tests -v
 """
-from datetime import datetime, timedelta, timezone
-import fnmatch
+from datetime import date, datetime, timedelta, timezone
 import json
 import logging
 from types import SimpleNamespace
@@ -19,6 +18,7 @@ import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
+from sqlalchemy import true
 from sqlalchemy.dialects import postgresql
 
 from auth import oauth2, login_helper
@@ -31,6 +31,9 @@ from core import utils
 from infra.appointment_service import AppointmentService, CustomerConfigurationSyncError
 from infra.sync_log_service import build_clinic_items, _encode_cursor, what_happened
 from sdk.opendental_sdk import openDentalApi, OpenDentalAuthError, OpenDentalUnavailableError
+from app.integrations.practice.registry import practice_system_for
+from clinic_rows import connections, lookup
+from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from local_database import fake_async_session
 
 
@@ -62,8 +65,8 @@ def tearDownModule():
 def clinic(**overrides):
     values = dict(id=uuid4(), dso_id=None, is_disabled=False, clinic_name="Test",
                   clinic_timezone="UTC", clinic_number=1,
-                  webhook_secret=encrypt_secret("webhook-secret"),
-                  od_developer_key=encrypt_secret("developer"), od_customer_key=encrypt_secret("customer"))
+                  connection=lookup(connections(developer_key="developer", customer_key="customer",
+                                                webhook_secret="webhook-secret")))
     return SimpleNamespace(**(values | overrides))
 
 
@@ -99,35 +102,38 @@ class AppointmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(utils.check_time_slot([own | {"AptNum": 13}], start, end, exclude_apt_num=12))
         self.assertTrue(utils.check_time_slot([own], end, end + timedelta(minutes=30)))
 
-    async def test_cache_miss_awaits_provider_once_and_commits_health(self):
+    async def test_reading_a_chair_never_commits_the_workflows_session(self):
+        # Clinic health is recorded by the worker once per event; a call to the dental
+        # system must not decide when other changes in the session are saved.
         db = fake_async_session()
         od = SimpleNamespace(get_appointments_in_operatory=AsyncMock(return_value=[]))
-        service = AppointmentService(db, clinic(), od)
-        with patch("infra.appointment_service.get_operatory_day_appointments_cached", return_value=None), \
-             patch("infra.appointment_service.set_operatory_day_appointments_cached") as save:
-            self.assertEqual(await service.get_operatory_appointments_cached(operatory=1, date_start="2026-10-17", date_end="2026-10-17"), [])
+        service = AppointmentService(db, clinic(), OpenDentalPractice(od))
+        with patch("infra.appointment_service.set_operatory_day_appointments_cached") as save:
+            self.assertEqual(await service.chair_day(1, date(2026, 10, 17)), [])
         od.get_appointments_in_operatory.assert_awaited_once()
-        db.commit.assert_awaited_once()
+        db.commit.assert_not_awaited()
         save.assert_called_once()
 
     async def test_unchanged_booking_resumes_side_effects_exactly_once(self):
         db = fake_async_session()
         service = AppointmentService(db, clinic(), MagicMock())
         req = request_data()
-        reserve = SimpleNamespace(AptNum=12, status=req.status, date=req.date_str,
+        reserve = SimpleNamespace(AptNum=12, pat_id=req.pat_id, status=req.status, date=req.date_str,
                                   start_time="2026-10-17 09:00:00 ", end_time="2026-10-17 09:30:00 ",
                                   calendar_id=req.calendar_id, commslog_done=False, popups_done=False)
         service.book_reserve = AsyncMock(return_value=reserve)
         service.handle_commslog = AsyncMock()
         service.handle_popups = AsyncMock()
-        service.operations = MagicMock(mark_applied=AsyncMock())  # side-effect helpers are stubbed in this unit test
-        service.get_operatories = MagicMock()
+        # Side-effect helpers are stubbed in this unit test; the journal has no earlier attempt.
+        service.operations = MagicMock(mark_applied=AsyncMock(), get=AsyncMock(return_value=None),
+                                       unknown=MagicMock(return_value=False))
+        service.mapped_chairs = MagicMock()
         for _ in range(2):
             result = await service.book(req)
             self.assertEqual(result.action, "unchanged")
         service.handle_commslog.assert_awaited_once()
         service.handle_popups.assert_awaited_once()
-        service.get_operatories.assert_not_called()
+        service.mapped_chairs.assert_not_called()
         self.assertTrue(reserve.popups_done)
 
     async def test_disabled_clinic_stops_before_any_provider_call(self):
@@ -140,7 +146,8 @@ class AppointmentTests(unittest.IsolatedAsyncioTestCase):
 
 class OpenDentalTests(unittest.IsolatedAsyncioTestCase):
     def make_sdk(self, row=None):
-        return openDentalApi(row or clinic()), None
+        # The registry reads the clinic's saved keys and gives them to the client.
+        return practice_system_for(row or clinic()).client, None
 
     async def test_credentials_are_decrypted_and_breakers_are_per_clinic(self):
         sdk, _ = self.make_sdk(clinic())
@@ -150,18 +157,18 @@ class OpenDentalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNot(sdk.cb, other.cb)
 
     async def test_bad_ciphertext_or_disabled_clinic_is_an_auth_error(self):
-        for row in (clinic(od_developer_key="broken"), clinic(is_disabled=True)):
+        broken = connections()
+        broken[0].credentials = {"developer_key": "broken", "customer_key": encrypt_secret("customer")}
+        for row in (clinic(connection=lookup(broken)), clinic(connection=lookup([])), clinic(is_disabled=True)):
             with self.subTest(row=row), self.assertRaises(OpenDentalAuthError):
-                openDentalApi(row)
+                practice_system_for(row)
 
     async def test_auth_failure_is_not_retried(self):
         sdk, _ = self.make_sdk()
         response = httpx.Response(401, request=httpx.Request("GET", "https://provider.invalid/patients"))
         client = MagicMock()
         client.request = AsyncMock(return_value=response)
-        client.__aenter__ = AsyncMock(return_value=client)
-        client.__aexit__ = AsyncMock(return_value=False)
-        with patch("sdk.opendental_sdk.httpx.AsyncClient", return_value=client), \
+        with patch("app.infrastructure.http_client.shared_client", return_value=client), \
              self.assertRaises(OpenDentalAuthError):
             await sdk._request("GET", "/patients")
         client.request.assert_awaited_once()
@@ -170,9 +177,7 @@ class OpenDentalTests(unittest.IsolatedAsyncioTestCase):
         sdk, _ = self.make_sdk()
         client = MagicMock()
         client.request = AsyncMock(side_effect=httpx.ReadTimeout("uncertain result"))
-        client.__aenter__ = AsyncMock(return_value=client)
-        client.__aexit__ = AsyncMock(return_value=False)
-        with patch("sdk.opendental_sdk.httpx.AsyncClient", return_value=client), self.assertRaises(OpenDentalUnavailableError):
+        with patch("app.infrastructure.http_client.shared_client", return_value=client), self.assertRaises(OpenDentalUnavailableError):
             await sdk._request("POST", "/patients", json={})
         client.request.assert_awaited_once()
 
@@ -180,8 +185,8 @@ class OpenDentalTests(unittest.IsolatedAsyncioTestCase):
         error = httpx.HTTPStatusError("unavailable", request=httpx.Request("GET", "https://provider.invalid"),
                                      response=httpx.Response(503))
         call = AsyncMock(side_effect=error)
-        with patch("core.utils.asyncio.sleep", new_callable=AsyncMock) as sleep, self.assertRaises(httpx.HTTPStatusError):
-            await utils.retry_with_bak_off(call, retries=3)
+        with patch("app.infrastructure.http_client.asyncio.sleep", new_callable=AsyncMock) as sleep, self.assertRaises(httpx.HTTPStatusError):
+            await utils.retry_with_bak_off(call, retries=3)  # the old name still works
         self.assertEqual(call.await_count, 3)
         self.assertEqual(sleep.await_count, 2)
 
@@ -255,40 +260,37 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_history_ranges_and_all_pages_are_invalidated_without_cross_scope_deletes(self):
-        cid, did, other = uuid4(), uuid4(), uuid4()
-        date = datetime(2020, 1, 1).date()
-        keys = {sync_log_cache.page_cache_key(scope="clinic", scope_id=id_, clinic_filter_id=None,
-                status=None, search=None, date_from=date, date_to=date, cursor="next", limit=50): "value"
-                for id_ in (cid, other)}
-        keys[f"sync_logs:summary:dso:{did}:clinic:none:from:2020-01-01:to:2026-10-17"] = "value"
-        async def scan(*, match):
-            for key in [key for key in list(keys) if fnmatch.fnmatch(key, match)]:
-                yield key
-        async def delete(key):
-            keys.pop(key, None)
-        fake = SimpleNamespace(scan_iter=scan, delete=delete)
-        with patch("caches.sync_log_cache.async_redis", fake):
+    async def test_invalidating_a_clinic_moves_on_its_own_and_its_dsos_versions_only(self):
+        # Every page, history range and cursor of a scope carries its version, so one
+        # counter per scope retires them all (tests/test_page_queries.py has the details).
+        cid, did = uuid4(), uuid4()
+        counters = {}
+        async def incr(key):
+            counters[key] = counters.get(key, 0) + 1
+        with patch("app.infrastructure.cache.versioned.async_redis", SimpleNamespace(incr=incr)):
             await sync_log_cache.invalidate_hot_sync_log_cache(dso_id=did, clinic_id=cid)
-        self.assertEqual(len(keys), 1)
-        self.assertIn(str(other), next(iter(keys)))
+        self.assertEqual(counters, {f"cache_version:sync_logs:clinic:{cid}": 1, f"cache_version:sync_logs:dso:{did}": 1})
 
     async def test_cache_outage_is_optional(self):
         fake = MagicMock()
         fake.get = AsyncMock(side_effect=RedisConnectionError("offline"))
         fake.delete = AsyncMock(side_effect=RedisConnectionError("offline"))
+        fake.incr = AsyncMock(side_effect=RedisConnectionError("offline"))
         with patch("caches.operatory_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             self.assertIsNone(await operatory_cache.get_operatory_day_appointments_cached(clinic_id=uuid4(), operatory=1,
                               date_start="2026-10-17", date_end="2026-10-17"))
-        with patch("caches.toroforge_billing_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+        # Billing pages are versioned (Codex review #5): invalidating bumps each scope on its own.
+        with patch("app.infrastructure.cache.versioned.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             await toroforge_billing_cache.invalidate_billing_scope(clinic_id=uuid4(), dso_id=uuid4())
-        self.assertEqual(fake.delete.await_count, 2)
+        self.assertEqual(fake.incr.await_count, 2)
 
     async def test_clinic_cursor_is_an_or_condition(self):
         db = fake_async_session()
-        await build_clinic_items(db, clinic_id=uuid4(), status=None, search=None, limit=50,
-                                 date_from=None, date_to=None,
-                                 cursor=_encode_cursor(datetime.now(timezone.utc), uuid4()))
+        # The date condition has its own tests (test_clinic_time); this one is about the cursor.
+        with patch("app.services.sync_log_service._on_local_days", AsyncMock(return_value=true())):
+            await build_clinic_items(db, clinic_id=uuid4(), status=None, search=None, limit=50,
+                                     date_from=None, date_to=None,
+                                     cursor=_encode_cursor(datetime.now(timezone.utc), uuid4()))
         statement = db.execute.await_args.args[0]
         compiled = str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
         self.assertIn(" OR ", compiled)
@@ -318,8 +320,9 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_cached_json_is_a_miss(self):
         fake = MagicMock()
         fake.get = AsyncMock(return_value="{broken")
-        with patch("caches.toroforge_billing_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
-            self.assertIsNone(await toroforge_billing_cache.cache_get_json("test"))
+        from app.infrastructure.cache import versioned
+        with patch("app.infrastructure.cache.versioned.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+            self.assertIsNone(await versioned._get("test"))
 
 
 class ApiBehaviorTests(unittest.TestCase):
@@ -370,6 +373,56 @@ class ApiBehaviorTests(unittest.TestCase):
         additions = json.loads((ROOT / "docs/api_reviewed_additions.json").read_text())
         expected["paths"].update(additions["openapi_paths"])
         expected["components"]["schemas"].update(additions["openapi_schemas"])
+        webhook = additions["webhook_route"]  # reviewed: each CRM adapter reads its own body
+        expected["paths"]["/webhook/{crm_type}/{clinic_id}"] = webhook["openapi_path"]
+        for name in webhook["openapi_removed_schemas"]:
+            expected["components"]["schemas"].pop(name)
+        custody = additions["wallet_custody"]  # reviewed 2026-12-03: customers never hold a wallet's password
+        for path in custody["openapi_removed_paths"]:
+            expected["paths"].pop(path)
+        expected["paths"].update(custody["openapi_paths"])
+        expected["components"]["schemas"].update(custody["openapi_schemas"])
+        audit_log = additions["audit_log"]  # reviewed 2026-12-03: new routes only (the audit logs)
+        expected["paths"].update(audit_log["openapi_paths"])
+        expected["components"]["schemas"].update(audit_log["openapi_schemas"])
+        settings_page = additions["clinic_settings"]  # reviewed 2026-12-03: new routes only (the settings page)
+        expected["paths"].update(settings_page["openapi_paths"])
+        expected["components"]["schemas"].update(settings_page["openapi_schemas"])
+        emr = additions["emr_choice"]  # reviewed 2026-12-06: the registration form says which dental system
+        expected["components"]["schemas"].update(emr["openapi_schemas"])
+        practice = additions["practice_webhook"]  # reviewed 2026-12-08: one new route (the dental system's webhook)
+        expected["paths"].update(practice["openapi_paths"])
+        expected["components"]["schemas"].update(practice["openapi_schemas"])
+        changes = additions["practice_changes"]  # reviewed 2026-12-08: the computer that sends the dental system's changes
+        expected["paths"].update(changes["openapi_paths"])
+        expected["components"]["schemas"].update(changes["openapi_schemas"])
+        emails = additions["account_emails"]  # reviewed 2026-12-08: sign-up codes, password reset, full_name
+        expected["paths"].update(emails["openapi_paths"])
+        expected["components"]["schemas"].update(emails["openapi_schemas"])
+        for name in emails["openapi_removed_schemas"]:
+            expected["components"]["schemas"].pop(name)
+        shared = additions["shared_practice_database"]  # reviewed 2026-12-08: one database for a DSO's clinics
+        expected["paths"].update(shared["openapi_paths"])
+        expected["components"]["schemas"].update(shared["openapi_schemas"])
+        notices = additions["clinic_switched_off_notices"]  # reviewed 2026-12-09: the bell's notices about a clinic
+        expected["components"]["schemas"].update(notices["openapi_schemas"])
+        first_load = additions["first_load"]  # reviewed 2026-12-09: the settings page shows the clinic's start
+        expected["components"]["schemas"].update(first_load["openapi_schemas"])
+        team = additions["team_changes"]  # reviewed 2026-12-09: change a member's role, remove a member
+        expected["paths"].update(team["openapi_paths"])
+        expected["components"]["schemas"].update(team["openapi_schemas"])
+        transfers = additions["transfer_confirmation"]  # reviewed 2026-12-09: a transfer being confirmed (202)
+        assert not transfers["openapi_paths"]
+        expected["components"]["schemas"].update(transfers["openapi_schemas"])
+        fee = additions["funding_fee"]  # reviewed 2026-12-09: a top-up's fee, shown before it starts
+        expected["paths"].update(fee["openapi_paths"])
+        expected["components"]["schemas"].update(fee["openapi_schemas"])
+        three = additions["switch_on_profile_bell"]  # reviewed 2026-12-09: clinic back on, my name, clear the bell
+        expected["paths"].update(three["openapi_paths"])
+        expected["components"]["schemas"].update(three["openapi_schemas"])
+        receipts = additions["funding_receipts"]  # reviewed 2026-12-10: a top-up's receipt; bell notices without a clinic
+        assert not receipts["openapi_paths"]
+        expected["components"]["schemas"].update(receipts["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):
@@ -379,9 +432,10 @@ class ApiBehaviorTests(unittest.TestCase):
                        Date="2026-10-17", start_time="09:00", end_time="09:30", first_name="Test",
                        last_name="Patient", BirthDate="2000-01-01", Gender="Male", calendar_id="calendar",
                        Note="", WirelessPhone="000", Email="patient@example.com", PriProv="1")
-        with patch("api.routers.webhook.webhook_crm.verify_webhook_secret_header"), \
-             patch("app.services.crm_webhook_service.appointments_queue.enqueue") as enqueue:
-            response = self.client.post(f"/webhook/ghl/{row.id}", json=payload)
+        with patch("app.infrastructure.queue.appointments_queue.enqueue") as enqueue:
+            # The real secret check, through GoHighLevel's adapter.
+            response = self.client.post(f"/webhook/ghl/{row.id}", json=payload,
+                                        headers={"X-Webhook-Secret": "webhook-secret"})
         self.assertEqual(response.status_code, 403, response.text)
         self.assertEqual(response.json()["detail"], "Clinic is disabled")
         enqueue.assert_not_called()
@@ -398,7 +452,7 @@ class ApiBehaviorTests(unittest.TestCase):
         from core.database import get_db
         app = FastAPI()
         app.include_router(router)
-        user = Users(id=uuid4(), username="Test", email="test@example.com", password="unused",
+        user = Users(id=uuid4(), full_name="Test", email="test@example.com", password="unused",
                      is_active=True, token_version=1, refresh_jti="old")
         app.dependency_overrides[get_db] = lambda: self.db
         with TestClient(app, base_url="https://backend.invalid") as client, \

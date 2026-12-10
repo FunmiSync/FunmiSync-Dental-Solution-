@@ -59,7 +59,7 @@ async def build_my_workspaces(db: AsyncSession, *, user: Users) -> dict:
         "workspace_count": len(workspaces),
         "workspaces": workspaces,
         "default_workspace": _default_workspace(workspaces),
-        "username": user.username,
+        "full_name": user.full_name,
     }
 
 

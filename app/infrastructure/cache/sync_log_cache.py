@@ -1,8 +1,9 @@
-from app.security.encryption import hash_lookup
-from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
+"""Keys and scopes of the sync-log page caches (entries live in app.infrastructure.cache.versioned)."""
 from datetime import date, datetime, timezone
 from uuid import UUID
-from app.infrastructure.queue import async_redis
+
+from app.infrastructure.cache.versioned import invalidate
+from app.security.encryption import hash_lookup
 
 
 
@@ -87,33 +88,14 @@ def page_cache_key(
         f"limit:{limit}"
     )
 
-@optional_cache
-async def cache_get_json(key: str) -> dict | None:
-    return decode_cached_text(await async_redis.get(key))
+def sync_log_scope(scope: str, scope_id: UUID) -> str:
+    """The cache scope of one clinic's (scope="clinic") or one DSO's (scope="dso") sync-log pages."""
+    return f"sync_logs:{scope}:{scope_id}"
 
 
-@optional_cache
-async def cache_set_json(key: str, payload: dict, ttl_seconds: int) -> None:
-    await async_redis.setex(key, ttl_seconds, encode_cache_payload(payload))
-
-
-@optional_cache
 async def invalidate_hot_sync_log_cache(*, dso_id: UUID | None, clinic_id: UUID) -> None:
-    patterns = [
-        f"sync_logs:summary:clinic:{clinic_id}:*",
-        f"sync_logs:page:clinic:{clinic_id}:*",
-        f"sync_logs: page:clinic:{clinic_id}:*",  # expire pre-fix cache keys too
-    ]
-
+    """A clinic's sync log changed: its own pages and its DSO's are out of date."""
+    scopes = [sync_log_scope("clinic", clinic_id)]
     if dso_id is not None:
-        patterns.extend(
-            [
-                f"sync_logs:summary:dso:{dso_id}:*",
-                f"sync_logs:page:dso:{dso_id}:*",
-                f"sync_logs: page:dso:{dso_id}:*",
-            ]
-        )
-
-    for pattern in patterns:
-        async for key in async_redis.scan_iter(match=pattern):
-            await async_redis.delete(key)
+        scopes.append(sync_log_scope("dso", dso_id))
+    await invalidate(*scopes)

@@ -6,8 +6,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.infrastructure.cache.toroforge_billing_cache import CLINIC__BILLING_TTL_SECONDS, DSO_BILLING_TTL_SECONDS, cache_get_json, cache_set_json, clinic_billing_cache_key, dso_billing_cache_key
-from app.models.entities import BillingSubscription, LedgerDirection, LedgerEntryType, LedgerStatus, PaymentTransaction, PaymentTransactionStatus, RegisteredClinics, ScopeType, SubscriptionStatus, Wallet, WalletLedgerEntry, WalletType
+from app.infrastructure.cache.toroforge_billing_cache import (
+    CLINIC__BILLING_TTL_SECONDS, DSO_BILLING_TTL_SECONDS, clinic_billing_cache_key, clinic_billing_scope,
+    dso_billing_cache_key, dso_billing_scope,
+)
+from app.infrastructure.cache.versioned import cached
+from app.models.entities import BillingSubscription, LedgerDirection, LedgerEntryType, LedgerStatus, PaymentTransaction, PaymentTransactionStatus, RegisteredClinics, ScopeType, SubscriptionStatus, Wallet, WalletLedgerEntry, WalletTransfer, WalletTransferStatus, WalletType
 from app.schemas.api import toroforge_billing_subscription_out, toroforge_clinic_billing_out, toroforge_dso_billing_out, toroforge_wallet_ledger_row_out, toroforge_wallet_read_item_out
 
 
@@ -375,11 +379,13 @@ async def build_dso_billing_command_center_cached(
     *,
     dso_id: UUID,
 ) -> toroforge_dso_billing_out:
-    cache_key = dso_billing_cache_key(dso_id=dso_id)
-    cached = await cache_get_json(cache_key)
-    if cached:
-        return toroforge_dso_billing_out(**cached)
+    async def build() -> dict:
+        return (await _build_dso_billing_command_center(db, dso_id=dso_id)).model_dump(mode="json")
+    return toroforge_dso_billing_out(**await cached(dso_billing_scope(dso_id=dso_id), dso_billing_cache_key(dso_id=dso_id),
+                                                    DSO_BILLING_TTL_SECONDS, build))
 
+
+async def _build_dso_billing_command_center(db: AsyncSession, *, dso_id: UUID) -> toroforge_dso_billing_out:
     month_start, month_end = month_window()
 
     treasury_wallet = await db.scalar(
@@ -402,7 +408,6 @@ async def build_dso_billing_command_center_cached(
             billing_health_status="attention",
             billing_health_reason="No DSO treasury wallet found",
         )
-        await cache_set_json(cache_key, response.model_dump(mode="json"), DSO_BILLING_TTL_SECONDS)
         return response
 
     clinic_rows = (await db.execute(
@@ -456,9 +461,19 @@ async def build_dso_billing_command_center_cached(
         or 0
     )
 
+    # Transfers ToroForge has not confirmed yet hold their amounts: the money may have moved
+    # (owner, 2026-12-09; billing.wallet_transfer_service). What is left is what can be sent.
+    confirming_minor = int(await db.scalar(select(func.coalesce(func.sum(WalletTransfer.amount_minor), 0)).where(
+        WalletTransfer.from_wallet_id == treasury_wallet.id,
+        WalletTransfer.status == WalletTransferStatus.PENDING)) or 0)
+    available_minor = max(treasury_wallet.cached_balance_minor - confirming_minor, 0)
+
+    # The DSO's own activity only (owner, 2026-12-09). Its clinics' wallets carry its id too, so
+    # "every wallet of this DSO" put each clinic's entries, and their balances, under the treasury;
+    # each clinic sees its own on its page.
     recent_ledger = await build_recent_ledger_rows(
         db=db,
-        wallet_filter=Wallet.dso_id == dso_id,
+        wallet_filter=Wallet.id == treasury_wallet.id,
     )
 
     subscription = await db.scalar(
@@ -479,15 +494,18 @@ async def build_dso_billing_command_center_cached(
         generated_at=datetime.now(timezone.utc),
         dso_id=dso_id,
         treasury_wallet=to_wallet_item(wallet=treasury_wallet),
-        available_balance_minor=treasury_wallet.cached_balance_minor,
+        available_balance_minor=available_minor,
         available_balance=money_amount_string(
-            amount_minor=treasury_wallet.cached_balance_minor,
+            amount_minor=available_minor,
             currency=treasury_wallet.currency,
         ),
         available_balance_display=money_display_string(
-            amount_minor=treasury_wallet.cached_balance_minor,
+            amount_minor=available_minor,
             currency=treasury_wallet.currency,
         ),
+        confirming_minor=confirming_minor,
+        confirming_display=money_display_string(amount_minor=confirming_minor, currency=treasury_wallet.currency)
+        if confirming_minor else None,
         clinic_wallet_count=len(clinic_wallets),
         clinic_wallets=clinic_wallets,
         wallet_inflow_this_month_minor=wallet_inflow_this_month_minor,
@@ -519,7 +537,6 @@ async def build_dso_billing_command_center_cached(
         active_subscription=to_subscription_item(subscription) if subscription else None,
     )
 
-    await cache_set_json(cache_key, response.model_dump(mode="json"), DSO_BILLING_TTL_SECONDS)
     return response
 
 
@@ -528,11 +545,14 @@ async def build_clinic_billing_command_center_cached(
     *,
     clinic_id: UUID,
 ) -> toroforge_clinic_billing_out:
-    cache_key = clinic_billing_cache_key(clinic_id=clinic_id)
-    cached = await cache_get_json(cache_key)
-    if cached:
-        return toroforge_clinic_billing_out(**cached)
+    async def build() -> dict:
+        return (await _build_clinic_billing_command_center(db, clinic_id=clinic_id)).model_dump(mode="json")
+    return toroforge_clinic_billing_out(**await cached(clinic_billing_scope(clinic_id=clinic_id),
+                                                       clinic_billing_cache_key(clinic_id=clinic_id),
+                                                       CLINIC__BILLING_TTL_SECONDS, build))
 
+
+async def _build_clinic_billing_command_center(db: AsyncSession, *, clinic_id: UUID) -> toroforge_clinic_billing_out:
     month_start, month_end = month_window()
 
     clinic = await db.scalar(select(RegisteredClinics).where(RegisteredClinics.id == clinic_id).limit(1))
@@ -561,7 +581,6 @@ async def build_clinic_billing_command_center_cached(
             billing_health_status="attention",
             billing_health_reason="No clinic wallet found",
         )
-        await cache_set_json(cache_key, response.model_dump(mode="json"), CLINIC__BILLING_TTL_SECONDS)
         return response
 
     wallet_inflow_this_month_minor = int(
@@ -665,5 +684,4 @@ async def build_clinic_billing_command_center_cached(
         active_subscription=to_subscription_item(subscription) if subscription else None,
     )
 
-    await cache_set_json(cache_key, response.model_dump(mode="json"), CLINIC__BILLING_TTL_SECONDS)
     return response

@@ -2,7 +2,19 @@
 import os
 import base64
 from contextlib import contextmanager
+from datetime import datetime
 from unittest.mock import patch
+
+
+def frozen_clock(moment: datetime) -> type[datetime]:
+    """A datetime class whose now() is always `moment` (an aware datetime). Patch it over a
+    module's `datetime`, so the code under test and the test's records share one clock and
+    a test never depends on when it runs (just after midnight, "a few minutes ago" is yesterday)."""
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return moment.astimezone(tz) if tz else moment.replace(tzinfo=None)
+    return FrozenClock
 
 
 def configure_test_environment():
@@ -18,6 +30,10 @@ def configure_test_environment():
         "TOROFORGE_BASE_URL": "https://provider.invalid", "TOROFORGE_PAYMENT_URL": "https://payment.invalid",
         "TOROFORGE_CONNECTW_URL": "https://kyc.invalid", "TOROFORGE_DEPLOYER_URL": "https://deploy.invalid",
         "TOROFORGE_ADMIN": "test", "TOROFORGE_ADMINPWD": "test",
+        "OPENDENTAL_PACE_SECONDS": "0",  # no shared pace (Redis) unless a test sets one up
+        # Off by default (no live alerts); the alert-email tests check the sending itself.
+        "ALERT_EMAILS_ENABLED": "true",
+        "FRONTEND_BASE_URL": "https://app.fumisync.test",
     }
     for name, value in values.items():
         os.environ[name] = value

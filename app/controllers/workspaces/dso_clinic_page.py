@@ -5,8 +5,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.security.oauth2 import get_current_user
 from app.infrastructure.database import get_db
 from app.models.entities import Users
-from app.schemas.api import dso_clinic_disabled_out, dso_clinic_list_out
-from app.services.dso_clinic_page_service import build_dso_clinic_list, disable_dso_clinic
+from app.schemas.api import dso_clinic_disabled_out, dso_clinic_enabled_out, dso_clinic_list_out
+from app.services.dso_clinic_page_service import build_dso_clinic_list, disable_dso_clinic, enable_dso_clinic
 from app.security.rbac import require_dso_access, require_dso_manage
 
 
@@ -55,3 +55,19 @@ async def disable_clinic_from_dso(
         clinic_id=clinic_id,
         disabled_by=current_user.id,
     )
+
+
+@router.patch(
+    "/{dso_id}/clinics/{clinic_id}/enable",
+    response_model=dso_clinic_enabled_out,
+    status_code=status.HTTP_200_OK,
+)
+async def enable_clinic_from_dso(
+    dso_id: UUID,
+    clinic_id: UUID,
+    current_user: Users = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Switch the clinic back on: the DSO's admins and managers, as for switching it off."""
+    await require_dso_manage(db=db, user_id=current_user.id, dso_id=dso_id)
+    return await enable_dso_clinic(db, dso_id=dso_id, clinic_id=clinic_id, enabled_by=current_user.id)

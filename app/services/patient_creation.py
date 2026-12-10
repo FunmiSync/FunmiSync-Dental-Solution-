@@ -1,6 +1,11 @@
-from app.infrastructure.providers.opendental import openDentalApi, OpenDentalRequestError
-from app.services.external_operations import ExternalOperations, OutcomeNotKnownYet
-from app.services.reconciliation_checks import OPENDENTAL_NOT_DONE_AFTER, WAITING, as_utc, not_done_or_wait
+"""Matching a CRM contact to one patient in the clinic's dental system, or adding them."""
+from app.domain.errors import IncompleteAnswer, ProviderBusy, RequestRefused
+from app.integrations.practice.ports import PracticeSystem
+from app.services.external_operations import ExternalOperations, OutcomeNeedsPerson, OutcomeNotKnownYet, stored_request
+from app.services.reconciliation_checks import (
+    HAPPENED, NOT_DONE, TOO_MANY_PATIENTS, WAITING, as_utc, created_patient_finding, is_same_patient,
+    patient_to_look_for,
+)
 from datetime import date, datetime, timezone
 from sqlalchemy import select
 from app.models.entities import Patients
@@ -13,13 +18,13 @@ from uuid import UUID
 log = logging.getLogger(__name__)
 
 
-class PatientMatchError(OpenDentalRequestError):
-    """The CRM contact cannot be matched to one OpenDental patient; the clinic must sort it out."""
+class PatientMatchError(RequestRefused):
+    """The CRM contact cannot be matched to one patient in the dental system; the clinic must sort it out."""
 
 class PatientService():
-    def __init__(self, db, od_client, clinic_id: UUID ):
+    def __init__(self, db, practice: PracticeSystem, clinic_id: UUID ):
         self.operations = ExternalOperations(db)
-        self.od = od_client
+        self.practice = practice
         self.db = db 
         self.clinic_id = clinic_id
 
@@ -75,23 +80,64 @@ class PatientService():
             raise
 
 
-    async def _settle_earlier_create(self, key: str, *, found_pat_num) -> None:
-        """An earlier attempt to add this patient timed out. The search just made answers it:
-        found means it was created; nothing found for OPENDENTAL_NOT_DONE_AFTER means it was not.
-        Raises OutcomeNotKnownYet while it is too early to tell."""
+    async def _confirmed_earlier_create(self, key: str) -> int | None:
+        """The PatNum an earlier attempt is known to have added (from the system's answer, a
+        person, or the automatic check) when our row never got it: the worker stopped between
+        the journal's record and the row's update. Checked before anything else: the CRM's
+        details may have changed since, so a search would miss him and a new attempt would be
+        refused as a different request under the same key."""
+        result = await self.operations.confirmed_result(key)
+        if not result or result.get("PatNum") is None:
+            return None
+        await self.operations.mark_applied(key)  # committed with the patient row by finalize_into_db
+        return int(result["PatNum"])
+
+    async def _settle_earlier_create(self, key: str, contact_id: str) -> int | None:
+        """If an earlier attempt to add this patient timed out, find out what it did before
+        anything else, by the details it sent (kept in the journal). The CRM's details may have
+        been corrected since, and searching by them would miss the patient that attempt added.
+
+        Returns the PatNum it added; None when there was no such attempt, or it is now settled
+        as not done (the attempt is retired, so a new one may go). Raises OutcomeNotKnownYet
+        while it is too early to tell, OutcomeNeedsPerson when the records do not settle it."""
         operation = await self.operations.get(key)
         if not self.operations.unknown(operation):
-            return
-        if found_pat_num is not None:
-            await self.operations.settle_from_provider_read(
-                operation, result={"PatNum": int(found_pat_num)}, evidence=f"OpenDental has the patient: PatNum {found_pat_num}")
+            return None
+        request = stored_request(operation)
+        lookup = patient_to_look_for(request)
+        if lookup is None:
+            raise OutcomeNeedsPerson("An earlier attempt to add this patient timed out before its details were kept")
+        last_name, birth_date = lookup
+        matches = await self._find_patients(last_name, birth_date, contact_id)
+        if matches is None:
+            raise OutcomeNeedsPerson(f"An earlier attempt to add this patient timed out. {TOO_MANY_PATIENTS}")
+        finding = created_patient_finding(matches, request, datetime.now(timezone.utc) - as_utc(operation.created_at))
+        if finding.outcome == HAPPENED:
+            pat_num = int(finding.fields["PatNum"])
+            await self.operations.settle_from_provider_read(operation, result={"PatNum": pat_num},
+                                                            evidence=finding.evidence)
             await self.operations.mark_applied(key)  # committed with the patient row by finalize_into_db
-            return
-        finding = not_done_or_wait(datetime.now(timezone.utc) - as_utc(operation.created_at),
-                                   "OpenDental has no such patient", after=OPENDENTAL_NOT_DONE_AFTER)
+            return pat_num
+        if finding.outcome == NOT_DONE:
+            await self.operations.settle_from_provider_read(operation, result=None, evidence=finding.evidence)
+            return None
         if finding.outcome == WAITING:
             raise OutcomeNotKnownYet(f"An earlier attempt to add this patient timed out. {finding.evidence}")
-        await self.operations.settle_from_provider_read(operation, result=None, evidence=finding.evidence)
+        raise OutcomeNeedsPerson(f"An earlier attempt to add this patient timed out. {finding.evidence}")
+
+    async def _find_patients(self, last_name: str, birth_date: str, contact_id: str) -> list | None:
+        """The dental system's patients with this last name and birth date; None when there are
+        more than it can list, so the caller never decides from part of them."""
+        try:
+            return await self.practice.find_patients(last_name=last_name, birth_date=birth_date) or []
+        except IncompleteAnswer:
+            return None
+        except ProviderBusy:
+            raise  # it only asked FumiSync to wait its turn: no failure to log
+        except Exception:
+            log.error("The dental system failed to search for the patient",
+                      extra={"clinic": self.clinic_id, "contact_ref": fingerprint_value(contact_id)})
+            raise
 
     async def resolve_patnum (self, pat: patient_model, contact_id : str ):
         if not contact_id:
@@ -110,38 +156,31 @@ class PatientService():
         )
         if row.pat_num is not None:
             return(row.id, row.pat_num)
-        
-        
-        try:
-           matches =  await self.od.search_patients(last_name = pat.LName, date_of_birth = pat.Birthdate)
-        except Exception as e :
-            log.error("OD failed to search for patient", extra = {
-                "clinic" : self.clinic_id ,
-                "contact_ref" : fingerprint_value(contact_id)
 
-            })
+        key = f"patient-create:{row.id}"
+        added_earlier = await self._confirmed_earlier_create(key)
+        if added_earlier is None:
+            added_earlier = await self._settle_earlier_create(key, contact_id)
+        if added_earlier is not None:
+            # The patient that attempt added, under the details it sent. FumiSync does not change
+            # a linked patient's details in the dental system, so any correction stays to staff.
+            return await self.finalize_into_db(row, added_earlier)
 
-            raise 
-
-        def normalized(value):
-            return " ".join(str(value or "").casefold().split())
-        candidates = [item for item in (matches or []) if
-            normalized(item.get("FName")) == normalized(pat.FName) and
-            normalized(item.get("LName")) == normalized(pat.LName) and
-            str(item.get("Birthdate") or "")[:10] == pat.Birthdate]
+        # No earlier attempt is pending: match today's details.
+        matches = await self._find_patients(pat.LName, pat.Birthdate, contact_id)
+        if matches is None:
+            raise PatientMatchError(f"{TOO_MANY_PATIENTS}, so the patient cannot be matched safely; "
+                                    "manual resolution is required")
+        candidates = [match for match in matches if is_same_patient(
+            match, first_name=pat.FName, last_name=pat.LName, birth_date=pat.Birthdate)]
         if len(candidates) > 1 or (matches and not candidates):
             raise PatientMatchError("Patient identity is ambiguous; manual resolution is required")
-        key = f"patient-create:{row.id}"
         if candidates:
-            await self._settle_earlier_create(key, found_pat_num=candidates[0]["PatNum"])
-            return await self.finalize_into_db(row, candidates[0]["PatNum"])
+            return await self.finalize_into_db(row, candidates[0].patient_id)
 
-        await self._settle_earlier_create(key, found_pat_num=None)
         async def create():
-            created = await self.od.create_patient(patient_data=pat)
-            if not isinstance(created, dict) or not created.get("PatNum"):
-                raise ValueError("Patient creation result requires reconciliation")
-            return {"PatNum": int(created["PatNum"])}
+            # The journal keeps the system's patient id as "PatNum".
+            return {"PatNum": await self.practice.create_patient(pat)}
         created = await self.operations.execute(key=key, resource_id=row.id, action="patient_create",
             request=pat.model_dump(mode="json"), call=create)
         await self.operations.mark_applied(key)

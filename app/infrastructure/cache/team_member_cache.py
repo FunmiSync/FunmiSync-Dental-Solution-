@@ -1,34 +1,34 @@
+"""Keys and scopes of the team pages' cache (entries live in app.infrastructure.cache.versioned).
+
+Versioned (Codex review #5, 2026-12-09): a page built before a member joined or left is saved
+under the old version, where nobody looks, instead of being put back over the new one for five
+minutes."""
 from uuid import UUID
 
-from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.cache.versioned import invalidate
 
 TEAM_MEMBERS_TTL_SECONDS = 300
 
 
-def dso_team_members_cache_key(*, dso_id: UUID) -> str:
+def dso_team_members_scope(*, dso_id: UUID) -> str:
     return f"team_members:dso:{dso_id}"
 
 
-def clinic_team_members_cache_key(*, clinic_id: UUID) -> str:
+def clinic_team_members_scope(*, clinic_id: UUID) -> str:
     return f"team_members:clinic:{clinic_id}"
 
 
-@optional_cache
-async def cache_set_json(key: str, payload: dict, ttl_seconds: int) -> None:
-    await async_redis.setex(key, ttl_seconds, encode_cache_payload(payload))
+def dso_team_members_cache_key(*, dso_id: UUID) -> str:
+    return f"team_members:dso:{dso_id}:page"
 
 
-@optional_cache
-async def cache_get_json(key: str) -> dict | None:
-    return decode_cached_text(await async_redis.get(key))
+def clinic_team_members_cache_key(*, clinic_id: UUID) -> str:
+    return f"team_members:clinic:{clinic_id}:page"
 
 
-@optional_cache
 async def invalidate_dso_team_members_cache(*, dso_id: UUID) -> None:
-    await async_redis.delete(dso_team_members_cache_key(dso_id=dso_id))
+    await invalidate(dso_team_members_scope(dso_id=dso_id))
 
 
-@optional_cache
 async def invalidate_clinic_team_members_cache(*, clinic_id: UUID) -> None:
-    await async_redis.delete(clinic_team_members_cache_key(clinic_id=clinic_id))
+    await invalidate(clinic_team_members_scope(clinic_id=clinic_id))

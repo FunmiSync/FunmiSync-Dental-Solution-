@@ -1,0 +1,3 @@
+# For running the tests: the app's own requirements, plus what only the tests use.
+-r requirements.txt
+fakeredis[lua]==2.41.0  # the pace's Redis rules, run in Redis's own Lua (tests/test_pacer.py)

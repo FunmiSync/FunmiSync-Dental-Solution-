@@ -1,7 +1,7 @@
+"""Keys and scope of the DSO clinic list cache (entries live in app.infrastructure.cache.versioned)."""
 from uuid import UUID
 
-from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.cache.versioned import invalidate
 from app.security.encryption import hash_lookup
 
 DSO_CLINIC_LIST_TTL_SECONDS = 300
@@ -9,6 +9,10 @@ DSO_CLINIC_LIST_TTL_SECONDS = 300
 
 def value_part(value: object | None) -> str:
     return str(value) if value is not None else "none"
+
+
+def dso_clinic_list_scope(dso_id: UUID) -> str:
+    return f"dso_clinics:dso:{dso_id}"
 
 
 def dso_clinic_list_cache_Key(
@@ -30,17 +34,5 @@ def dso_clinic_list_cache_Key(
     )
 
 
-@optional_cache
-async def cache_get_json(key: str) -> dict | None:
-    return decode_cached_text(await async_redis.get(key))
-
-
-@optional_cache
-async def cache_set_json(key: str, payload: dict, ttl_seconds: int):
-    await async_redis.setex(key, ttl_seconds, encode_cache_payload(payload))
-
-
-@optional_cache
 async def invalidate_dso_clinic_list_cache(*, dso_id: UUID) -> None:
-    async for key in async_redis.scan_iter(match=f"dso_clinics:list:dso:{dso_id}:*"):
-        await async_redis.delete(key)
+    await invalidate(dso_clinic_list_scope(dso_id))

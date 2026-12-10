@@ -2,6 +2,7 @@
 import uuid
 
 from fastapi import Response
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import Users
@@ -28,9 +29,12 @@ async def start_login_session(*, user: Users, response: Response, db: AsyncSessi
 
 
 async def end_login_session(*, user: Users, response: Response, db: AsyncSession) -> None:
-    # Bumping token_version revokes every access token issued before logout.
-    user.token_version = int(user.token_version + 1)
-    user.refresh_jti = None
+    # Bumping token_version revokes every access token issued before logout. The database adds
+    # the one, not this request's copy of the user: two logouts at the same moment both count,
+    # so a login between them is revoked as well. The copy is left as it is (never written back).
+    await db.execute(update(Users).where(Users.id == user.id)
+                     .values(token_version=Users.token_version + 1, refresh_jti=None)
+                     .execution_options(synchronize_session=False))
     await db.commit()
 
     response.delete_cookie(key="refresh_token", path="/login/refresh")

@@ -3,13 +3,16 @@ from contextlib import asynccontextmanager
 from app.controllers import health
 from app.config import settings
 from app.controllers.webhooks import webhook_config
-from app.infrastructure import database
+from app.infrastructure import database, http_client
 from app.controllers.webhooks import webhook_crm
+from app.controllers.webhooks import webhook_practice
 from app.infrastructure.middleware import RateLimitMiddleware
 from fastapi.middleware.cors import CORSMiddleware
 from app.controllers.workspaces import dso_clinic_page
+from app.controllers.workspaces import dso_dental_system
 from app.controllers.auth import login
 from app.controllers.auth import logout
+from app.controllers.auth import password_reset
 from app.controllers.registration import user_registration
 from app.controllers.registration import dso_registration
 from app.controllers.registration import clinic_registration
@@ -25,6 +28,8 @@ from app.controllers.billing import toroforge_wallet_creation
 from app.controllers.billing import toroforge_billing_wallet_read
 from app.controllers.billing import toroforge_funding
 from app.controllers import notifications
+from app.controllers import audit_log
+from app.controllers.workspaces import clinic_settings
 from app.controllers.errors import service_error_handler
 from app.services.errors import ServiceError
 
@@ -39,6 +44,7 @@ logging.basicConfig(
 async def lifespan(application):
     await verify_db_on_start()
     yield
+    await http_client.close_shared_client()  # the outside systems' connections
 
 
 origins = settings.cors_origins
@@ -55,9 +61,11 @@ app.add_middleware(
 )
 app.add_middleware(RateLimitMiddleware)
 app.include_router(webhook_crm.router)
+app.include_router(webhook_practice.router)
 app.include_router(webhook_config.router)
 app.include_router(login.router)
 app.include_router(logout.router)
+app.include_router(password_reset.router)
 app.include_router(user_registration.router)
 app.include_router(dso_registration.router)
 app.include_router(clinic_registration.router)
@@ -66,6 +74,7 @@ app.include_router(workspace.router)
 app.include_router(team_members.router)
 app.include_router(sync_log_dso.router)
 app.include_router(dso_clinic_page.router)
+app.include_router(dso_dental_system.router)
 app.include_router(sync_log_clinic.router)
 app.include_router(toroforge_kyc.router)
 app.include_router(toroforge_wallet_creation.router)
@@ -74,6 +83,8 @@ app.include_router(toroforge_funding.router)
 app.include_router(toroforge_wallet_transfer.router)
 app.include_router(health.router)
 app.include_router(notifications.router)
+app.include_router(audit_log.router)
+app.include_router(clinic_settings.router)
 
 
 async def verify_db_on_start():

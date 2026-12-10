@@ -6,4 +6,5 @@ class ToroForgeProvisionWalletResult:
     wallet_id: UUID
     external_wallet_address: str 
     external_wallet_username: str
-    generated_password: str | None = None
+    # No password: the wallets are custodial. It stays encrypted with us; customers see it
+    # only through POST /kyc, until KYC is verified.

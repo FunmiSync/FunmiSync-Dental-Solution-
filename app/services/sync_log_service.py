@@ -8,11 +8,15 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 from app.security.encryption import decode_secret, decode_json_secret
-from app.models.entities import AppointmentSyncLog, RegisteredClinics, SyncStatus
+from app.models.entities import AppointmentSyncLog, InboundEvent, RegisteredClinics, SyncStatus
 from app.schemas.api import sync_log_clinic_option_out, sync_log_page_out, sync_log_row_out, sync_log_summary_out, sync_log_detail_out
-from app.infrastructure.cache.sync_log_cache import cache_get_json, cache_set_json, page_cache_key, page_ttl_seconds, summary_cache_key, summary_ttl_seconds
+from app.infrastructure.cache.sync_log_cache import page_cache_key, page_ttl_seconds, summary_cache_key, summary_ttl_seconds, sync_log_scope
+from app.infrastructure.cache.versioned import cached
 import logging
 from app.security.search_index import name_search_token
+from app.services.clinic_time import on_local_days
+from app.integrations.crm.registry import crm_name
+from app.integrations.practice.registry import practice_system_name
 
 logger = logging.getLogger(__name__)
 
@@ -59,12 +63,10 @@ def _status_value(value: object) -> SyncStatusValue:
     raise ValueError(f"Unsupported sync status: {value}")
 
 
-def direction_label(direction: SyncDirectionValue) -> str:
-    mapping = {
-        "crm_to_od": "CRM -> OpenDental",
-        "od_to_crm": "OpenDental -> CRM",
-    }
-    return mapping[direction]
+def direction_label(direction: SyncDirectionValue, clinic: RegisteredClinics) -> str:
+    """Which way the change went, in the clinic's own systems, e.g. "GoHighLevel -> OpenDental"."""
+    crm, system = crm_name(clinic.crm_type), practice_system_name(clinic)
+    return {"crm_to_od": f"{crm} -> {system}", "od_to_crm": f"{system} -> {crm}"}[direction]
 
 
 def status_label(status: SyncStatusValue) -> str:
@@ -124,35 +126,17 @@ def _decode_cursor(cursor: str) -> tuple[datetime, UUID]:
         raise InvalidRequest("Invalid cursor") from exc
 
 
-def _resolve_date_window(
-    date_from: date | None,
-    date_to: date | None,
-) -> tuple[datetime, datetime]:
-    today = datetime.now(timezone.utc).date()
-
-    if date_from is None and date_to is None:
-        date_from = today
-        date_to = today
-
-    if date_from is None:
-        date_from = date_to
-
-    if date_to is None:
-        date_to = date_from
-
-    if date_from is None or date_to is None:
-        raise InvalidRequest("Invalid date window")
-
-    if date_from > date_to:
+async def _on_local_days(db: AsyncSession, date_from: date | None, date_to: date | None, *,
+                         dso_id: UUID | None = None, clinic_id: UUID | None = None):
+    """Logs started on those days of their own clinic's calendar (each clinic's "today" if
+    no dates are given). A DSO's clinics can be in different timezones: each counts by its own."""
+    if date_from is not None and date_to is not None and date_from > date_to:
         raise InvalidRequest("date_from cannot be after date_to")
-
-    start_dt = datetime.combine(date_from, time.min, tzinfo=timezone.utc)
-    end_dt = datetime.combine(
-        date_to + timedelta(days=1),
-        time.min,
-        tzinfo=timezone.utc,
-    )
-    return start_dt, end_dt
+    query = select(RegisteredClinics.id, RegisteredClinics.clinic_timezone)
+    query = query.where(RegisteredClinics.id == clinic_id) if clinic_id is not None else \
+        query.where(RegisteredClinics.dso_id == dso_id)
+    clinics = [(row[0], row[1]) for row in (await db.execute(query)).all()]
+    return on_local_days(AppointmentSyncLog.clinic_id, AppointmentSyncLog.started_at, clinics, date_from, date_to)
 
 
 def apply_sync_log_search(query, search: str | None ):
@@ -178,7 +162,8 @@ def base_scope_query(dso_id: UUID):
     return (
         select(AppointmentSyncLog, RegisteredClinics)
         .join(RegisteredClinics, AppointmentSyncLog.clinic_id == RegisteredClinics.id)
-        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name))
+        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name, RegisteredClinics.clinic_timezone,
+                           RegisteredClinics.crm_type))
         .filter(RegisteredClinics.dso_id == dso_id)
     )
 
@@ -186,14 +171,10 @@ def clinic_scope_query(clinic_id: UUID):
     return (
         select(AppointmentSyncLog, RegisteredClinics)
         .join(RegisteredClinics, AppointmentSyncLog.clinic_id == RegisteredClinics.id)
-        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name))
+        .options(load_only(RegisteredClinics.id, RegisteredClinics.clinic_name, RegisteredClinics.clinic_timezone,
+                           RegisteredClinics.crm_type))
         .filter(RegisteredClinics.id == clinic_id)
     )
-
-
-async def _count(db: AsyncSession, statement) -> int:
-    # Same SQL shape as Query.count(): count the rows of the filtered statement.
-    return await db.scalar(select(func.count()).select_from(statement.subquery()))
 
 
 def serialize_key(log: AppointmentSyncLog, clinic: RegisteredClinics) -> sync_log_row_out:
@@ -205,11 +186,12 @@ def serialize_key(log: AppointmentSyncLog, clinic: RegisteredClinics) -> sync_lo
         started_at=log.started_at,
         clinic_id=clinic.id,
         clinic_name=clinic.clinic_name,
+        clinic_timezone=clinic.clinic_timezone,
         patient_name=decode_secret(log.patient_name),
         record_label=record_label(log),
         what_happened=what_happened(log),
         direction=raw_direction,
-        direction_label=direction_label(raw_direction),
+        direction_label=direction_label(raw_direction, clinic),
         status=raw_status,
         status_label=status_label(raw_status),
         reason=log.reason,
@@ -227,35 +209,25 @@ async def build_dso_summary(
     date_from: date | None,
     date_to: date | None,
 ) -> sync_log_summary_out:
-    start_dt, end_dt = _resolve_date_window(date_from, date_to)
-
-    query = base_scope_query(dso_id).filter(
-        AppointmentSyncLog.started_at >= start_dt,
-        AppointmentSyncLog.started_at < end_dt,
-    )
-
+    conditions = [RegisteredClinics.dso_id == dso_id, await _on_local_days(db, date_from, date_to, dso_id=dso_id)]
     if clinic_id is not None:
-        query = query.filter(AppointmentSyncLog.clinic_id == clinic_id)
+        conditions.append(AppointmentSyncLog.clinic_id == clinic_id)
+    return await _status_totals(db, *conditions)
 
-    synced_today = await _count(db, query.filter(
-        AppointmentSyncLog.sync_status == SyncStatus.PROCESSED
-    ))
-    in_progress = await _count(db, query.filter(
-        AppointmentSyncLog.sync_status.in_([SyncStatus.QUEUED, SyncStatus.PROCESSING])
-    ))
-    needs_attention = await _count(db, query.filter(
-        AppointmentSyncLog.sync_status == SyncStatus.RETRYING
-    ))
-    failed = await _count(db, query.filter(
-        AppointmentSyncLog.sync_status == SyncStatus.FAILED
-    ))
 
-    return sync_log_summary_out(
-        synced_today=synced_today,
-        in_progress=in_progress,
-        needs_attention=needs_attention,
-        failed=failed,
-    )
+async def _status_totals(db: AsyncSession, *conditions) -> sync_log_summary_out:
+    """The summary's four totals over the logs matching conditions, in one query: one
+    count(*) FILTER (WHERE status ...) each, instead of a query per total."""
+    status = AppointmentSyncLog.sync_status
+    synced, in_progress, retrying, failed = (await db.execute(
+        select(func.count().filter(status == SyncStatus.PROCESSED),
+               func.count().filter(status.in_([SyncStatus.QUEUED, SyncStatus.PROCESSING])),
+               func.count().filter(status == SyncStatus.RETRYING),
+               func.count().filter(status == SyncStatus.FAILED))
+        .select_from(AppointmentSyncLog)
+        .join(RegisteredClinics, AppointmentSyncLog.clinic_id == RegisteredClinics.id)
+        .where(*conditions))).one()
+    return sync_log_summary_out(synced_today=synced, in_progress=in_progress, needs_attention=retrying, failed=failed)
 
 #DSO Summary cache
 async def build_summary_cached(
@@ -266,69 +238,23 @@ async def build_summary_cached(
         date_from: date | None,
         date_to: date | None
 )-> sync_log_summary_out:
-    key = summary_cache_key(
-        scope="dso",
-        scope_id=dso_id,
-        clinic_filter_id=clinic_id,
-        date_from=date_from,
-        date_to=date_to
-    )
+    key = summary_cache_key(scope="dso", scope_id=dso_id, clinic_filter_id=clinic_id,
+                            date_from=date_from, date_to=date_to)
 
-    cached = await cache_get_json(key)
-    if cached:
-        logger.info(
-        "Sync log DSO summary cache hit",
-        extra={
-            "scope": "dso",
-            "dso_id": str(dso_id),
-            "clinic_filter_id": str(clinic_id) if clinic_id else None,
-            "date_from": str(date_from) if date_from else None,
-            "date_to": str(date_to) if date_to else None,
-        },
-        )
-        return sync_log_summary_out(**cached)
-    
-    summary = await build_dso_summary(
-        db,
-        dso_id=dso_id,
-        clinic_id=clinic_id,
-        date_from=date_from,
-        date_to=date_to
-    )
+    async def build() -> dict:
+        summary = await build_dso_summary(db, dso_id=dso_id, clinic_id=clinic_id, date_from=date_from, date_to=date_to)
+        return summary.model_dump(mode="json")
 
-    await cache_set_json(
-        key,
-        summary.model_dump(mode="json"),
-        summary_ttl_seconds(date_from=date_from, date_to=date_to)
-    )
-    
-    return summary
+    return sync_log_summary_out(**await cached(sync_log_scope("dso", dso_id), key,
+                                               summary_ttl_seconds(date_from=date_from, date_to=date_to), build))
 
 
 
 # CLINIC LEVEL 
 async def build_clinic_level_summary(db: AsyncSession, clinic_id: UUID, date_from: date | None, date_to: date | None) -> sync_log_summary_out:
 
-    start_dt, end_dt = _resolve_date_window(date_from , date_to)
-
-    query = clinic_scope_query(clinic_id).filter(AppointmentSyncLog.started_at >= start_dt, AppointmentSyncLog.started_at < end_dt)
-
-    synced_today = await _count(db, query.filter(AppointmentSyncLog.sync_status == SyncStatus.PROCESSED))
-
-    in_progress = await _count(db, query.filter(AppointmentSyncLog.sync_status.in_([SyncStatus.QUEUED, SyncStatus.PROCESSING])))
-
-    needs_attention = await _count(db, query.filter(AppointmentSyncLog.sync_status == SyncStatus.RETRYING))
-
-    failed = await _count(db, query.filter(
-        AppointmentSyncLog.sync_status == SyncStatus.FAILED
-    ))
-
-    return sync_log_summary_out(
-        synced_today=synced_today,
-        in_progress=in_progress,
-        needs_attention=needs_attention,
-        failed=failed,
-    )
+    return await _status_totals(db, RegisteredClinics.id == clinic_id,
+                                await _on_local_days(db, date_from, date_to, clinic_id=clinic_id))
 
 
 #clinic summary cache 
@@ -340,40 +266,15 @@ async def build_clinic_level_summary_cached(
         date_to: date | None
 ) -> sync_log_summary_out:
     
-    key= summary_cache_key(
-        scope= "clinic",
-        scope_id= clinic_id,
-        clinic_filter_id=None,
-        date_from=date_from,
-        date_to=date_to
-    ) 
-    cached = await cache_get_json(key)
-    if cached:
-        logger.info(
-        "Sync log clinic summary cache hit",
-        extra={
-            "scope": "clinic",
-            "clinic_id": str(clinic_id),
-            "date_from": str(date_from) if date_from else None,
-            "date_to": str(date_to) if date_to else None,
-        },
-        )
-        return sync_log_summary_out(**cached)
-    
-    summary = await build_clinic_level_summary(
-        db,
-        clinic_id=clinic_id,
-        date_from=date_from,
-        date_to=date_to
-    )
+    key = summary_cache_key(scope="clinic", scope_id=clinic_id, clinic_filter_id=None,
+                            date_from=date_from, date_to=date_to)
 
-    await cache_set_json(
-        key,
-        summary.model_dump(mode="json"),
-        summary_ttl_seconds(date_from=date_from, date_to=date_to)
-    )
+    async def build() -> dict:
+        summary = await build_clinic_level_summary(db, clinic_id=clinic_id, date_from=date_from, date_to=date_to)
+        return summary.model_dump(mode="json")
 
-    return summary
+    return sync_log_summary_out(**await cached(sync_log_scope("clinic", clinic_id), key,
+                                               summary_ttl_seconds(date_from=date_from, date_to=date_to), build))
 
 
 #DSO LEVEL 
@@ -433,12 +334,7 @@ async def build_items(
     date_to: date | None,
     cursor: str | None,
 ) -> tuple[list[sync_log_row_out], str | None]:
-    start_dt, end_dt = _resolve_date_window(date_from, date_to)
-
-    query = base_scope_query(dso_id).filter(
-        AppointmentSyncLog.started_at >= start_dt,
-        AppointmentSyncLog.started_at < end_dt,
-    )
+    query = base_scope_query(dso_id).filter(await _on_local_days(db, date_from, date_to, dso_id=dso_id))
 
     if clinic_id is not None:
         query = query.filter(AppointmentSyncLog.clinic_id == clinic_id)
@@ -495,59 +391,24 @@ async def build_dso_items_cached(
         date_to: date | None,
         cursor: str | None
 ) -> tuple[list[sync_log_row_out], str | None]:
-    key = page_cache_key(
-        scope= "dso",
-        scope_id= dso_id,
-        clinic_filter_id=clinic_id,
-        status= status.value if status else None,
-        search=search,
-        date_from=date_from,
-        date_to=date_to,
-        cursor= cursor,
-        limit=limit
-        )
-    
-    cached= await cache_get_json(key)
-    if cached:
-        logger.info(
-            "Sync log DSO items cache hit",
-            extra={
-                "scope": "dso",
-                "dso_id": str(dso_id),
-                "clinic_filter_id": str(clinic_id) if clinic_id else None,
-                "status": status.value if status else None,
-                "has_search": bool(search),
-                "limit": limit,
-                "date_from": str(date_from) if date_from else None,
-                "date_to": str(date_to) if date_to else None,
-                "cursor": cursor,\
-            },
-        )
-        items = [sync_log_row_out(**item) for item in cached["items"]]
-        return items, cached["next_cursor"]
-    
-    items, next_cursor = await build_items(
-        db,
-        dso_id=dso_id,
-        clinic_id=clinic_id,
-        status=status,
-        search=search,
-        limit=limit,
-        date_from=date_from,
-        date_to=date_to,
-        cursor=cursor
-    )
+    key = page_cache_key(scope="dso", scope_id=dso_id, clinic_filter_id=clinic_id,
+                         status=status.value if status else None, search=search, date_from=date_from,
+                         date_to=date_to, cursor=cursor, limit=limit)
 
-    await cache_set_json(
-        key,
-        {
-            "items": [item.model_dump(mode="json") for item in items],
-            "next_cursor": next_cursor
-        },
-         page_ttl_seconds(date_from=date_from, date_to=date_to, cursor=cursor),
-    )
+    async def build() -> dict:
+        return _page_payload(*await build_items(db, dso_id=dso_id, clinic_id=clinic_id, status=status, search=search,
+                                                limit=limit, date_from=date_from, date_to=date_to, cursor=cursor))
 
-    return items, next_cursor
+    return _page_from_payload(await cached(sync_log_scope("dso", dso_id), key,
+                                           page_ttl_seconds(date_from=date_from, date_to=date_to, cursor=cursor), build))
+
+
+def _page_payload(items: list[sync_log_row_out], next_cursor: str | None) -> dict:
+    return {"items": [item.model_dump(mode="json") for item in items], "next_cursor": next_cursor}
+
+
+def _page_from_payload(payload: dict) -> tuple[list[sync_log_row_out], str | None]:
+    return [sync_log_row_out(**item) for item in payload["items"]], payload["next_cursor"]
 
 
 
@@ -565,9 +426,7 @@ async def build_clinic_items(
 ) -> tuple[list[sync_log_row_out], str | None]:
 
     
-    start_dt, end_dt = _resolve_date_window(date_from, date_to)
-
-    query = clinic_scope_query(clinic_id).filter(AppointmentSyncLog.started_at >= start_dt,AppointmentSyncLog.started_at < end_dt )
+    query = clinic_scope_query(clinic_id).filter(await _on_local_days(db, date_from, date_to, clinic_id=clinic_id))
 
     if status is not None:
         query = query.filter(AppointmentSyncLog.sync_status == status)
@@ -613,56 +472,17 @@ async def build_clinic_items_cached(
         cursor: str | None
         )-> tuple[list[sync_log_row_out], str | None]:
         
-        key = page_cache_key(
-            scope="clinic",
-            scope_id= clinic_id,
-            clinic_filter_id= None,
-            status= status.value if status else None,
-            search=search,
-            date_from= date_from,
-            date_to=date_to,
-            cursor=cursor,
-            limit=limit
-    )
-        
-        cached = await cache_get_json(key)
-        if cached:
-            logger.info(
-                "Sync log clinic items cache hit",
-                extra={
-                    "scope": "clinic",
-                    "clinic_id": str(clinic_id),
-                    "status": status.value if status else None,
-                    "has_search": bool(search),
-                    "limit": limit,
-                    "date_from": str(date_from) if date_from else None,
-                    "date_to": str(date_to) if date_to else None,
-                    "cursor": cursor,
-                },
-            )
-            items = [sync_log_row_out(**item) for item in cached["items"]]
-            return items, cached["next_cursor"]
-        
-        items,  next_cursor = await build_clinic_items(
-            db,
-            clinic_id=clinic_id,
-            status=status,
-            search=search,
-            limit=limit,
-            date_from=date_from,
-            date_to=date_to,
-            cursor=cursor
-        )
+    key = page_cache_key(scope="clinic", scope_id=clinic_id, clinic_filter_id=None,
+                         status=status.value if status else None, search=search, date_from=date_from,
+                         date_to=date_to, cursor=cursor, limit=limit)
 
-        await cache_set_json(
-            key,
-            {
-                "items": [item.model_dump(mode="json") for item in items],
-                "next_cursor": next_cursor
-            },
-            page_ttl_seconds(date_from=date_from, date_to=date_to, cursor=cursor)
-        )
-        return items, next_cursor
+    async def build() -> dict:
+        return _page_payload(*await build_clinic_items(db, clinic_id=clinic_id, status=status, search=search,
+                                                       limit=limit, date_from=date_from, date_to=date_to,
+                                                       cursor=cursor))
+
+    return _page_from_payload(await cached(sync_log_scope("clinic", clinic_id), key,
+                                           page_ttl_seconds(date_from=date_from, date_to=date_to, cursor=cursor), build))
         
 
     
@@ -840,8 +660,21 @@ async def build_sync_log_detail(
         inbound_event_id= log.inbound_event_id,
         pat_id = log.pat_id,
         appointment_status = log.appointment_status,
-        payload = decode_json_secret(log.payload)
+        payload = await _detail_payload(db, log)
     )
+
+
+async def _detail_payload(db: AsyncSession, log: AppointmentSyncLog) -> dict | None:
+    """The webhook payload behind a sync log, from its one stored copy.
+
+    Logs created since the payload is stored once keep none themselves: the inbound event
+    holds it. Older logs still have their own copy, which is used first."""
+    if log.payload:
+        return decode_json_secret(log.payload)
+    if log.inbound_event_id is None:
+        return None
+    stored = await db.scalar(select(InboundEvent.payload).where(InboundEvent.id == log.inbound_event_id).limit(1))
+    return decode_json_secret(stored) if stored else None
 
 
 async def build_clinic_sync_log_detail(
@@ -872,7 +705,7 @@ async def build_clinic_sync_log_detail(
         inbound_event_id=log.inbound_event_id,
         pat_id=log.pat_id,
         appointment_status=log.appointment_status,
-        payload=decode_json_secret(log.payload),
+        payload=await _detail_payload(db, log),
     )
 
     

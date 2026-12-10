@@ -3,6 +3,7 @@
 The API and the background worker use the async engine (asyncpg). Alembic
 migrations and the offline scripts in tools/ keep a synchronous engine (psycopg2).
 """
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from uuid import uuid4
@@ -15,6 +16,8 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
+
+logger = logging.getLogger(__name__)
 
 
 def _database_url(driver: str, **query: str) -> URL:
@@ -42,9 +45,27 @@ ASYNC_CONNECT_ARGS = {
 
 engine = create_async_engine(ASYNC_DATABASE_URL, pool_pre_ping=True, pool_recycle=1800, pool_timeout=5,
                              connect_args=ASYNC_CONNECT_ARGS)
+class AppSession(AsyncSession):
+    """The app's session: in a request, a job or a tool alike.
+
+    Once a commit has saved its work, it drops the caches that work changed (each writer
+    notes them with cache.versioned.note_changed, e.g. an audit row notes its logs). A
+    rollback forgets them: nothing was saved."""
+
+    async def commit(self) -> None:
+        from app.infrastructure.cache.versioned import invalidate_noted
+        await super().commit()
+        await invalidate_noted(self)
+
+    async def rollback(self) -> None:
+        from app.infrastructure.cache.versioned import forget_noted
+        forget_noted(self)
+        await super().rollback()
+
+
 # expire_on_commit=False: an async session cannot lazily reload attributes after a
 # commit, so committed objects keep their in-memory values; refresh() when needed.
-AsyncSessionLocal = async_sessionmaker(engine, expire_on_commit=False, autoflush=False)
+AsyncSessionLocal = async_sessionmaker(engine, class_=AppSession, expire_on_commit=False, autoflush=False)
 
 sync_engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=1800, pool_timeout=5,
                             connect_args={"connect_timeout": 5})
@@ -67,7 +88,7 @@ async def worker_session() -> AsyncIterator[AsyncSession]:
     """
     job_engine = create_async_engine(ASYNC_DATABASE_URL, poolclass=NullPool, connect_args=ASYNC_CONNECT_ARGS)
     try:
-        async with async_sessionmaker(job_engine, expire_on_commit=False, autoflush=False)() as session:
+        async with async_sessionmaker(job_engine, class_=AppSession, expire_on_commit=False, autoflush=False)() as session:
             yield session
     finally:
         await job_engine.dispose()
@@ -85,6 +106,10 @@ async def reload_expired(db: AsyncSession, *entities) -> None:
         if not state.persistent:
             continue
         names = [attribute.key for attribute in state.mapper.column_attrs if attribute.key in state.unloaded]
+        # Rows loaded with it expire too: a clinic's connections (integrations), which hold
+        # which dental system and CRM it uses and their keys.
+        names += [relation.key for relation in state.mapper.relationships
+                  if relation.key in state.unloaded and relation.lazy in ("selectin", "joined")]
         if names:
             await db.refresh(entity, attribute_names=names)
 
@@ -93,12 +118,53 @@ async def reload_expired(db: AsyncSession, *entities) -> None:
 # (migration f4a100000002). Add the next migration's additions here when code starts using them.
 REQUIRED_SCHEMA = (
     "SELECT operation_key, request_encrypted FROM external_operations LIMIT 0",
-    "SELECT sync_paused_until FROM registered_clinics LIMIT 0",
+    "SELECT sync_paused_until, practice_key_checks FROM registered_clinics LIMIT 0",  # f4a100000003
     "SELECT last_event_received_at, note_hash FROM appointments LIMIT 0",
     "SELECT sync_log_id, next_attempt_at, alert_id FROM inbound_events LIMIT 0",
     "SELECT id FROM sync_alerts LIMIT 0",
     "SELECT id FROM user_notifications LIMIT 0",
+    "SELECT next_attempt_at, attempts, sent_at FROM alert_emails LIMIT 0",  # f4a100000005
+    "SELECT dso_id, shown, summary, actor_name, actor_email FROM audit_logs LIMIT 0",  # f4a100000006
+    "SELECT clinic_id, kind, credentials, webhook_secret, secret_changed_by "
+    "FROM clinic_integrations LIMIT 0",  # f4a100000007
+    "SELECT origin, replayed_at FROM inbound_events LIMIT 0",  # f4a100000008
+    "SELECT broken_kind FROM appointments LIMIT 0",  # f4a100000008
+    "SELECT computer_name, first_load_done_at, changes_connected_at, changes_problem, changes_check_at, "
+    "last_change_at, changes_owed_from FROM clinic_integrations LIMIT 0",  # f4a100000008
+    "SELECT full_name FROM users LIMIT 0",  # f4a100000009
+    "SELECT email, full_name, password, expires_at FROM pending_signups LIMIT 0",  # f4a100000009
+    "SELECT purpose, email, code_hash, wrong_tries, sends, window_started_at FROM email_codes LIMIT 0",
+    "SELECT to_email, kind, data, replace_key, expires_at, next_attempt_at FROM outbound_emails LIMIT 0",
+    'SELECT shares_practice_database FROM "Dsos" LIMIT 0',  # f4a100000010
+    "SELECT dso_id, provider, computer_name, sender_clinic_id, changes_connected_at, changes_problem, "
+    "changes_check_at, last_change_at, changes_owed_from FROM dso_practice_feeds LIMIT 0",  # f4a100000010
+    "SELECT clinic_id, url, keys, attempts, next_try_at, created_at FROM practice_sending_cleanups LIMIT 0",  # f4a100000011
+    "SELECT kind, clinic_id, dso_id, message FROM user_notifications LIMIT 0",  # f4a100000012
+    "SELECT clinic_id, stage, test_at, untested_since, problem, read_at, appointments, queued "
+    "FROM clinic_first_loads LIMIT 0",  # f4a100000013
+    "SELECT first_load FROM inbound_events LIMIT 0",  # f4a100000013
+    "SELECT next_check_at, person_told_at FROM wallet_transfers LIMIT 0",  # f4a100000014
+    "SELECT fee_minor FROM payment_transactions LIMIT 0",  # f4a100000015
+    "SELECT changes_resend_from FROM clinic_integrations LIMIT 0",  # f4a100000016
+    "SELECT started_by_user_id, provider_fee_minor FROM payment_transactions LIMIT 0",  # f4a100000017
 )
+
+# The database's own refusals the code relies on (f4a100000004 adds only these, no table or
+# column): without them, two registrations of the same clinic, or two invites of the same
+# person, sent at the same moment both go in. {table: index names}
+REQUIRED_INDEXES = {
+    "registered_clinics": ("uq_dso_clinic_number", "uq_standalone_clinic_name"),
+    "member_invites": ("uq_pending_dso_invite", "uq_pending_clinic_invite"),
+}
+
+
+def _missing_indexes(connection) -> list[str]:
+    inspector = inspect(connection)
+    missing = []
+    for table, names in REQUIRED_INDEXES.items():
+        present = {index["name"] for index in inspector.get_indexes(table)}
+        missing += [name for name in names if name not in present]
+    return missing
 
 
 async def ping_db(*, check_schema=False) -> tuple[bool, str]:
@@ -114,6 +180,10 @@ async def ping_db(*, check_schema=False) -> tuple[bool, str]:
                         await conn.execute(text(probe))
                     except SQLAlchemyError:
                         return False, "Database schema upgrade required"
+                missing = await conn.run_sync(_missing_indexes)
+                if missing:
+                    logger.warning("Database schema upgrade required: indexes missing: %s", ", ".join(missing))
+                    return False, "Database schema upgrade required"
         return True, "DB connection OK"
 
     except (SQLAlchemyError, OSError) as e:
