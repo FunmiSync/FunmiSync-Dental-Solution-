@@ -10,7 +10,7 @@ from app.infrastructure.providers.toroforge.exceptions import ToroForgeError, To
 from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
 from app.models.entities import LedgerDirection, LedgerEntryType, LedgerStatus, PaymentProvider, PaymentTransaction, PaymentTransactionStatus, Wallet, WalletLedgerEntry, WalletStatus
 from app.infrastructure import line_queue
-from app.services.billing import funding_receipts
+from app.services.billing import funding_receipts, toroforge_records
 from app.services.billing.funding_fees import amounts_toroforge_may_report, funding_fee
 from app.services.billing.money import coerce_amount_decimal, to_amount_minor, to_provider_amount_string, extract_address_balance_minor
 
@@ -20,6 +20,15 @@ from app.services.external_operations import request_fingerprint, ExternalOperat
 from app.security.encryption import hash_lookup, encrypt_json_secret, decode_json_secret
 from app.services.billing.money import MAX_MINOR
 from app.services.audit_logs import Actor, money, money_log, record_audit, record_event, wallet_label
+
+
+NO_ID_REASON = "ToroForge did not return the payment's transaction ID"
+
+
+class StartWithoutId(ToroForgeError):
+    """ToroForge answered a payment's start without its id. It gives one whenever it takes a
+    payment (owner, 2026-12-10), so it did not: the start is failed at once, its link never shown.
+    Not a ToroForgeValidationError: the API answers 502, ToroForge's fault and not the form's."""
 
 
 class ToroForgeFundingService:
@@ -263,33 +272,36 @@ class ToroForgeFundingService:
                 payer_phone=payer_phone,
                 description=description
             )
+            if not toroforge_records.start_txid(provider_response):
+                raise StartWithoutId(f"{NO_ID_REASON}, so the payment was not started. Nothing was charged; "
+                                     f"try again.")
 
 
 
         except Exception as exc:
-            # Refused, or never sent (nothing reached ToroForge): nothing was started, so it is
-            # failed and a new funding start can go at once. Anything else may have started.
-            not_sent = isinstance(exc, RequestNotSent)
-            confirmed_failure = not_sent or isinstance(exc, DefinitiveRejection)
-            payment.status = PaymentTransactionStatus.FAILED if confirmed_failure else PaymentTransactionStatus.PENDING
+            # Anything but an answer with its id fails the start at once, so the wallet can start
+            # another (owner, 2026-12-10). Even if ToroForge made the payment before its answer was
+            # lost (a timeout, a dropped connection), its checkout link never reached anyone, so
+            # nobody can pay it. Only a start cut off with no answer at all (the API restarting
+            # mid-call) stays pending, for the stuck-actions check.
+            not_sent, no_id = isinstance(exc, RequestNotSent), isinstance(exc, StartWithoutId)
+            payment.status = PaymentTransactionStatus.FAILED
             payment.failure_reason = ("ToroForge could not be reached; nothing was started" if not_sent
-                                      else "Provider initialization rejected" if confirmed_failure
-                                      else "Provider result requires reconciliation")
-            payment.failed_at = self.utcnow() if confirmed_failure else None
+                                      else NO_ID_REASON if no_id
+                                      else "Provider initialization rejected" if isinstance(exc, DefinitiveRejection)
+                                      else "ToroForge did not answer, so no payment link was given")
+            payment.failed_at = self.utcnow()
             payment.details = {
                 **(payment.details or {}),
-                "stage": "provider_initialize_failed" if confirmed_failure else "provider_initialize_uncertain",
+                "stage": "provider_initialize_failed",
                 "failure_reason": payment.failure_reason,
             }
 
-            pending_ledger.status = LedgerStatus.FAILED if confirmed_failure else LedgerStatus.PENDING
+            pending_ledger.status = LedgerStatus.FAILED
             pending_ledger.failure_reason = payment.failure_reason
             amount, label = money(payment.amount_minor, payment.currency), await wallet_label(self.db, wallet)
-            record_event(self.db, by=started_by, action="funding_failed" if confirmed_failure else "funding_started",
-                         category="money", status="failed" if confirmed_failure else "success",
-                         summary=(f"Could not start adding {amount} to {label}: {payment.failure_reason}"
-                                  if confirmed_failure else
-                                  f"Started adding {amount} to {label}; ToroForge has not confirmed it yet"),
+            record_event(self.db, by=started_by, action="funding_failed", category="money", status="failed",
+                         summary=f"Could not start adding {amount} to {label}: {payment.failure_reason}",
                          target=label, entity_type="payment", entity_id=payment.id, **money_log(wallet))
             pending_ledger.details = {
                 **(pending_ledger.details or {}),
@@ -311,8 +323,7 @@ class ToroForgeFundingService:
             )
             raise
 
-        external_payment_id = self.extract_txid(provider_response)
-        ####on success 
+        external_payment_id = toroforge_records.start_txid(provider_response)
         payment.external_payment_id = external_payment_id
         payment.failure_reason = None
         payment.details = {
@@ -410,11 +421,8 @@ class ToroForgeFundingService:
         txid=normalized_txid
         )
 
-        if provider_response.get("result") is not True:
-            message = str(provider_response.get("message") or "").strip()
-            raise ToroForgeValidationError(message or "ToroForge transaction query failed")
-        
-        records = provider_response.get("data") or []
+        # ToroForge answers "result": false even when it found the payment: its records decide.
+        records = toroforge_records.records(provider_response)
 
         if not records:
             raise ToroForgeValidationError("Deposit transaction was not found on ToroForge")
@@ -430,6 +438,8 @@ class ToroForgeFundingService:
             raise ToroForgeValidationError(
                 "Deposit transaction does not match this funding request"
             )
+        if toroforge_records.unpaid(matched_record):
+            raise ToroForgeValidationError("ToroForge says this payment has not been paid yet")
         
         if wallet.currency.strip().upper() != payment.currency.strip().upper():
             raise ToroForgeValidationError("Wallet currency does not match payment currency")
@@ -487,34 +497,10 @@ class ToroForgeFundingService:
                 continue
             if str(record.get("TX_Address") or "").strip().lower() != expected_address:
                 continue
-            try:
-                amount = self.extract_record_amount_minor(record=record, currency=expected_currency)
-            except ToroForgeValidationError:
-                continue
-            if amount not in amounts_toroforge_may_report(payment):
+            if toroforge_records.wallet_amount_minor(record, expected_currency) not in amounts_toroforge_may_report(payment):
                 continue
             return record
         return None
-
-
-    def extract_record_amount_minor(
-        self,
-        *,
-        record: dict[str, Any],
-        currency: str,
-    ) -> int | None:
-        raw_amount = (
-            record.get("TX_Amount")
-        )
-
-        if raw_amount is None:
-            return None
-
-        return to_amount_minor(
-            amount=coerce_amount_decimal(raw_amount),
-            currency=currency,
-        )
-
 
 
     async def record_verified_funding_success(
@@ -581,13 +567,13 @@ class ToroForgeFundingService:
                 or ledger.wallet_id != wallet.id or ledger.direction != LedgerDirection.CREDIT
                 or ledger.amount_minor != payment.amount_minor or ledger.currency != payment.currency):
                 raise ReconciliationRequired("Funding ledger requires reconciliation")
-            external_payment_id = payment.external_payment_id or self.extract_txid(provider_response)
+            external_payment_id = payment.external_payment_id or toroforge_records.start_txid(provider_response)
 
             if not external_payment_id:
                 raise ToroForgeValidationError("Verified success payload is missing txid")
             record = provider_response.get("matched_record")
-            if provider_response.get("result") is not True or not record or not self.find_matching_fiat_transaction(
-                records=[record], payment=payment, wallet=wallet, txid=external_payment_id):
+            if (not record or toroforge_records.unpaid(record) or not self.find_matching_fiat_transaction(
+                    records=[record], payment=payment, wallet=wallet, txid=external_payment_id)):
                 raise ToroForgeValidationError("Deposit lacks a successful provider response with matching transaction details")
             
             payment.external_payment_id = external_payment_id
@@ -604,7 +590,7 @@ class ToroForgeFundingService:
             payment.failed_at = None
             payment.succeeded_at = succeeded_at
             # ToroForge's processing fee, paid on its payment page: the receipt's total includes it.
-            payment.provider_fee_minor = funding_receipts.reported_fee_minor(record, payment.currency)
+            payment.provider_fee_minor = toroforge_records.processing_fee_minor(record)
             payment.details = {
                 **(payment.details or {}),
                 "stage": "provider_verified_success",
@@ -824,34 +810,6 @@ class ToroForgeFundingService:
         return f"funding:{request_id}"
     
 
-
-    def extract_txid(self, payload: dict[str, Any]) -> str | None:
-        txid = payload.get("TX_ID")
-        if isinstance(txid, str) and txid.strip():
-            return txid.strip()
-
-        matched_record = payload.get("matched_record")
-        if isinstance(matched_record, dict):
-            matched_txid = matched_record.get("TX_ID")
-            if isinstance(matched_txid, str) and matched_txid.strip():
-                return matched_txid.strip()
-
-        nested = payload.get("data")
-        if isinstance(nested, dict):
-            nested_txid = nested.get("TX_ID")
-            if isinstance(nested_txid, str) and nested_txid.strip():
-                return nested_txid.strip()
-
-        if isinstance(nested, list):
-            for record in nested:
-                if not isinstance(record, dict):
-                    continue
-                nested_txid = record.get("TX_ID")
-                if isinstance(nested_txid, str) and nested_txid.strip():
-                    return nested_txid.strip()
-
-        return None
-    
 
     def extract_provider_response(self, details: dict[str, Any]) -> dict[str, Any]:
         provider_response = decode_json_secret(details["provider_response_encrypted"]) if details.get("provider_response_encrypted") else details.get("provider_response")

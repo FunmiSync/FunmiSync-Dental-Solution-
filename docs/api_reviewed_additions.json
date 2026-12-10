@@ -7413,5 +7413,170 @@
         "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": to the DSO's team, about a transfer to this clinic ToroForge did not\nconfirm at once: arrived, not sent (send it again), still being checked by our team, or arrived\nafter it was marked not sent. message says which; never resolved.\nkind \"wallet_topped_up\": money came into a wallet the reader can see: someone else topped it up\n(the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent\nit (\"Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet.\"). message says which wallet, how\nmuch and from whom.\nAbout the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the\nDSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).\nEvery other notification has a clinic_id and clinic_name."
       }
     }
+  },
+  "top_up_expiry": {
+    "_reviewed": "2026-12-10: an unpaid top-up expires (owner). FumiSync checks every started top-up with ToroForge on its own and adds the money once it arrives; one nobody paid within an hour is closed with no money taken, and whoever started it gets a notice in the bell: notification_out.kind gains top_up_expired (dso_id or clinic_id set as for wallet_topped_up). A wallet activity row's status may now be expired. No route added or removed.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'clinic_switched_on', 'transfer_update', 'wallet_topped_up', 'top_up_expired']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "clinic_switched_on",
+              "transfer_update",
+              "wallet_topped_up",
+              "top_up_expired"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": to the DSO's team, about a transfer to this clinic ToroForge did not\nconfirm at once: arrived, not sent (send it again), still being checked by our team, or arrived\nafter it was marked not sent. message says which; never resolved.\nkind \"wallet_topped_up\": money came into a wallet the reader can see: someone else topped it up\n(the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent\nit (\"Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet.\"). message says which wallet, how\nmuch and from whom.\nkind \"top_up_expired\": to whoever started a top-up, when nobody paid it within an hour: it was\nclosed and no money was taken (billing.top_up_confirmation). message says how much and which\nwallet; never resolved.\nAbout the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the\nDSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).\nEvery other notification has a clinic_id and clinic_name."
+      }
+    }
   }
 }

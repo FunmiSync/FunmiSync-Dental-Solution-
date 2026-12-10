@@ -26,6 +26,7 @@ from app.models.entities import (
 )
 from app.security.encryption import decode_json_secret
 from app.services.billing.funding_fees import amounts_toroforge_may_report
+from app.services.billing.toroforge_records import wallet_amount_minor
 from app.services.billing.money import coerce_amount_decimal, to_amount_minor
 from app.services.billing_service import money_amount_string
 from app.services.clinic_time import zone
@@ -386,7 +387,7 @@ class ProviderChecks:
         same = [record for record in records
                 if same_address(record.get("TX_Address"), address)
                 and str(record.get("TX_Currency") or "").strip().upper() == currency
-                and amount_minor_or_none(record.get("TX_Amount"), currency) in amounts_toroforge_may_report(payment)
+                and wallet_amount_minor(record, currency) in amounts_toroforge_may_report(payment)
                 and str(record.get("TX_ID") or "").strip()]
         txids = [str(record["TX_ID"]).strip() for record in same]
         linked = set((await self.db.scalars(select(PaymentTransaction.external_payment_id).where(

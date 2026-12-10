@@ -7,6 +7,12 @@ from app.infrastructure.providers.toroforge.client import ToroForgeClient
 from app.infrastructure.providers.toroforge.exceptions import DefinitiveRejection
 
 
+# paymentinitialize's exchange: 72 mints the top-up straight into the customer's wallet, so our
+# admin wallet no longer fronts it (enabled for us by ToroForge, owner 2026-12-10). 0 was
+# "dispensed to the customer's address from the merchant address".
+MINT = "72"
+
+
 class ToroForgePaymentClient:
     def __init__(self, client: ToroForgeClient) -> None:
         self.client = client
@@ -26,7 +32,7 @@ class ToroForgePaymentClient:
         fee_type: str = "0",
         passthrough: str = "0",
         commission_rate: str = "0",
-        exchange: str = "0",
+        exchange: str = MINT,
         payer_name: str | None = None,
         payer_address: str | None = None,
         payer_city: str | None = None,

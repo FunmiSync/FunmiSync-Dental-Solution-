@@ -419,10 +419,12 @@ class TransferEventsTests(MoneyTestCase):
 class FundingEventsTests(MoneyTestCase):
     def funding(self, address="0xlagoon", balance="10", **answer):
         client = SimpleNamespace(
-            initialize_payment=AsyncMock(return_value={"result": True, "data": [{"TX_ID": "TX1"}]}, **answer),
+            initialize_payment=AsyncMock(return_value={"result": True, "txid": "TX1"}, **answer),
             get_address_balance=AsyncMock(return_value={"result": True, "bal_dollar": balance}),
-            get_payment_by_txid=AsyncMock(return_value={"result": True, "data": [
-                {"TX_ID": "TX1", "TX_Currency": "USD", "TX_Address": address, "TX_Amount": "10"}]}),
+            # As ToroForge really answers (test_toroforge_replies): result false, the paid record in it.
+            get_payment_by_txid=AsyncMock(return_value={"result": False, "data": [
+                {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": address, "TX_AmountToken": 10,
+                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1}]}),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
         return ToroForgeFundingService(self.db, client)
 

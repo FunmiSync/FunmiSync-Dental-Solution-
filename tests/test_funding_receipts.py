@@ -36,14 +36,6 @@ RECEIPT = dict(name="Ọlọ́ṣẹ Adébáyọ̀", email="seun@clinic.example"
 
 
 class FeeAndMoneyTests(unittest.TestCase):
-    def test_toroforges_fee_is_read_from_its_payment_record(self):
-        for value, cents in (("13.93", 1393), (13.93, 1393), ("0", 0), (0, 0), ("0.435", 44), ("1,000", None),
-                             ("", None), ("  ", None), (None, None), ("-1", None), ("abc", None), ("NaN", None)):
-            with self.subTest(value=value):
-                self.assertEqual(funding_receipts.reported_fee_minor({"TX_Fee": value}, "USD"), cents)
-        self.assertIsNone(funding_receipts.reported_fee_minor({}, "USD"))
-        self.assertIsNone(funding_receipts.reported_fee_minor(None, "USD"))
-
     def test_money_always_shows_its_cents(self):
         self.assertEqual(funding_receipts.shown(50000, "USD"), "$500.00")
         self.assertEqual(funding_receipts.shown(125000050, "USD"), "$1,250,000.50")
@@ -137,15 +129,20 @@ class FundingReceiptTestCase(ClinicTeamTestCase):
             active.start()
             self.addCleanup(active.stop)
 
-    def service(self, wallet, *, amount="500", fee="13.93", **record):
-        """ToroForge: the payment record for TX1, and the wallet's Toronet balance with the deposit in it."""
-        found = {"TX_ID": "TX1", "TX_Currency": "USD", "TX_Address": wallet.external_wallet_address,
-                 "TX_Amount": amount, **({"TX_Fee": fee} if fee is not None else {}), **record}
+    def service(self, wallet, *, amount="500", fee=1393, **record):
+        """ToroForge as it really answers (test_toroforge_replies): the start's "txid", then a lookup
+        saying result false with TX1's record in it, paid (amount in dollars, the fee in cents), and
+        the wallet's Toronet balance with the deposit in it."""
+        found = {"TX_ID": "TX1", "TX_Currency": "usd", "TX_Address": wallet.external_wallet_address,
+                 "TX_AmountToken": amount, **({"TX_Fee": fee} if fee is not None else {}),
+                 "TX_StatusID": 1, "TX_Approved": 1, "TX_PaidAmount": 1, **record}
         client = SimpleNamespace(
-            initialize_payment=AsyncMock(return_value={"result": True, "data": [{"TX_ID": "TX1"}]}),
+            initialize_payment=AsyncMock(return_value={"result": True, "txid": "TX1",
+                                                       "url": "https://checkout.example/pay"}),
             get_address_balance=AsyncMock(return_value={
                 "result": True, "bal_dollar": f"{wallet.cached_balance_minor / 100 + float(amount):.2f}"}),
-            get_payment_by_txid=AsyncMock(return_value={"result": True, "data": [found]}),
+            get_payment_by_txid=AsyncMock(return_value={"result": False, "data": [found],
+                                                        "message": "fiat transactions for 'TX1' has been queried"}),
             client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
         return ToroForgeFundingService(self.db, client)
 

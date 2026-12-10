@@ -767,12 +767,15 @@ class notification_out(BaseModel):
     (the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent
     it ("Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet."). message says which wallet, how
     much and from whom.
+    kind "top_up_expired": to whoever started a top-up, when nobody paid it within an hour: it was
+    closed and no money was taken (billing.top_up_confirmation). message says how much and which
+    wallet; never resolved.
     About the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the
     DSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).
     Every other notification has a clinic_id and clinic_name."""
     id: UUID
     kind: Literal["sync_alert", "clinic_switched_off", "clinic_switched_on", "transfer_update",
-                  "wallet_topped_up"] = "sync_alert"
+                  "wallet_topped_up", "top_up_expired"] = "sync_alert"
     dso_id: Optional[UUID] = None
     clinic_id: Optional[UUID] = None
     clinic_name: Optional[str] = None

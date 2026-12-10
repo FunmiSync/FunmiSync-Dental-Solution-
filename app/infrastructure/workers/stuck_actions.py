@@ -6,8 +6,9 @@
   each look books the next (services.billing.transfer_confirmation).
 - stuck_actions_job: rung by the recovery sweep while anything is stuck. Transfers whose look is
   due (Redis lost the booking), transfers closed as not sent still watched for a late arrival,
-  and every other stuck action (reconciliation_service.auto_resolve: a wallet's key or name, a
-  password change, a funding start, a patient or booking in the dental system).
+  top-ups nobody finished paying (billing.top_up_confirmation: added when paid, expired after a
+  day), and every other stuck action (reconciliation_service.auto_resolve: a wallet's key or name,
+  a password change, a funding start, a patient or booking in the dental system).
 
 Each asks only read questions; what stays unclear is left for a person
 (tools.stuck_operations list / resolve).
@@ -29,7 +30,7 @@ from app.infrastructure.workers.appointments import _run_job
 from app.integrations.practice.registry import practice_system_for
 from app.models.entities import WalletTransfer
 from app.services import reconciliation_service as reconciliation
-from app.services.billing import transfer_confirmation
+from app.services.billing import top_up_confirmation, transfer_confirmation
 from app.services.reconciliation_checks import ProviderChecks
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,12 @@ async def settle_stuck_actions() -> dict:
         except Exception:
             await db.rollback()
             logger.exception("Could not watch transfers closed as not sent")
+        try:
+            for outcome, count in (await top_up_confirmation.settle(db, checks.payments)).items():
+                counts[f"top-up {outcome}"] = count
+        except Exception:
+            await db.rollback()
+            logger.exception("Could not settle the top-ups nobody finished paying")
         for result in await reconciliation.auto_resolve(db, checks):
             counts[result.outcome] = counts.get(result.outcome, 0) + 1
     return {"status": "settled", **counts}

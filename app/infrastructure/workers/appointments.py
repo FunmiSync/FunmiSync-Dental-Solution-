@@ -19,7 +19,7 @@ from app.infrastructure.database import worker_session
 from app.infrastructure.queue import async_redis
 from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, signup
 from app.services import reconciliation_service as reconciliation
-from app.services.billing import transfer_confirmation
+from app.services.billing import top_up_confirmation, transfer_confirmation
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +67,14 @@ async def _ring_first_loads() -> None:
 
 
 async def _ring_stuck_actions() -> None:
-    """Outside actions whose outcome is unknown, and transfers closed as not sent still watched:
-    settled from their providers by their own job (workers.stuck_actions), so no command needs
-    running (owner, 2026-12-09). Its trouble never stops the sweep."""
+    """Outside actions whose outcome is unknown, transfers closed as not sent still watched, and
+    top-ups nobody finished paying: settled from their providers by their own job
+    (workers.stuck_actions), so no command needs running (owner, 2026-12-09). Its trouble never
+    stops the sweep."""
     try:
         async with worker_session() as db:
-            stuck = bool(await reconciliation.list_unknown_outcomes(db) or await transfer_confirmation.watched(db))
+            stuck = bool(await reconciliation.list_unknown_outcomes(db) or await transfer_confirmation.watched(db)
+                         or await top_up_confirmation.any_due(db))
         if stuck:
             await line_queue.ring_stuck_actions()
     except Exception:

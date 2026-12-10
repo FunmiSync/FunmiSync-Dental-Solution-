@@ -196,7 +196,7 @@ have acted on it:
 
 | What happened | Recorded as | Next attempt |
 | --- | --- | --- |
-| **Never sent**: our circuit breaker blocked it, or no connection could be opened | Not sent (retired) | Goes out straight away. A transfer or funding start is marked failed, so a new one can start |
+| **Never sent**: our circuit breaker blocked it, or no connection could be opened | Not sent (retired) | Goes out straight away. A transfer or funding start is marked failed, so a new one can start. A funding start is also failed when ToroForge does not answer it (*A top-up nobody confirms*) |
 | **Refused**: the provider answered no (a refused transfer, a username ToroForge will not register) | Failed | The same request is never sent again (409); a new attempt with different details is, e.g. another username |
 | **Said no to this try**: a CRM or dental system refused it (400, 404, 422) or refused the keys (401, 403), so it did nothing (Codex review #5, 2026-12-09) | Not done (retired, `refused:<reason>`) | Goes out again once the clinic sets it right (a calendar, a key): it was never "unknown", so it never waits for a person |
 | **Unknown**: sent, then no clear answer (timed out waiting, connection dropped, 5xx) | Outcome unknown | Nothing is sent until a read of the provider, or a person, settles whether it happened |
@@ -1730,11 +1730,12 @@ about it (owner, 2026-12-10). The code is `app/services/billing/funding_receipts
 There is no company registration number, as the owner asked. Times are in the clinic's own time
 zone. A DSO has no time zone, so its receipts use UTC.
 
-**Where the processing fee comes from.** ToroForge's payment record reports its fee (`TX_Fee`).
-It is saved on the payment as `payment_transactions.provider_fee_minor` (migration
-`f4a100000017`), so the accounts can find it. When the record has no fee, the receipt says
-"Not reported", and its total is labelled "Total, without the processing fee". **Check this in
-the real $1 card test:** look at what `TX_Fee` holds.
+**Where the processing fee comes from.** ToroForge's payment record reports its fee (`TX_Fee`),
+**in cents**, as Stripe counts (157.5 on a $5.00 card top-up is $1.575, shown as $1.58; see
+*ToroForge's real replies*). It is saved on the payment as
+`payment_transactions.provider_fee_minor` (migration `f4a100000017`), so the accounts can find
+it. When the record has no fee, the receipt says "Not reported", and its total is labelled
+"Total, without the processing fee".
 
 **How it is sent.**
 - The receipt and the notices are saved in the same transaction that credits the wallet.
@@ -1752,6 +1753,65 @@ letters (Ọlọ́ṣẹ). Characters the font lacks, such as emoji, are left ou
 **What the frontend must do.** The bell has a new kind, `wallet_topped_up`. A notice about the
 DSO's own wallet has `dso_id` set and `clinic_id` and `clinic_name` null: link it to the DSO's
 wallet. A notice about a stand-alone clinic's wallet has `clinic_id` set.
+
+### A top-up nobody confirms: found, or expired
+
+A person who starts a top-up may pay and never come back, or never pay at all (ToroForge's
+checkout page was down for maintenance, say). Nobody needs to press "check" for the money to
+arrive, and nothing waits long (owner, 2026-12-10). The code is
+`app/services/billing/top_up_confirmation.py`; the recovery sweep rings it through the
+stuck-actions job every few minutes.
+
+- **No transaction ID, no top-up.** ToroForge gives the payment's ID the moment it takes a
+  payment, with the checkout link, before anyone pays. A start that comes back without one is
+  failed at once (`funding_service.StartWithoutId`, the API answers 502): the link is never shown,
+  nothing was charged, and the wallet can start another straight away.
+- **10 minutes after it started**, the worker asks ToroForge for the payment by its ID (read-only,
+  the same lookup "I've paid, check it" uses), and keeps asking on each sweep:
+  - **paid** (the record shows a payment, for that ID, amount, currency and wallet): added once
+    Toronet shows the money in the wallet, exactly as a check by hand would, receipt and notices
+    included, by FumiSync in the audit log;
+  - **not paid yet** (the record says nobody paid, or there is no record): it waits;
+  - **ToroForge did not answer**: it waits. Never expired on a failed lookup;
+  - **a record that does not match** (another amount or wallet): left for a person, logged as an
+    error, never added and never expired.
+- **An hour with no payment**: the top-up expires (`EXPIRE_AFTER`). The payment is closed
+  (canceled) and its ledger row failed; no money was taken, and the wallet's activity shows it as
+  `expired`, "No money moved". Whoever started it gets a bell notice, kind `top_up_expired`
+  ("No money was taken: your top-up of $500.00 to ... expired, ..."), and the audit log reads
+  "Adding 500.00 USD to ... expired: no payment reached ToroForge within an hour. No money was
+  taken." Nobody else is told: nobody else was waiting for it. There is no email.
+- **Paid late**: an expired top-up is still looked up once an hour for 7 days (`LATE_FOR`). If it
+  was paid after all, it is added then (audit `funding_arrived_late`) and the receipt goes out as
+  usual. So the hour only decides how long "Pending" shows; it never loses anyone money.
+
+**No answer, no top-up.** A start ToroForge did not answer (a timeout, a server error, a dropped
+connection) is failed at once too, and the wallet can start another straight away. Even if
+ToroForge made the payment before its answer was lost, the checkout link never reached anyone, so
+nobody can pay it. Only a start cut off with no outcome at all (the API restarting mid-call, say
+during a deploy) is left pending, and the "Top-up start" row in *Resolving stuck provider actions*
+closes it after an hour.
+
+**What the frontend must do.** The bell has a new kind, `top_up_expired`, placed like
+`wallet_topped_up` (link it to the wallet). A wallet activity row may have status `expired`.
+
+### ToroForge's real replies
+
+ToroForge's docs never showed a reply, and the first real top-up (2026-12-10, $5.00 by card,
+not paid) showed we read four things wrongly, so no top-up could ever be added. The rules now
+live in one place, `app/services/billing/toroforge_records.py`, tested with copies of the real
+replies in `tests/test_toroforge_replies.py`:
+
+| What | We read | ToroForge really sends |
+| --- | --- | --- |
+| The ID when a payment starts | `TX_ID` | `txid`, next to `url` and `kyclink` (`TX_ID` still read) |
+| The lookup by ID (`getfiattransactions_txid`) | `result: true` when found | `result: false` even when it found it; the records decide |
+| What goes into the wallet | `TX_Amount` in dollars | `TX_AmountToken`, in dollars (5 for $5.00). `TX_Amount` is the card charge, fee included, in cents (657.5) |
+| The processing fee | `TX_Fee` in dollars | `TX_Fee` in cents (157.5 = $1.575) |
+| Unpaid | | `TX_StatusID`, `TX_Approved` and `TX_PaidAmount` all 0, no `ChainTXID` |
+
+A **paid** record has not been seen yet. Any sign of payment counts as paid, and the money is
+still added only once Toronet shows it in the wallet. **Check it in the first real paid top-up.**
 
 ### Money from the DSO, in the clinic's bell
 
