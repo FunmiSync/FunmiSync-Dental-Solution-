@@ -25,10 +25,13 @@ Now the worker's sweep asks ToroForge about each one, every few minutes, from FI
 The payer can also close it at once: ToroForge's checkout page has a cancel button, which brings
 them back to FumiSync's "Payment cancelled" page, and that page cancels it (cancel, owner
 2026-12-10). FumiSync asks ToroForge first: a payment already there is added, never cancelled.
+That page opens in a new tab, which may not be logged in, so it cancels with the key its link
+carries instead (cancel_by_link, owner 2026-12-12).
 
 A link paid after it expired or was cancelled is still credited: such a top-up is asked about once
 every LATE_CHECK_EVERY for LATE_FOR more, and added should the payment show up ("arrived late").
 """
+import hmac
 import logging
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
@@ -44,7 +47,7 @@ from app.models.entities import (
 from app.security.encryption import encrypt_json_secret
 from app.services.audit_logs import FUMISYNC, money, money_log, person, record_event, wallet_label
 from app.services.billing import funding_receipts, toroforge_records
-from app.services.billing.funding_service import ToroForgeFundingService
+from app.services.billing.funding_service import ToroForgeFundingService, cancel_key
 from app.services.billing_service import CANCELLED_STAGE, EXPIRED_STAGE
 from app.services.errors import NotFound, PermissionDenied
 from app.services.reconciliation_checks import as_utc
@@ -365,6 +368,28 @@ async def cancel(db: AsyncSession, payment_id: UUID, payments, *, wallet_id: UUI
     await invalidate_billing_scope(clinic_id=wallet.clinic_id, dso_id=wallet.dso_id)
     logger.info("A top-up was cancelled on ToroForge's checkout page", extra=log_ctx)
     return CANCELLED_NOW
+
+
+async def cancel_by_link(db: AsyncSession, payment_id: UUID, key: str, payments, *,
+                         now: datetime | None = None) -> str:
+    """The cancel page, with the key its link carries (owner, 2026-12-12). ToroForge brings the payer
+    back to it in a new tab, and that tab may not be logged in (an old tab still holding the login, a
+    browser that blocks the API's cookies): before, the page then cancelled nothing, and the wallet
+    showed the top-up pending for the rest of the hour.
+
+    The key (funding_service.cancel_key) proves the link is the one FumiSync gave ToroForge for this
+    top-up, which only its payer's checkout page holds: cancelled as if they had asked, by the same
+    rules (cancel), and logged as theirs. A wrong key and an unknown top-up get the same NotFound,
+    and ToroForge is not asked about either."""
+    payment = await db.scalar(select(PaymentTransaction).where(
+        PaymentTransaction.id == payment_id, PaymentTransaction.purpose == "wallet_funding"))
+    # As bytes: compare_digest refuses text that is not plain ASCII (a TypeError, so a 500).
+    if payment is None or not hmac.compare_digest(key.encode(), cancel_key(payment.id).encode()):
+        raise NotFound("Top-up not found")
+    payer = await db.get(Users, payment.started_by_user_id) if payment.started_by_user_id else None
+    if payer is None:
+        raise NotFound("Top-up not found")
+    return await cancel(db, payment.id, payments, wallet_id=payment.wallet_id, by=payer, now=now)
 
 
 async def _tell_who_started_it(db: AsyncSession, payment: PaymentTransaction, wallet: Wallet, label: str) -> None:

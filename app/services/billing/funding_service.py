@@ -34,13 +34,24 @@ class StartWithoutId(ToroForgeError):
     Not a ToroForgeValidationError: the API answers 502, ToroForge's fault and not the form's."""
 
 
-def returning_to(url: str, payment_id: UUID) -> str:
+def returning_to(url: str, payment_id: UUID, **more: str) -> str:
     """The page ToroForge's checkout sends the payer back to, naming this payment ("payment=<id>"),
     so the page works on the payment it came from: someone with two top-ups open never checks, or
-    cancels, the other one. The link's other parameters are kept."""
+    cancels, the other one. more: other parameters it must carry (the cancel link's key). The
+    link's other parameters are kept; one of these names it had is replaced."""
+    ours = {"payment": str(payment_id), **more}
     parts = urlsplit(url)
-    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key != "payment"]
-    return urlunsplit(parts._replace(query=urlencode([*query, ("payment", str(payment_id))])))
+    query = [(key, value) for key, value in parse_qsl(parts.query, keep_blank_values=True) if key not in ours]
+    return urlunsplit(parts._replace(query=urlencode([*query, *ours.items()])))
+
+
+def cancel_key(payment_id: UUID) -> str:
+    """The key in a top-up's cancel link (owner, 2026-12-12). ToroForge brings the payer back to
+    FumiSync's cancel page in a new tab, which may not be logged in, so the page cancels with this
+    key instead of a login (top_up_confirmation.cancel_by_link). It is a keyed hash of the payment's
+    id: only FumiSync can make it, each top-up has its own, and nothing needs storing. Only the
+    payer's checkout page holds the link, and all it can do is close a top-up nobody paid."""
+    return hash_lookup(f"top-up cancel link:{payment_id}")[:32]
 
 
 class ToroForgeFundingService:
@@ -268,7 +279,7 @@ class ToroForgeFundingService:
                 address=paid_to,
                 amount=provider_amount,
                 success_url=returning_to(success_url, payment.id),
-                cancel_url=returning_to(cancel_url, payment.id),
+                cancel_url=returning_to(cancel_url, payment.id, key=cancel_key(payment.id)),
                 payment_type=normalized_payment_type,
                 payer_name=payer_name,
                 payer_address=payer_address,
