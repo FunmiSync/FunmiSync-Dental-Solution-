@@ -675,6 +675,24 @@ class SharedWebhookTests(SharedTestCase):
         self.assertEqual((response.json()["queued"], response.json()["ignored"]), (1, 0))
         self.assertEqual((len(await self.taken(self.marina)), await self.taken(self.harbour)), (2, []))
 
+    async def test_a_deletion_naming_no_clinic_right_after_a_move_reaches_both_clinics(self):
+        # Codex review #7: moved from Harbour to Marina, then deleted before either line ran. Only
+        # Harbour got the deletion; Marina then booked a visit that no longer exists.
+        await self.booked_at(self.harbour, 908)
+        await self.post([od_row(908, clinic=2)])  # Harbour's booking to cancel, Marina's to make
+        await self.post([{"AptNum": 908}], table="AppointmentDeleted")
+        marinas = await self.taken(self.marina)
+        self.assertEqual(len(marinas), 2)
+        deletion = await self.db.get(AppointmentSyncLog, marinas[-1].sync_log_id)
+        self.assertEqual(deletion.appointment_status, "Deleted")
+        self.assertGreaterEqual(len(await self.taken(self.harbour)), 1)
+
+    async def test_a_change_naming_no_clinic_after_a_move_still_goes_to_one_clinic(self):
+        await self.booked_at(self.harbour, 909)
+        await self.post([od_row(909, clinic=2)])
+        response = await self.post([od_row(909, clinic=0, start="2026-12-20 10:00:00")])  # 0: no clinic named
+        self.assertEqual(response.json()["queued"], 1)  # only a deletion goes to every clinic holding it
+
     async def test_a_move_while_the_first_sync_waits_goes_to_both(self):
         await self.post([od_row(906, clinic=1)])  # waiting in Harbour's line
         response = await self.post([od_row(906, clinic=2)])

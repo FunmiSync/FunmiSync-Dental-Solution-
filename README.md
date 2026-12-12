@@ -678,13 +678,21 @@ person decides (`chair_mapping`). It needs the patient's contact
 2. Otherwise the patient is read from OpenDental. Their mobile phone must turn into a full
    international number (10 digits read as +1); without one, nothing is created and the clinic
    is told (`contact_no_phone`).
-3. GoHighLevel is searched by last name and that phone. One contact: it is linked. None: it is
-   created (first and last name, phone, and email and birth date if OpenDental has them).
-   Several, or a contact already linked to another patient: a person decides (`contact_match`).
+3. GoHighLevel is searched by last name and that phone. Of the contacts it lists, only the same
+   person counts: the first name agrees too (case and spacing ignored), and the birth date when
+   both have one (Codex review #7, 2026-12-11). A family shares a phone: Ann Cole's appointment
+   is never booked under Bob Cole's contact. A patient with no first name is not matched or added
+   (`contact_no_phone`, as with no phone). One same person: it is linked. None: a contact is
+   created for the patient (first and last name, phone, and email and birth date if OpenDental
+   has them), even when another person's contact has that phone (owner, 2026-12-11: a child
+   booked on a parent's phone gets their own). At worst a nickname (Bob, Robert) makes a second
+   contact for one person, for the clinic to merge, never another person's. If the location
+   refuses a second contact with that phone, GoHighLevel's refusal alerts the clinic. Several,
+   or a contact already linked to another patient: a person decides (`contact_match`).
 
 A contact is created through the operation journal too (action `crm_contact_create`, Codex
 review, 2026-12-08): what is sent is written down first. If GoHighLevel's answer is lost, the
-next try looks for that contact by the last name and phone *that try sent* (a phone corrected in
+next try looks for that contact by the name and phone *that try sent* (a phone corrected in
 OpenDental since would miss it), before anything else. GoHighLevel may list a new contact in its
 search late, so "not found" only counts as not created once `CRM_NOT_DONE_AFTER` (10 minutes) has
 passed; until then the change waits, using no retry. Found once: it is linked. Several: a person
@@ -830,7 +838,12 @@ gone from its schedule: the visit moved between the DSO's clinics, so its bookin
 cancelled (Codex review #4, 2026-12-09). A row naming no clinic (a deletion may not) goes to the
 clinic that holds that AptNum: booked in its logbook first, then a change of it still waiting in
 its line (its first sync not made yet), then cancelled there (Codex review #5, 2026-12-09). Before
-that, a deletion arriving before the first sync found no clinic and was lost. A row is dropped
+that, a deletion arriving before the first sync found no clinic and was lost. A deletion naming
+no clinic goes to every clinic holding the AptNum (Codex review #7, 2026-12-11): moved, then
+deleted before either line ran, the clinic it left still shows it booked while the clinic it
+moved to waits to book it, and that one would otherwise book a visit that no longer exists. Each
+cancels its own; one with nothing to cancel drops it. Any other row naming no clinic still goes
+to one. A row is dropped
 (counted as `ignored`; the batch is still answered 200) when its clinic is not registered with
 FumiSync, is switched off, or has not started its first load. A clinic whose first load is under
 way takes its rows: the sending already runs for the DSO's other clinics and would never send them
@@ -944,7 +957,13 @@ clinic's own commit, so a lost ring is picked up by the sweep within 5 minutes.
    made during the copy is sent too. One that failed keeps its retries in the line.
 
 The settings page shows it (`first_load`: `not_started`, `testing_keys`, `keys_wrong`, `loading`
-with how many are left, `done`). Clinics registered before have no row. Saving their keys again
+with how many are left, `done`, `incomplete`). The dental system starting to send its changes is
+not the appointments copied (Codex review #7, 2026-12-11): a CRM that refused its key left every
+one failing, and the page said "copied". Now `loading` lasts while any is waiting or tried again
+(the message says how many failed so far, and that new changes already go through), `done` only
+once every one went through (processed, or a newer change went through instead), and
+`incomplete` when some stopped for good (the dead queue, or refused): `failed` says how many, and
+the sync log says which. Clinics registered before have no row. Saving their keys again
 starts theirs (`not_started` says so). Unverified on a real OpenDental: `GET /appointments` with
 `dateStart`/`dateEnd` and no `Op`, and that the chairs list answers 401 for wrong keys.
 

@@ -32,7 +32,9 @@ number it names, and is taken as that clinic's own webhook takes it. Another cli
 holds the appointment takes it too, as gone from its schedule: it moved between them. A row
 naming no clinic (a deletion may not) goes to the clinic that holds that appointment: booked in
 its logbook first, then a change of it still waiting in its line (its first sync not made yet),
-then cancelled there (Codex review #5, 2026-12-09). A row whose clinic does not take changes
+then cancelled there (Codex review #5, 2026-12-09). A deletion naming no clinic goes to every
+clinic that holds it: moved, then deleted before the lines ran, both still hold it (Codex review
+#7, 2026-12-11). A row whose clinic does not take changes
 (not registered with FumiSync, switched off, or its first load not started) is dropped and
 counted as ignored; the batch is still answered as taken. A clinic whose first load is under way
 takes them: the DSO's sending may already run for its other clinics (services.first_load). Such a clinic's own webhook
@@ -195,7 +197,11 @@ async def accept_shared_practice_changes(db, feed: DsoPracticeFeed, *, events: l
         for event, change in read:
             linked = holders.get(change.appointment_id, [])
             if change.clinic_number is None:
-                targets = linked[:1]  # a row naming no clinic: the clinic that holds it (_holders_of)
+                # A row naming no clinic: the clinic that holds it (_holders_of). A deletion goes to
+                # every clinic holding it: moved, then deleted before either line ran, the one it
+                # left still shows it booked, while the one it moved to waits to book it (Codex
+                # review #7, 2026-12-11). Each cancels its own; one with nothing to cancel drops it.
+                targets = linked if change.deleted else linked[:1]
             else:
                 # The clinic it names, and any other that links it: there it left the schedule,
                 # moved to the named clinic (Codex review #4, 2026-12-09; crm_appointment_service.seen_by).

@@ -5,7 +5,7 @@ clock; the clinic's line checks that clock is the clinic's. Statuses are transla
 statuses.py. A reply without a field the core reads is refused (UnexpectedAnswer), never read
 as "nothing there": a contact that exists would be added again.
 """
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 from app.domain.errors import NotFound, UnexpectedAnswer
@@ -27,7 +27,8 @@ class GhlAccount:
         if not isinstance(contacts, list) or not all(isinstance(row, dict) for row in contacts):
             raise UnexpectedAnswer("GoHighLevel answered a contact search without a list of contacts")
         return [CrmContact(contact_ref=_required(row, "id", "a contact"), first_name=str(row.get("firstName") or ""),
-                           last_name=str(row.get("lastName") or "")) for row in contacts]
+                           last_name=str(row.get("lastName") or ""), birth_date=_birth_date(row.get("dateOfBirth")))
+                for row in contacts]
 
     async def create_contact(self, contact: NewContact) -> str:
         body = create_contact_ghl(firstName=contact.first_name, lastName=contact.last_name, phone=contact.phone,
@@ -104,3 +105,14 @@ def _required(row: dict, field: str, what: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise UnexpectedAnswer(f"GoHighLevel sent {what} without its {field}")
     return value.strip()
+
+
+def _birth_date(value) -> str | None:
+    """A contact's dateOfBirth as YYYY-MM-DD: its date part ("1990-01-01" or "1990-01-01T00:00:00.000Z").
+    None when it has none, or one that is not a real date: it is then simply not compared."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip()[:10]).isoformat()
+    except ValueError:
+        return None

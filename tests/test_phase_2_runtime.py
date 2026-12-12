@@ -436,6 +436,9 @@ class ApiBehaviorTests(unittest.TestCase):
         expected["components"]["schemas"].update(wallets["openapi_schemas"])
         for name in wallets["openapi_removed_schemas"]:
             expected["components"]["schemas"].pop(name)
+        outcomes = additions["first_load_outcomes"]  # reviewed 2026-12-11: a first load says what reached the CRM
+        assert not outcomes["openapi_paths"]
+        expected["components"]["schemas"].update(outcomes["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):

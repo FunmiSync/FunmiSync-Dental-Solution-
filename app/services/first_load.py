@@ -23,7 +23,10 @@ Then the dental system sends its changes (practice_changes.first_load_finished).
 4. Done: once none of them holds the clinic's later changes any more (waiting its first turn, or a
    short wait), the dental system is told to send its changes, from the moment the appointments
    were read: a change made while they were being copied is sent too. One that failed keeps its
-   retries in the line, and its alert stays open.
+   retries in the line, and its alert stays open. So live changes may start while some of the
+   first load still fails: the settings page tells the two apart (status, Codex review #7,
+   2026-12-11). It says copied only once every one went through; until then how many are left,
+   how many failed so far, and in the end how many never could be.
 
 No system is asked inside a database transaction. A job takes the test or the read for TAKEN_FOR:
 a second job leaves it alone, and should the worker die, the sweep takes it up once that passes.
@@ -52,7 +55,7 @@ from app.services.appointment_service import PRACTICE_CREDENTIALS
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService
 from app.services.clinic_connections import CRM, PRACTICE, credential
 from app.services.clinic_health import as_utc
-from app.services.clinic_line import HOLDS_LATER_CHANGES, WAITING, practice_entry
+from app.services.clinic_line import DEAD, HOLDS_LATER_CHANGES, RETIRED, WAITING, practice_entry
 from app.services.clinic_time import zone
 from app.services.crm_appointment_service import CRM_CREDENTIALS, belongs_to, worth_queueing
 
@@ -60,6 +63,9 @@ logger = logging.getLogger(__name__)
 
 FIRST_LOAD_DAYS = 60  # owner, 2026-12-08
 TESTING_KEYS, KEYS_WRONG, LOADING, DONE = "testing_keys", "keys_wrong", "loading", "done"
+INCOMPLETE = "incomplete"  # the settings page only: tried to the end, some never reached the CRM
+TRIED_AGAIN = ("retrying", "needs_attention")  # failed so far: retried, the clinic alerted
+NOT_COPIED = (DEAD, RETIRED)  # stopped for good: the dead queue (our team alerted), or refused
 TEST_AGAIN_AFTER = timedelta(minutes=10)   # a system did not answer the test, or the read
 TELL_WAITING_AFTER = timedelta(hours=1)    # then the clinic's team is told
 TAKEN_FOR = timedelta(minutes=20)          # longer than a job may run (line_queue.JOB_TIMEOUT)
@@ -366,26 +372,65 @@ async def status(db, clinic: RegisteredClinics) -> dict:
     practice = clinic.connection(PRACTICE)
     load = await _row(db, clinic.id)
     if practice is not None and practice.first_load_done_at is not None:
-        return {"stage": DONE, "message": f"The clinic's appointments of the coming {FIRST_LOAD_DAYS} days were "
-                                          f"copied from {system} to {crm}.",
-                "appointments": load.queued if load else None, "left": 0}
+        return await _after_live_changes_started(db, clinic, load, system=system, crm=crm)
     if load is None:
         return {"stage": "not_started", "message": f"Save the clinic's {system} keys again on this page to start "
                                                    f"copying its appointments to {crm}.", "appointments": None, "left": None}
     if load.stage == KEYS_WRONG:
         return {"stage": KEYS_WRONG, "message": load.problem or "", "appointments": None, "left": None}
     if load.stage == LOADING and load.queued is not None:
-        left = await db.scalar(select(func.count()).select_from(InboundEvent).where(
-            InboundEvent.clinic_id == clinic.id, InboundEvent.first_load.is_(True),
-            InboundEvent.processing_status.in_(WAITING)))
+        counts = await _outcomes(db, clinic.id)
+        left = _count(counts, WAITING)
         return {"stage": LOADING, "message": f"Copying the clinic's appointments of the coming {FIRST_LOAD_DAYS} days "
-                                             f"from {system} to {crm}: {left} of {load.queued} left.",
-                "appointments": load.queued, "left": left}
+                                             f"from {system} to {crm}: {left} of {load.queued} left."
+                                             + _failing_so_far(counts),
+                "appointments": load.queued, "left": left, "failed": _count(counts, NOT_COPIED)}
     if load.stage == LOADING:
         return {"stage": LOADING, "message": load.problem or f"Reading the clinic's appointments from {system}.",
                 "appointments": None, "left": None}
     return {"stage": TESTING_KEYS, "message": load.problem or f"Testing the clinic's keys with {system} and {crm}.",
             "appointments": None, "left": None}
+
+
+async def _after_live_changes_started(db, clinic: RegisteredClinics, load: ClinicFirstLoad | None, *, system: str,
+                                      crm: str) -> dict:
+    """The dental system sends its changes: whether every appointment of the first load reached the
+    CRM is another matter. Copied only when every one went through (processed, or a newer change
+    went through instead)."""
+    counts = await _outcomes(db, clinic.id)
+    total = load.queued if load is not None and load.queued is not None else sum(counts.values())
+    left, failed = _count(counts, WAITING), _count(counts, NOT_COPIED)
+    live = f" New changes in {system} already go to {crm}."
+    if left:
+        return {"stage": LOADING, "message": f"Copying the clinic's appointments of the coming {FIRST_LOAD_DAYS} days "
+                                             f"from {system} to {crm}: {left} of {total} left."
+                                             + _failing_so_far(counts) + live,
+                "appointments": total, "left": left, "failed": failed}
+    if failed:
+        return {"stage": INCOMPLETE, "message": f"{total - failed} of the clinic's {total} appointments of the coming "
+                                                f"{FIRST_LOAD_DAYS} days were copied from {system} to {crm}; {failed} "
+                                                f"could not be. The sync log says which, and why." + live,
+                "appointments": total, "left": 0, "failed": failed}
+    return {"stage": DONE, "message": f"The clinic's appointments of the coming {FIRST_LOAD_DAYS} days were "
+                                      f"copied from {system} to {crm}.",
+            "appointments": load.queued if load else None, "left": 0, "failed": 0}
+
+
+async def _outcomes(db, clinic_id: UUID) -> dict[str, int]:
+    """How many of the clinic's first-load appointments are in each state of its line."""
+    rows = await db.execute(select(InboundEvent.processing_status, func.count()).where(
+        InboundEvent.clinic_id == clinic_id, InboundEvent.first_load.is_(True)).group_by(InboundEvent.processing_status))
+    return {status: count for status, count in rows.all()}
+
+
+def _count(counts: dict[str, int], statuses) -> int:
+    return sum(counts.get(status, 0) for status in ((statuses,) if isinstance(statuses, str) else statuses))
+
+
+def _failing_so_far(counts: dict[str, int]) -> str:
+    failing = _count(counts, TRIED_AGAIN)
+    return (f" {failing} of them could not be copied yet and are tried again: the clinic's alerts say why."
+            if failing else "")
 
 
 # ------------------------------------------------------------------ helpers

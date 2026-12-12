@@ -8994,5 +8994,104 @@
     "openapi_removed_schemas": [
       "toroforge_wallet_kyc_status_response"
     ]
+  },
+  "first_load_outcomes": {
+    "_reviewed": "2026-12-11: a clinic's first load says what reached the CRM (Codex review #7). The settings page's first_load: stage gains incomplete (tried to the end, some never reached the CRM; the sync log says which); loading now also covers appointments still tried again after the dental system started sending its changes; done only once every one went through. New field failed: how many stopped for good without reaching the CRM. left counts those still waiting or tried again. No route added or removed.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "first_load_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "stage": {
+            "type": "Literal['not_started', 'testing_keys', 'keys_wrong', 'loading', 'done', 'incomplete']",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "appointments": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "left": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "failed": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "first_load_out": {
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "not_started",
+              "testing_keys",
+              "keys_wrong",
+              "loading",
+              "done",
+              "incomplete"
+            ],
+            "title": "Stage"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "appointments": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Appointments"
+          },
+          "left": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Left"
+          },
+          "failed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stage",
+          "message"
+        ],
+        "title": "first_load_out",
+        "description": "The clinic's start (services.first_load): its keys tested, then its dental system's\nappointments of the coming 60 days copied to its CRM."
+      }
+    }
   }
 }

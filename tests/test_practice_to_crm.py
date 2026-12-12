@@ -498,7 +498,17 @@ class GhlAccountTests(unittest.IsolatedAsyncioTestCase):
         self.ghl.add_contact("Cole", "+15550100123")
         self.ghl.add_contact("Cole", "+15550109999")
         [found] = await self.account.find_contacts(last_name="COLE", phone="+15550100123")
-        self.assertEqual(found.last_name, "Cole")
+        self.assertEqual((found.first_name, found.last_name, found.birth_date), ("Ann", "Cole", None))
+
+    async def test_a_contacts_birth_date_is_read_as_a_day_or_not_at_all(self):
+        for written, read in (("1990-01-01", "1990-01-01"), ("1990-01-01T00:00:00.000Z", "1990-01-01"),
+                              ("", None), ("soon", None), (19900101, None), (None, None)):
+            with self.subTest(written=written):
+                self.ghl.contacts.clear()
+                contact = self.ghl.add_contact()
+                self.ghl.contacts[contact]["dateOfBirth"] = written
+                [found] = await self.account.find_contacts(last_name="Cole", phone="+15550100123")
+                self.assertEqual(found.birth_date, read)
 
     async def test_times_are_read_with_their_offset_or_on_the_locations_clock(self):
         self.ghl.appointments["a"] = {"id": "a", "calendarId": "cal", "contactId": "c", "appointmentStatus": "noshow",
@@ -608,6 +618,41 @@ class NewAppointmentTests(PracticeToCrmTestCase):
         await self.booked()
         self.assertEqual(self.ghl.contact_creates, [])
         self.assertEqual(self.ghl.creates[0].contactId, contact)
+
+    async def test_a_family_member_on_the_same_phone_is_never_taken_for_the_patient(self):
+        # Codex review #7: Ann Cole was booked under Bob Cole's contact. She gets her own (owner, 2026-12-11).
+        bob = self.ghl.add_contact("Cole", "+15550100123", first_name="Bob")
+        await self.booked()
+        [contact] = self.ghl.contact_creates
+        self.assertEqual((contact.firstName, contact.lastName, contact.phone), ("Ann", "Cole", "+15550100123"))
+        [booking] = self.ghl.creates
+        self.assertNotEqual(booking.contactId, bob)
+        patient = await self.db.get(Patients, (await self.appointment()).pat_id)
+        self.assertEqual(decode_secret(patient.contact_id), booking.contactId)
+        [event] = await self.practice_events()
+        self.assertEqual(event.processing_status, "processed")
+
+    async def test_the_same_name_with_another_birth_date_is_another_person(self):
+        mother = self.ghl.add_contact()
+        self.ghl.contacts[mother]["dateOfBirth"] = "1965-03-04T00:00:00.000Z"  # Ann Cole, the patient's mother
+        await self.booked()
+        self.assertEqual(len(self.ghl.contact_creates), 1)
+        self.assertNotEqual(self.ghl.creates[0].contactId, mother)
+
+    async def test_the_same_name_and_birth_date_is_linked_however_each_writes_it(self):
+        contact = self.ghl.add_contact(first_name="  ANN ")
+        self.ghl.contacts[contact]["dateOfBirth"] = "1990-01-01T00:00:00.000Z"
+        await self.booked()
+        self.assertEqual((self.ghl.contact_creates, self.ghl.creates[0].contactId), ([], contact))
+
+    async def test_a_patient_with_no_first_name_needs_the_clinic_and_nothing_is_added(self):
+        self.ghl.add_contact()
+        self.od.patient_rows[101]["FName"] = " "
+        await self.booked()
+        [event] = await self.practice_events()
+        self.assertEqual(event.processing_status, "needs_attention")
+        self.assertIn("contact_no_phone", await self.open_codes())
+        self.assertEqual((self.ghl.searches, self.ghl.contact_creates, self.ghl.creates), ([], [], []))
 
     async def test_two_contacts_with_that_last_name_and_phone_need_a_person(self):
         self.ghl.add_contact()
@@ -837,6 +882,16 @@ class LinkedAppointmentTests(PracticeToCrmTestCase):
         # Sent again (here in OpenDental's other shape for a deleted row): already cancelled, so it stays out.
         result = await self.deliver({"ObjectNum": 700, "ObjectType": 0}, table="AppointmentDeleted")
         self.assertEqual(result["queued"], 0)
+
+    async def test_a_booking_deleted_before_its_turn_is_never_left_confirmed_in_ghl(self):
+        # Codex review #7: the clinic an appointment moved to waits to book it when OpenDental
+        # deletes it, naming no clinic. Its line ends with nothing booked in GoHighLevel.
+        await self.deliver(od_row())
+        await self.deliver({"AptNum": 700}, table="AppointmentDeleted")
+        await self.run_line()
+        self.assertEqual([a for a in self.ghl.appointments.values() if a["appointmentStatus"] != "cancelled"], [])
+        self.assertEqual({e.processing_status for e in await self.practice_events()} - {"processed", "superseded"},
+                         set())
 
     async def test_a_newer_ghl_change_is_never_overwritten(self):
         row = await self.booked()
@@ -1172,6 +1227,16 @@ class LostContactTests(PracticeToCrmTestCase):
         await self.due_now(event)
         await self.run_line()
         self.assertEqual((len(self.ghl.contact_creates), len(self.ghl.creates)), (1, 1))
+        self.assertEqual((await self.reload(event)).processing_status, "processed")
+
+    async def test_a_lost_answer_finds_the_contact_it_added_not_a_family_member_on_that_phone(self):
+        bob = self.ghl.add_contact(first_name="Bob")
+        self.ghl.lose_reply_to_next_contact = True
+        event = await self.lost_contact()
+        await self.due_now(event)
+        await self.run_line()
+        [ann] = [ref for ref in self.ghl.contacts if ref != bob]
+        self.assertEqual((len(self.ghl.contact_creates), self.ghl.creates[0].contactId), (1, ann))
         self.assertEqual((await self.reload(event)).processing_status, "processed")
 
     async def test_a_phone_corrected_since_still_finds_the_contact_that_was_added(self):
