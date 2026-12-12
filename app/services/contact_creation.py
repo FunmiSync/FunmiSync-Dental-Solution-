@@ -3,12 +3,19 @@ from the dental system to the CRM (owner, 2026-12-07).
 
 1. Our link: the patients row that holds both the patient's number and the contact's id. Most
    changes stop here, with nothing asked of either system.
-2. The CRM, by last name and mobile phone (E.164). One match is linked; two or more need a person.
-3. Neither: the contact is added, from the patient's details in the dental system.
+2. The CRM, by last name and mobile phone (E.164), then the same person among them (same_person):
+   the first name agrees too, and the birth date when both systems have one. A family shares
+   a phone: Ann Cole's appointment must never be booked under Bob Cole's contact (Codex review
+   #7, 2026-12-11). One is linked; two or more need a person.
+3. None of them is the patient: the contact is added, from the patient's details in the dental
+   system, even when another person's contact has that phone (owner, 2026-12-11: a child booked
+   on a parent's phone gets their own contact). At worst a nickname (Bob, Robert) makes a second
+   contact for one person, for the clinic to merge; never another person's.
 
-A patient with no mobile phone in the dental system is not matched or added (owner, 2026-12-08):
-another person's contact could share the last name, and a contact added without a phone would
-become a second contact once the patient's real one turns up. The clinic adds the phone.
+A patient with no mobile phone, first name or last name in the dental system is not matched or
+added (owner, 2026-12-08): without them FumiSync cannot tell whose contact it is, and a contact
+added without a phone would become a second contact once the patient's real one turns up. The
+clinic adds what is missing.
 
 A contact is added through the operation journal (external_operations), as a booking is: what is
 sent is written down first (Codex review, 2026-12-08). If the CRM's answer is lost, the next try
@@ -24,7 +31,7 @@ from sqlalchemy import select
 
 from app.domain.operations import OutcomeNeedsPerson, OutcomeNotKnownYet
 from app.domain.phone import e164
-from app.integrations.crm.ports import CrmAccount, NewContact
+from app.integrations.crm.ports import CrmAccount, CrmContact, NewContact
 from app.integrations.practice.ports import PracticeSystem
 from app.models.entities import Patients, RegisteredClinics
 from app.security.encryption import decode_secret, encrypt_secret, fingerprint_value, hash_lookup
@@ -44,6 +51,20 @@ CONTACT_CREATE = "crm_contact_create"  # the journal's action for a contact adde
 # appointment late. Until then the change waits and looks again every couple of minutes
 # (OutcomeNotKnownYet), without using a retry. To be checked against the CRM in the pilot.
 CRM_NOT_DONE_AFTER = timedelta(minutes=10)
+
+
+def _words(name: str | None) -> str:
+    """A name as compared: case and spacing ignored."""
+    return " ".join(str(name or "").casefold().split())
+
+
+def same_person(contact: CrmContact, *, first_name: str, birth_date: str | None) -> bool:
+    """Whether a CRM contact found by the patient's last name and mobile phone is the patient: the
+    first name agrees too, and the birth date when both systems have one (Codex review #7,
+    2026-12-11). The phone alone is not enough: a family shares one."""
+    if not _words(first_name) or _words(contact.first_name) != _words(first_name):
+        return False
+    return not (contact.birth_date and birth_date) or contact.birth_date == birth_date
 
 
 class ContactService:
@@ -76,16 +97,17 @@ class ContactService:
             raise ClinicProblem(PATIENT_MATCH, f"{system} no longer has the patient of the appointment {appointment}, "
                                 f"so it cannot be copied to {self.crm_name}.", subject=subject)
         phone = e164(details.mobile_phone)
-        if phone is None or not details.last_name:
+        if phone is None or not _words(details.last_name) or not _words(details.first_name):
             raise ClinicProblem(CONTACT_NO_PHONE, f"The patient of the appointment {appointment} has no mobile phone "
-                                f"(or no last name) in {system} that FumiSync can read, so they cannot be matched to a "
-                                f"{self.crm_name} contact. Add their mobile phone in {system}; their next appointment "
-                                f"change then goes to {self.crm_name}.", subject=subject)
+                                f"(or no first or last name) in {system} that FumiSync can read, so they cannot be "
+                                f"matched to a {self.crm_name} contact. Add what is missing in {system}; their next "
+                                f"appointment change then goes to {self.crm_name}.", subject=subject)
 
         key = self._create_key(patient_id)
         contact_ref = await self._added_earlier(key, appointment=appointment, subject=subject)
         if contact_ref is None:
-            matches = await self._find(details.last_name, phone, appointment=appointment, subject=subject)
+            matches = await self._find(details.last_name, phone, first_name=details.first_name,
+                                       birth_date=details.birth_date or None, appointment=appointment, subject=subject)
             contact_ref = matches[0].contact_ref if matches else await self._add(key, patient_id, details, phone)
         return await self._link(patient_id, contact_ref, details=details, phone=phone, appointment=appointment,
                                 subject=subject, key=key)
@@ -93,14 +115,17 @@ class ContactService:
     def _create_key(self, patient_id: int) -> str:
         return f"{CONTACT_CREATE}:{self.clinic.id}:{patient_id}"
 
-    async def _find(self, last_name: str, phone: str, *, appointment: str, subject: str) -> list:
-        """The CRM's contacts with this last name and mobile phone: none or one (more need a person)."""
-        matches = await self.call_crm(self.crm.find_contacts(last_name=last_name, phone=phone),
-                                      operation="find_contacts")
+    async def _find(self, last_name: str, phone: str, *, first_name: str, birth_date: str | None, appointment: str,
+                    subject: str) -> list:
+        """The patient's contact in the CRM: none or one (more need a person). Searched by last name
+        and mobile phone; of those, only the same person counts (same_person)."""
+        found = await self.call_crm(self.crm.find_contacts(last_name=last_name, phone=phone),
+                                    operation="find_contacts")
+        matches = [contact for contact in found if same_person(contact, first_name=first_name, birth_date=birth_date)]
         if len(matches) > 1:
-            raise ClinicProblem(CONTACT_MATCH, f"{len(matches)} {self.crm_name} contacts share the last name and "
-                                f"mobile phone of the patient of the appointment {appointment}, so FumiSync cannot "
-                                f"tell which one is theirs. Merge them in {self.crm_name}.", subject=subject)
+            raise ClinicProblem(CONTACT_MATCH, f"{len(matches)} {self.crm_name} contacts share the name and mobile "
+                                f"phone of the patient of the appointment {appointment}, so FumiSync cannot tell "
+                                f"which one is theirs. Merge them in {self.crm_name}.", subject=subject)
         return matches
 
     async def _added_earlier(self, key: str, *, appointment: str, subject: str) -> str | None:
@@ -118,20 +143,21 @@ class ContactService:
         if not self.operations.unknown(operation):
             return None
         sent = stored_request(operation) or {}
-        if not sent.get("last_name") or not sent.get("phone"):
+        if not sent.get("last_name") or not sent.get("phone") or not sent.get("first_name"):
             raise OutcomeNeedsPerson(f"An earlier try to add the contact in {self.crm_name} got no answer, and what "
                                      "it sent was not kept")
-        matches = await self._find(sent["last_name"], sent["phone"], appointment=appointment, subject=subject)
+        matches = await self._find(sent["last_name"], sent["phone"], first_name=sent["first_name"],
+                                   birth_date=sent.get("birth_date"), appointment=appointment, subject=subject)
         if matches:
             await self.operations.settle_from_provider_read(
                 operation, result={"contact_ref": matches[0].contact_ref},
-                evidence=f"{self.crm_name} lists one contact with the last name and phone it sent")
+                evidence=f"{self.crm_name} lists one contact with the name and phone it sent")
             return matches[0].contact_ref
         if datetime.now(timezone.utc) - as_utc(operation.created_at) < CRM_NOT_DONE_AFTER:
             raise OutcomeNotKnownYet(f"An earlier try to add the contact in {self.crm_name} got no answer and the "
                                      "contact is not listed there yet; it is looked for again shortly")
         await self.operations.settle_from_provider_read(
-            operation, result=None, evidence=f"{self.crm_name} lists no contact with the last name and phone it sent")
+            operation, result=None, evidence=f"{self.crm_name} lists no contact with the name and phone it sent")
         return None
 
     async def _add(self, key: str, patient_id: int, details, phone: str) -> str:

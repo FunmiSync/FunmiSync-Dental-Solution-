@@ -841,11 +841,14 @@ class first_load_out(BaseModel):
     """The clinic's start (services.first_load): its keys tested, then its dental system's
     appointments of the coming 60 days copied to its CRM."""
     # not_started: registered before this existed, saving its keys starts it; keys_wrong: the
-    # message names the key a system said is not correct.
-    stage: Literal["not_started", "testing_keys", "keys_wrong", "loading", "done"]
+    # message names the key a system said is not correct. loading: some still to go through,
+    # even after the dental system started sending its changes. done: every one reached the CRM.
+    # incomplete: tried to the end, failed of them never could (the sync log says which).
+    stage: Literal["not_started", "testing_keys", "keys_wrong", "loading", "done", "incomplete"]
     message: str                   # what it means, for the clinic's team
     appointments: Optional[int] = None  # how many it copies, once read
-    left: Optional[int] = None          # how many still wait their turn
+    left: Optional[int] = None          # how many still wait their turn, or are tried again
+    failed: Optional[int] = None        # how many stopped for good without reaching the CRM
 
 
 class clinic_settings_out(BaseModel):

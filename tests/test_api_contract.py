@@ -93,6 +93,9 @@ class ApiContractTests(unittest.TestCase):
         expected["schemas"].update(wallets["contract_schemas"])
         for name in wallets["contract_removed_schemas"]:
             expected["schemas"].pop(name)
+        outcomes = additions["first_load_outcomes"]  # reviewed 2026-12-11: a first load says what reached the CRM
+        assert not outcomes["contract_routes"]
+        expected["schemas"].update(outcomes["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

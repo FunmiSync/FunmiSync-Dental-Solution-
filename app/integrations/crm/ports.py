@@ -45,6 +45,7 @@ class CrmContact:
     contact_ref: str
     first_name: str
     last_name: str
+    birth_date: str | None = None  # YYYY-MM-DD; None when the CRM has none (or none it can read)
 
 
 @dataclass(frozen=True)

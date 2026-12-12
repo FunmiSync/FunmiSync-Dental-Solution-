@@ -568,6 +568,45 @@ class SettingsPageTests(FirstLoadTestCase):
         status = await first_load.status(self.db, await self.fresh_clinic())
         self.assertEqual((status["stage"], status["left"]), ("done", 0))
 
+    async def test_live_changes_starting_is_not_the_appointments_copied(self):
+        # Codex review #7: GoHighLevel refused its key as the first load went through. Nothing
+        # reached it, yet the page said every appointment was copied.
+        self.book(701, 1)
+        await self.start()
+        self.ghl.keys_rejected = True
+        await self.run_line()
+        self.assertEqual(await self.start(), "done")  # live changes start: the failed one keeps its retries
+        [event] = await self.first_load_events()
+        self.assertEqual(event.processing_status, "needs_attention")
+
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertEqual((status["stage"], status["appointments"], status["left"], status["failed"]),
+                         ("loading", 1, 1, 0))
+        self.assertIn("1 of 1 left. 1 of them could not be copied yet", status["message"])
+        self.assertIn("New changes in OpenDental already go to GoHighLevel", status["message"])
+        self.assertNotIn("were copied", status["message"])
+
+        event.processing_status = "dead"  # its last retry failed too
+        await self.db.commit()
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertEqual((status["stage"], status["appointments"], status["left"], status["failed"]),
+                         ("incomplete", 1, 0, 1))
+        self.assertIn("0 of the clinic's 1 appointments", status["message"])
+        self.assertIn("1 could not be", status["message"])
+
+    async def test_a_newer_change_going_through_instead_counts_as_copied(self):
+        self.book(701, 1)
+        self.book(702, 2)
+        await self.start()
+        await self.run_line()
+        await self.start()
+        [first, second] = await self.first_load_events()
+        second.processing_status = "superseded"
+        await self.db.commit()
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertEqual((status["stage"], status["left"], status["failed"]), ("done", 0, 0))
+        self.assertIn("were copied", status["message"])
+
     async def test_a_wrong_key_shows_which(self):
         self.od.keys_rejected = True
         await self.start()
