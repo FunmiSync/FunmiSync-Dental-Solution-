@@ -571,6 +571,12 @@ class toroforge_wallet_deposit_verify_response(BaseModel):
     provider_response: Dict[str, Any]
 
 
+class toroforge_wallet_funding_cancel_by_link_request(BaseModel):
+    """The key the cancel link carries (owner, 2026-12-12): it stands in for a login, which the tab
+    ToroForge's checkout brings the payer back to may not have."""
+    key: str = Field(min_length=1, max_length=128)
+
+
 class toroforge_wallet_funding_cancel_response(BaseModel):
     """What came of cancelling a top-up from ToroForge's checkout page (owner, 2026-12-10).
 

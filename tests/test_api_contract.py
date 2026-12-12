@@ -96,6 +96,9 @@ class ApiContractTests(unittest.TestCase):
         outcomes = additions["first_load_outcomes"]  # reviewed 2026-12-11: a first load says what reached the CRM
         assert not outcomes["contract_routes"]
         expected["schemas"].update(outcomes["contract_schemas"])
+        link = additions["top_up_cancel_link"]  # reviewed 2026-12-12: the cancel page cancels with its link's key
+        expected["routes"].extend(link["contract_routes"])
+        expected["schemas"].update(link["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

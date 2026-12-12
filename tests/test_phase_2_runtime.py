@@ -439,6 +439,9 @@ class ApiBehaviorTests(unittest.TestCase):
         outcomes = additions["first_load_outcomes"]  # reviewed 2026-12-11: a first load says what reached the CRM
         assert not outcomes["openapi_paths"]
         expected["components"]["schemas"].update(outcomes["openapi_schemas"])
+        link = additions["top_up_cancel_link"]  # reviewed 2026-12-12: the cancel page cancels with its link's key
+        expected["paths"].update(link["openapi_paths"])
+        expected["components"]["schemas"].update(link["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):

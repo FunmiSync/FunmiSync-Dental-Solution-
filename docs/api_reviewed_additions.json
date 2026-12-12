@@ -9093,5 +9093,116 @@
         "description": "The clinic's start (services.first_load): its keys tested, then its dental system's\nappointments of the coming 60 days copied to its CRM."
       }
     }
+  },
+  "top_up_cancel_link": {
+    "_reviewed": "2026-12-12: the cancel page cancels with the key its link carries, no login (owner). One new route, POST /toroforge/funding/{payment_transaction_id}/cancel-by-link with body {key}: the key is the one FumiSync put in the cancel link it gave ToroForge (?payment=<id>&key=<key>). Same rules and outcomes as the logged-in cancel route; 404 for a wrong key or an unknown top-up alike, 422 for a missing or over-long key. Cancel links now carry key=; no existing route changed.",
+    "contract_routes": [
+      {
+        "method": "POST",
+        "path": "/toroforge/funding/{payment_transaction_id}/cancel-by-link",
+        "options": {
+          "status_code": "status.HTTP_200_OK",
+          "response_model": "toroforge_wallet_funding_cancel_response"
+        },
+        "parameters": [
+          {
+            "name": "payment_transaction_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "toroforge_wallet_funding_cancel_by_link_request"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "toroforge_wallet_funding_cancel_by_link_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "key": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=1, max_length=128)"
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/toroforge/funding/{payment_transaction_id}/cancel-by-link": {
+        "post": {
+          "tags": [
+            "ToroForge Funding"
+          ],
+          "summary": "Cancel Wallet Funding By Link",
+          "description": "The cancel page, with the key its link carries: no login needed, since the tab ToroForge's\ncheckout brings the payer back to may not have one (billing.top_up_confirmation.cancel_by_link).\nSame rules and outcomes as the route above; 404 for a wrong key or an unknown top-up alike.",
+          "operationId": "cancel_wallet_funding_by_link_toroforge_funding__payment_transaction_id__cancel_by_link_post",
+          "parameters": [
+            {
+              "name": "payment_transaction_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Payment Transaction Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/toroforge_wallet_funding_cancel_by_link_request"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/toroforge_wallet_funding_cancel_response"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "toroforge_wallet_funding_cancel_by_link_request": {
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Key"
+          }
+        },
+        "type": "object",
+        "required": [
+          "key"
+        ],
+        "title": "toroforge_wallet_funding_cancel_by_link_request",
+        "description": "The key the cancel link carries (owner, 2026-12-12): it stands in for a login, which the tab\nToroForge's checkout brings the payer back to may not have."
+      }
+    }
   }
 }

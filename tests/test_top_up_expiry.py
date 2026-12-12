@@ -19,6 +19,7 @@ says "result": false whatever it found, and an unpaid payment is a record with n
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
@@ -34,6 +35,7 @@ from app.models.entities import (Audit_logs, LedgerStatus, OutboundEmail, Paymen
 from app.security.encryption import hash_lookup
 from app.services.audit_logs import person
 from app.services.billing import top_up_confirmation as top_ups
+from app.services.billing.funding_service import cancel_key
 from app.services.billing.project_wallet import pay_to_address
 from app.services.billing_service import to_ledger_row
 from app.services.errors import NotFound, PermissionDenied
@@ -138,7 +140,24 @@ class StartTests(TopUpTestCase):
         payment_id = started["payment_transaction_id"]
         self.assertEqual(sent["success_url"], f"https://app.example/funding/success?payment={payment_id}")
         # Whatever else the link carries is kept; a payment it named is replaced by its own.
-        self.assertEqual(sent["cancel_url"], f"https://app.example/funding/cancel?from=drawer&payment={payment_id}")
+        self.assertEqual(sent["cancel_url"], f"https://app.example/funding/cancel?from=drawer&payment={payment_id}"
+                                             f"&key={cancel_key(UUID(payment_id))}")
+
+    async def test_the_cancel_link_carries_a_key_for_its_own_payment(self):
+        """ToroForge brings the payer back in a new tab, which may not be logged in (owner,
+        2026-12-12): the cancel link's key lets that page cancel this top-up, and only this one.
+        The success link carries none: money is only ever added on ToroForge's word."""
+        service = self.service(self.treasury)
+        started = await service.initialize_wallet_funding(
+            wallet_id=self.treasury.id, request_id="fund-key", amount="500", currency="USD", payment_type="card",
+            success_url="https://app.example/funding/success", cancel_url="https://app.example/funding/cancel?key=old",
+            started_by=person(self.bisi))
+        sent = service.payment_client.initialize_payment.await_args.kwargs
+        payment_id = UUID(started["payment_transaction_id"])
+        [key] = parse_qs(urlsplit(sent["cancel_url"]).query)["key"]  # one key: a key the link had is replaced
+        self.assertEqual((len(key), key), (32, cancel_key(payment_id)))
+        self.assertNotEqual(key, cancel_key(uuid4()))  # each top-up's own
+        self.assertNotIn("key", parse_qs(urlsplit(sent["success_url"]).query))
 
     async def test_a_start_without_an_id_fails_at_once_and_another_can_start(self):
         """No id means ToroForge did not take the payment (owner): failed now, no link given."""
@@ -538,8 +557,8 @@ class CancelTests(TopUpTestCase):
             await self.cancel(payment_id, self.toroforge(), wallet=self.lagoon_wallet)
 
 
-class CancelRouteTests(TopUpTestCase):
-    """POST /toroforge/wallets/{wallet}/funding/{payment}/cancel, as the "Payment cancelled" page calls it."""
+class RouteTestCase(TopUpTestCase):
+    """The API itself, with nobody logged in unless a test case logs someone in."""
 
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -547,11 +566,8 @@ class CancelRouteTests(TopUpTestCase):
         from main import app
         from app.controllers.billing.dependencies import get_toroforge_funding_service
         from app.infrastructure.database import get_db
-        from app.security import oauth2
-        self.signed_in = self.bisi
         self.payments = self.toroforge(answer=looked_up(unpaid()))
         app.dependency_overrides[get_db] = lambda: self.db
-        app.dependency_overrides[oauth2.get_current_user] = lambda: self.signed_in
         app.dependency_overrides[get_toroforge_funding_service] = lambda: SimpleNamespace(payment_client=self.payments)
         self.addCleanup(app.dependency_overrides.clear)
         limiter = patch("app.infrastructure.middleware.async_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
@@ -559,6 +575,17 @@ class CancelRouteTests(TopUpTestCase):
         self.addCleanup(limiter.stop)
         # Straight to the app: the tests' guard stops httpx.AsyncClient.send reaching any provider.
         self.app = ASGITransport(app=app)
+        self.app_itself = app
+
+
+class CancelRouteTests(RouteTestCase):
+    """POST /toroforge/wallets/{wallet}/funding/{payment}/cancel, as the "Payment cancelled" page calls it."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        from app.security import oauth2
+        self.signed_in = self.bisi
+        self.app_itself.dependency_overrides[oauth2.get_current_user] = lambda: self.signed_in
 
     async def post(self, payment_id):
         from httpx import Request
@@ -585,6 +612,76 @@ class CancelRouteTests(TopUpTestCase):
     async def test_an_unknown_top_up_is_not_found(self):
         response = await self.post(uuid4())
         self.assertEqual((response.status_code, response.json()["detail"]), (404, "Top-up not found"))
+
+
+class CancelByLinkTests(TopUpTestCase):
+    """The cancel page, with the key its link carries (owner, 2026-12-12). ToroForge brings the payer
+    back in a new tab, and that tab may not be logged in (an old tab still holding the login, a
+    browser that blocks the API's cookies): before, the page then cancelled nothing and still said
+    "Payment cancelled", and the wallet showed the top-up pending for the rest of the hour."""
+
+    async def test_with_its_key_it_is_cancelled_as_its_payer_would(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        payments = self.toroforge(answer=looked_up(unpaid()))
+        self.assertEqual(await top_ups.cancel_by_link(self.db, payment_id, cancel_key(payment_id), payments),
+                         "cancelled")
+        payment = await self.payment(payment_id)
+        self.assertEqual((payment.status, payment.failure_reason), (PaymentTransactionStatus.CANCELED, top_ups.CANCELLED))
+        self.assertEqual(await self.balance(self.treasury), 20000)  # no money moved
+        [row] = (await self.db.scalars(select(Audit_logs).where(Audit_logs.action == "funding_cancelled"))).all()
+        self.assertEqual(row.actor_name, "bisi")  # the link was on their checkout page only
+
+    async def test_the_same_rules_hold_a_paid_one_is_added_not_cancelled(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        self.assertEqual(await top_ups.cancel_by_link(self.db, payment_id, cancel_key(payment_id), self.toroforge()),
+                         "added")
+        self.assertEqual(await self.balance(self.treasury), 70000)
+
+    async def test_any_other_key_cancels_nothing_and_asks_nobody(self):
+        """A wrong key and an unknown top-up get the same answer, so guessing learns nothing."""
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        payments = self.toroforge(answer=looked_up(unpaid()))
+        right = cancel_key(payment_id)
+        for key in ("", "not-the-key", right[:-1], right.upper(), right + "0", cancel_key(uuid4()), "é" * 32):
+            with self.subTest(key=key), self.assertRaisesRegex(NotFound, "^Top-up not found$"):
+                await top_ups.cancel_by_link(self.db, payment_id, key, payments)
+        unknown = uuid4()
+        with self.assertRaisesRegex(NotFound, "^Top-up not found$"):
+            await top_ups.cancel_by_link(self.db, unknown, cancel_key(unknown), payments)
+        payments.get_payment_by_txid.assert_not_awaited()
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+
+class CancelByLinkRouteTests(RouteTestCase):
+    """POST /toroforge/funding/{payment}/cancel-by-link, as the cancel page calls it with its link's
+    key: nobody is logged in here, and no login is asked for."""
+
+    async def post(self, payment_id, body):
+        from httpx import Request
+        response = await self.app.handle_async_request(
+            Request("POST", f"http://test/toroforge/funding/{payment_id}/cancel-by-link", json=body))
+        await response.aread()
+        return response
+
+    async def test_the_link_cancels_it_without_a_login(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        response = await self.post(payment_id, {"key": cancel_key(payment_id)})
+        self.assertEqual((response.status_code, response.json()),
+                         (200, {"payment_transaction_id": str(payment_id), "outcome": "cancelled",
+                                "message": "Top-up cancelled; no money was taken"}))
+
+    async def test_a_wrong_key_is_not_found(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        response = await self.post(payment_id, {"key": cancel_key(uuid4())})
+        self.assertEqual((response.status_code, response.json()["detail"]), (404, "Top-up not found"))
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_no_key_is_refused(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.05)
+        for body in ({}, {"key": ""}, {"key": "k" * 200}):
+            with self.subTest(body=str(body)[:20]):
+                self.assertEqual((await self.post(payment_id, body)).status_code, 422)
+        self.payments.get_payment_by_txid.assert_not_awaited()
 
 
 class WorkerTests(TopUpTestCase):

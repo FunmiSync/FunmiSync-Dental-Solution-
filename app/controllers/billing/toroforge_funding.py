@@ -12,7 +12,7 @@ from app.controllers.billing.dependencies import get_toroforge_funding_service
 from app.controllers.billing.errors import raise_funding_http_error
 from app.infrastructure.database import get_db
 from app.models.entities import Users
-from app.schemas.api import toroforge_funding_fee_out, toroforge_wallet_deposit_verify_request, toroforge_wallet_funding_cancel_response, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
+from app.schemas.api import toroforge_funding_fee_out, toroforge_wallet_deposit_verify_request, toroforge_wallet_funding_cancel_by_link_request, toroforge_wallet_funding_cancel_response, toroforge_wallet_deposit_verify_response, toroforge_wallet_funding_initialize_request, toroforge_wallet_funding_initialize_response
 from app.security.oauth2 import get_current_user
 from app.security.wallet_access import get_wallet_for_access_check, require_wallet_funding_access
 from app.services.audit_logs import person
@@ -187,5 +187,29 @@ async def cancel_wallet_funding(
     outcome = await top_up_confirmation.cancel(db, payment_transaction_id, funding_service.payment_client,
                                                wallet_id=wallet_id, by=current_user)
     logger.info("ToroForge wallet top-up cancel answered", extra={**log_ctx, "outcome": outcome})
+    return toroforge_wallet_funding_cancel_response(
+        payment_transaction_id=payment_transaction_id, outcome=outcome, message=CANCEL_MESSAGES[outcome])
+
+
+@router.post(
+    "/funding/{payment_transaction_id}/cancel-by-link",
+    status_code=status.HTTP_200_OK,
+    response_model=toroforge_wallet_funding_cancel_response,
+)
+async def cancel_wallet_funding_by_link(
+    payment_transaction_id: UUID,
+    payload: toroforge_wallet_funding_cancel_by_link_request,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+    funding_service: ToroForgeFundingService = Depends(get_toroforge_funding_service),
+):
+    """The cancel page, with the key its link carries: no login needed, since the tab ToroForge's
+    checkout brings the payer back to may not have one (billing.top_up_confirmation.cancel_by_link).
+    Same rules and outcomes as the route above; 404 for a wrong key or an unknown top-up alike."""
+    log_ctx = {"request_id": getattr(request.state, "request_id", None),
+               "payment_transaction_id": str(payment_transaction_id)}
+    outcome = await top_up_confirmation.cancel_by_link(db, payment_transaction_id, payload.key,
+                                                       funding_service.payment_client)
+    logger.info("ToroForge wallet top-up cancel by link answered", extra={**log_ctx, "outcome": outcome})
     return toroforge_wallet_funding_cancel_response(
         payment_transaction_id=payment_transaction_id, outcome=outcome, message=CANCEL_MESSAGES[outcome])
