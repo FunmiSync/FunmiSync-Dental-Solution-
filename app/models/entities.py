@@ -458,6 +458,18 @@ class Appointments(Base, Autoid):
     # Why a Broken appointment broke, as the dental system said: "no_show" or "cancelled"
     # (app.domain.appointment_status); None when it did not say, or the appointment is not Broken.
     broken_kind: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # For the dashboard (f4a100000020). Where the visit was first booked: BOOKED_IN_CRM (marketing)
+    # or BOOKED_IN_PRACTICE (the front desk), app.domain.appointment_status; None when not known
+    # (both systems already had it at the clinic's first load, or it was saved before this column).
+    booked_by: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # When it was booked: the dental system's own entry time when it says, otherwise when the
+    # booking reached FumiSync. None: not known.
+    booked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # How many times its time changed after it was booked, in either system.
+    times_moved: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # The patient's first visit: the dental system marks it (OpenDental's IsNewPatient), or FumiSync
+    # added the patient to the dental system for this booking. None: not said.
+    new_patient: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
     clinic_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
     pat_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("patients.id", ondelete="CASCADE"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
@@ -467,6 +479,9 @@ class Appointments(Base, Autoid):
     __table_args__ = (
         UniqueConstraint("clinic_id", "AptNum", name="uq_clinic_AptNum"),
         UniqueConstraint("clinic_id", "event_id", name="uq_clinic_eventid"),
+        # The dashboard reads a clinic's visits by day, and its bookings by when they were made.
+        Index("ix_appointments_clinic_date", "clinic_id", "date"),
+        Index("ix_appointments_clinic_booked_at", "clinic_id", "booked_at"),
     )
 
 

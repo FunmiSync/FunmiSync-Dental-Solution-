@@ -27,6 +27,9 @@ class PatientService():
         self.practice = practice
         self.db = db 
         self.clinic_id = clinic_id
+        # resolve_patnum added the patient to the dental system (now, or an earlier try of this
+        # booking did): the dental system had no such patient, so the visit is their first.
+        self.added_patient = False
 
     async def reserve_patient(self, contact_id : str,   pat : patient_model ):
         contact_hash = hash_lookup(contact_id)
@@ -164,6 +167,7 @@ class PatientService():
         if added_earlier is not None:
             # The patient that attempt added, under the details it sent. FumiSync does not change
             # a linked patient's details in the dental system, so any correction stays to staff.
+            self.added_patient = True
             return await self.finalize_into_db(row, added_earlier)
 
         # No earlier attempt is pending: match today's details.
@@ -184,4 +188,5 @@ class PatientService():
         created = await self.operations.execute(key=key, resource_id=row.id, action="patient_create",
             request=pat.model_dump(mode="json"), call=create)
         await self.operations.mark_applied(key)
+        self.added_patient = True
         return await self.finalize_into_db(row, created["PatNum"])

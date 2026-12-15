@@ -35,7 +35,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy import exists, select
 
-from app.domain.appointment_status import BROKEN
+from app.domain.appointment_status import BOOKED_IN_PRACTICE, BROKEN
 from app.domain.errors import CredentialsRejected, RequestRefused
 from app.domain.operations import OutcomeNeedsPerson, OutcomeNotKnownYet
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
@@ -47,7 +47,7 @@ from app.services.appointment_service import (
     CHAIR_MAPPING, PATIENT_CHANGED, ClinicProblem, call_practice, older_than_applied, record_applied_event,
 )
 from app.services.booking_rules import (
-    ALREADY_THERE, CHANGED_THERE_LATER, DATETIME_FORMAT, CrmSlot, against_the_crm, crm_calendar_for,
+    ALREADY_THERE, CHANGED_THERE_LATER, DATETIME_FORMAT, CrmSlot, against_the_crm, count_move, crm_calendar_for,
     new_appointment_calendars,
 )
 from app.services.clinic_time import clinic_moment, zone
@@ -125,6 +125,7 @@ class CrmAppointmentService:
         if older_than_applied(row, received_at):
             return CrmSyncResult("superseded", "A newer change to this appointment was already synced",
                                  row.id, row.pat_id)
+        learn_visit(row, change, self._entered(change))
         if change.deleted or change.status is None:
             # Gone, or no longer a visit (made Planned, a patient note: Codex review #5, 2026-12-09):
             # either way it left the schedule, so it is cancelled in the CRM, never left booked.
@@ -223,8 +224,12 @@ class CrmAppointmentService:
             key=key, resource_id=uuid5(NAMESPACE_URL, f"{self.clinic.id}:practice:{change.appointment_id}"),
             action=CRM_CREATE, request={"contact_ref": contact_ref, "pat_id": str(pat_id), **_as_request(wanted)},
             call=create), operation="create_appointment")
+        # Only the dental system had it: the front desk booked it, also before FumiSync (the first load).
+        entered = self._entered(change)
         row = _new_row(self.clinic, change.appointment_id, pat_id=pat_id, event_ref=result["appointment_ref"],
-                       slot=wanted, received_at=received_at, broken_kind=broken_kind)
+                       slot=wanted, received_at=received_at, broken_kind=broken_kind, booked_by=BOOKED_IN_PRACTICE,
+                       booked_at=entered or (None if self.first_load else datetime.now(timezone.utc)),
+                       new_patient=change.new_patient)
         await self.operations.mark_applied(key)  # saved with the row: neither without the other
         self.db.add(row)
         await self.db.commit()
@@ -259,12 +264,25 @@ class CrmAppointmentService:
         it, then bring that booking to what the dental system shows (its calendar, end, status)."""
         shown = CrmSlot(found.calendar_ref, self._wall(found.start), self._wall(found.end), found.status,
                         found.broken_kind)
+        # Both systems had it before FumiSync: who booked it is not known.
         row = _new_row(self.clinic, change.appointment_id, pat_id=pat_id, event_ref=found.appointment_ref, slot=shown,
-                       received_at=None, broken_kind=found.broken_kind)
+                       received_at=None, broken_kind=found.broken_kind, booked_by=None,
+                       booked_at=self._entered(change), new_patient=change.new_patient)
         self.db.add(row)
         await self.db.commit()
         result = await self._send(row, wanted, broken_kind=wanted.broken_kind, received_at=received_at)
         return replace(result, reason=f"Already in {self.crm_name}: linked. {result.reason}")
+
+    def _entered(self, change: PracticeChange) -> datetime | None:
+        """When the dental system says the appointment was entered, as a moment; None when it does
+        not say, or says it on a clock FumiSync cannot read. Never later than now (its clock is off)."""
+        if change.entered_at is None:
+            return None
+        try:
+            entered = clinic_moment(change.entered_at, self.clinic.clinic_timezone).astimezone(timezone.utc)
+        except ValueError:
+            return None
+        return min(entered, datetime.now(timezone.utc))
 
     def _create_key(self, appointment_id: int) -> str:
         return f"{CRM_CREATE}:{self.clinic.id}:{appointment_id}"
@@ -291,8 +309,9 @@ class CrmAppointmentService:
             event_ref = (await self.operations.confirmed_result(key) or {}).get("appointment_ref")
             if not event_ref:
                 raise OutcomeNeedsPerson(f"An earlier booking in {self.crm_name} has no appointment id on record")
+        # The earlier try was _create's: booked at the front desk. When is learnt from the change.
         row = _new_row(self.clinic, appointment_id, pat_id=UUID(request["pat_id"]), event_ref=event_ref, slot=sent,
-                       received_at=None, broken_kind=sent.broken_kind)
+                       received_at=None, broken_kind=sent.broken_kind, booked_by=BOOKED_IN_PRACTICE)
         await self.operations.mark_applied(key)
         self.db.add(row)
         await self.db.commit()
@@ -555,6 +574,7 @@ def _stored(row: Appointments) -> CrmSlot | None:
 def _take(row: Appointments, slot: CrmSlot, *, broken_kind: str | None) -> None:
     """Record on the row that both systems now show the slot, in the same words and formats the
     CRM's own webhook is compared in, so our change coming back from the CRM is seen as no change."""
+    count_move(row, slot.start.strftime(DATETIME_FORMAT))
     if row.status != slot.status:
         row.previous_status = row.status
         row.status = slot.status
@@ -567,15 +587,28 @@ def _take(row: Appointments, slot: CrmSlot, *, broken_kind: str | None) -> None:
 
 
 def _new_row(clinic: RegisteredClinics, appointment_id: int, *, pat_id: UUID, event_ref: str, slot: CrmSlot,
-             received_at: datetime | None, broken_kind: str | None) -> Appointments:
+             received_at: datetime | None, broken_kind: str | None, booked_by: str | None,
+             booked_at: datetime | None = None, new_patient: bool | None = None) -> Appointments:
     """The logbook row linking a dental-system appointment to the CRM's, holding the slot both show.
     broken_kind: the dental system's own answer (None: not said yet), when it was asked; a booking
-    linked from the journal keeps what was sent."""
+    linked from the journal keeps what was sent. booked_by, booked_at, new_patient: for the
+    dashboard (Appointments)."""
     row = Appointments(clinic_id=clinic.id, pat_id=pat_id, AptNum=appointment_id, event_id=event_ref,
                        status=slot.status, status_changed_at=datetime.now(timezone.utc), date="", start_time="",
-                       end_time="", calendar_id="", last_event_received_at=received_at)
+                       end_time="", calendar_id="", last_event_received_at=received_at, booked_by=booked_by,
+                       booked_at=booked_at, new_patient=new_patient, times_moved=0)
     _take(row, slot, broken_kind=broken_kind)
     return row
+
+
+def learn_visit(row: Appointments, change: PracticeChange, entered: datetime | None) -> None:
+    """What the dental system says about the visit itself, kept for the dashboard. A first visit
+    is never unmarked once known: an appointment FumiSync booked reads as not new there, which
+    only means FumiSync did not say so. When it was booked is kept for a row that does not know."""
+    if change.new_patient is not None and not row.new_patient:
+        row.new_patient = change.new_patient
+    if row.booked_at is None and entered is not None:
+        row.booked_at = entered
 
 
 def _as_request(slot: CrmSlot) -> dict:

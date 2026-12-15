@@ -69,7 +69,8 @@ class OpenDentalEvents:
         return _change(booking.appointment_id, patient_id=booking.patient_id,
                        chair=exact_id(row.get("Op")),  # 0: in no chair
                        start=booking.start, end=booking.end, status=booking.status, clinic_number=clinic_number,
-                       changed_at=_local_time(row.get("DateTStamp")))
+                       changed_at=_local_time(row.get("DateTStamp")), entered_at=booking.entered_at,
+                       new_patient=_yes_no(row.get("IsNewPatient")))
 
     def as_change(self, saved: PracticeChange, now: PracticeAppointment | None) -> PracticeChange:
         if now is None:
@@ -77,18 +78,30 @@ class OpenDentalEvents:
         # The clinic it is in now: moved to another clinic of the database, it left this one's
         # schedule (crm_appointment_service.seen_by). Not said: the one it was sent for.
         clinic_number = now.clinic_number if now.clinic_number is not None else saved.clinic_number
+        # When it was entered, and a first visit or not, are kept from the change: a read again
+        # answers what the core syncs, not these.
         return _change(saved.appointment_id, patient_id=now.patient_id, chair=now.chair, start=now.start, end=now.end,
-                       status=now.status, clinic_number=clinic_number, changed_at=now.changed_at)
+                       status=now.status, clinic_number=clinic_number, changed_at=now.changed_at,
+                       entered_at=saved.entered_at, new_patient=saved.new_patient)
 
 
 def _change(appointment_id: int, *, patient_id, chair, start, end, status: str | None, clinic_number,
-            changed_at) -> PracticeChange:
+            changed_at, entered_at=None, new_patient: bool | None = None) -> PracticeChange:
     """An appointment row in the core's words, from the webhook or read again."""
     # A broken appointment sent to the Unscheduled List may keep no date (0001-01-01).
     on_schedule = start.year > 1900
     return PracticeChange(appointment_id=appointment_id, patient_id=patient_id, chair=chair,
                           start=start if on_schedule else None, end=end if on_schedule else None,
-                          status=_STATUSES.get(status or ""), clinic_number=clinic_number, changed_at=changed_at)
+                          status=_STATUSES.get(status or ""), clinic_number=clinic_number, changed_at=changed_at,
+                          entered_at=entered_at, new_patient=new_patient)
+
+
+def _yes_no(value) -> bool | None:
+    """OpenDental's "true"/"false" (IsNewPatient), as a bool; None when it says neither."""
+    if isinstance(value, bool):
+        return value
+    text = str(value or "").strip().lower()
+    return True if text == "true" else False if text == "false" else None
 
 
 def _header(headers: Mapping[str, str], name: str) -> str | None:

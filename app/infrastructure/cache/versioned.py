@@ -81,6 +81,11 @@ def forget_noted(db) -> None:
     db.info.pop(NOTED, None)
 
 
+async def version_of(scope: str) -> str | None:
+    """The scope's version now; None when Redis is not answering (cache.refreshing keys by it too)."""
+    return await _version(scope)
+
+
 async def invalidate(*scopes: str) -> None:
     """Every entry in these scopes is out of date from now on. Each scope on its own, so one
     that fails still lets the others through."""

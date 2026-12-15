@@ -137,13 +137,15 @@ class ClinicRegistrationTests(ServiceTestCase):
     async def test_dso_clinic_is_owned_by_dso_owner_and_administered_by_creator(self):
         owner, manager = await self.user("owner@example.com"), await self.user("manager@example.com")
         dso = await self.dso(owner)
-        with patch("app.services.registration.invalidate_dso_clinic_list_cache") as invalidate:
+        with patch("app.services.registration.invalidate_dso_clinic_list_cache") as invalidate, \
+                patch("app.services.registration.invalidate_dashboards") as overview:
             clinic = await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(), actor_user_id=manager.id)
 
         self.assertEqual((clinic.owner_id, clinic.dso_id), (owner.id, dso.id))
         [admin] = await self.all_rows(RoleAssignment, clinic_id=clinic.id)
         self.assertEqual((admin.user_id, admin.role, admin.is_active), (manager.id, RoleType.ADMIN, True))
         invalidate.assert_called_once_with(dso_id=dso.id)
+        overview.assert_called_once_with(dso_id=dso.id)  # a new row on the group's Overview
 
     async def test_a_registered_clinic_has_its_keys_tested_first_by_the_worker(self):
         # Owner, 2026-12-09: registration never waits on the keys; its start is saved with the
@@ -203,7 +205,8 @@ class ClinicRegistrationTests(ServiceTestCase):
         with self.assertRaisesRegex(RegistrationConflict, "You Already have a clinic created already"):
             await register_standalone_clinic(self.db, payload=clinic_payload(clinic_number=8), owner_id=owner.id)
 
-        with patch("app.services.registration.invalidate_dso_clinic_list_cache"):
+        with patch("app.services.registration.invalidate_dso_clinic_list_cache"), \
+                patch("app.services.registration.invalidate_dashboards"):
             await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(), actor_user_id=owner.id)
             with self.assertRaisesRegex(RegistrationConflict, "Clinic already exist in DSO"):
                 await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(clinic_name="Other"), actor_user_id=owner.id)
@@ -218,6 +221,7 @@ class ClinicRegistrationTests(ServiceTestCase):
                                     "America/Chicago, but the clinic's timezone was entered as America/New_York"):
             await register_standalone_clinic(self.db, payload=clinic_payload(), owner_id=owner.id)
         with patch("app.services.registration.invalidate_dso_clinic_list_cache"), \
+                patch("app.services.registration.invalidate_dashboards"), \
                 self.assertRaisesRegex(InvalidRequest, "Choose America/Chicago"):
             await register_dso_clinic(self.db, dso=dso, payload=clinic_payload(), actor_user_id=owner.id)
 
@@ -280,9 +284,10 @@ class RegistrationRaceTests(ServiceTestCase):
         patcher = patch.object(GhlCrm, "account_timezone", AsyncMock(return_value="America/New_York"))
         patcher.start()
         self.addCleanup(patcher.stop)
-        patcher = patch("app.services.registration.invalidate_dso_clinic_list_cache", AsyncMock())
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name in ("invalidate_dso_clinic_list_cache", "invalidate_dashboards"):
+            patcher = patch(f"app.services.registration.{name}", AsyncMock())
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     async def test_a_standalone_clinic_registered_twice_at_once_is_made_once(self):
         owner = await self.user("owner@example.com")
@@ -458,7 +463,8 @@ class ClinicInviteTests(ServiceTestCase):
         self.kemi_id = self.kemi.id
         await self.membership(self.kemi, RoleType.MANAGER, dso=self.dso_row)
         with patch.object(GhlCrm, "account_timezone", AsyncMock(return_value="America/New_York")), \
-                patch("app.services.registration.invalidate_dso_clinic_list_cache"):
+                patch("app.services.registration.invalidate_dso_clinic_list_cache"), \
+                patch("app.services.registration.invalidate_dashboards"):
             self.harbour = await register_dso_clinic(self.db, dso=self.dso_row, payload=clinic_payload(),
                                                      actor_user_id=self.kemi.id)
 

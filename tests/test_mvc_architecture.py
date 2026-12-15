@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 61  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12)
+    assert len(app.openapi()["paths"]) == 63  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -188,7 +188,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + POST cancel a top-up from ToroForge's checkout page (2026-12-10)
         # - POST /kyc and GET /kyc-status (2026-12-10: wallets are FumiSync's own, no KYC)
         # + POST cancel a top-up with its link's key, no login (2026-12-12)
-        self.assertEqual(len(captured["routes"]), 68)
+        # + GET a clinic's and a DSO's Overview numbers (2026-12-15)
+        self.assertEqual(len(captured["routes"]), 70)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
         # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
         # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
@@ -202,7 +203,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + toroforge_wallet_funding_cancel_response (2026-12-10)
         # - the 4 KYC shapes (2026-12-10: wallets are FumiSync's own, no KYC)
         # + toroforge_wallet_funding_cancel_by_link_request, the cancel link's key (2026-12-12)
-        self.assertEqual(len(captured["schemas"]), 85)
+        # + the 13 Overview shapes: clinic_dashboard_out, dso_dashboard_out and their parts (2026-12-15)
+        self.assertEqual(len(captured["schemas"]), 98)
         self.assertEqual(len(captured["cookies"]), 3)
 
 

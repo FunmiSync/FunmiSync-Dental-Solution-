@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000019"])
+        self.assertEqual(script.get_heads(),["f4a100000020"])
+        self.assertEqual(script.get_revision("f4a100000020").down_revision,"f4a100000019")
         self.assertEqual(script.get_revision("f4a100000019").down_revision,"f4a100000018")
         self.assertEqual(script.get_revision("f4a100000018").down_revision,"f4a100000017")
         self.assertEqual(script.get_revision("f4a100000017").down_revision,"f4a100000016")
@@ -734,6 +735,37 @@ class MigrationPreparationTests(unittest.TestCase):
     def test_virtual_wallets_migration_refuses_while_a_transfer_is_pending_at_toroforge(self):
         with self.assertRaisesRegex(RuntimeError,"2 transfer\\(s\\) are still pending at ToroForge"):
             self.virtual_wallets_migration(pending=2)
+    def test_dashboard_migration_adds_what_the_model_declares(self):
+        # f4a100000020: who booked each visit, when, how often it moved, first visits (owner, 2026-12-15).
+        import importlib.util
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import Appointments
+        spec=importlib.util.spec_from_file_location("dashboard_migration","alembic/versions/f4a100000020_dashboard.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        def described(column):
+            default=column.server_default.arg if column.server_default is not None else None
+            return (column.type.compile(dialect),column.nullable,str(default) if default is not None else None)
+        added={call.args[1].name:call.args[1] for call in fake.add_column.call_args_list}
+        self.assertEqual({call.args[0] for call in fake.add_column.call_args_list},{"appointments"})
+        self.assertEqual(set(added),{"booked_by","booked_at","times_moved","new_patient"})
+        model=Appointments.__table__
+        for name,column in added.items():
+            self.assertEqual(described(column),described(model.c[name]),name)
+        made={call.args[0]:tuple(call.args[2]) for call in fake.create_index.call_args_list}
+        self.assertEqual(made,{i.name:tuple(c.name for c in i.columns) for i in model.indexes if i.name in made})
+        self.assertEqual(set(made),{"ix_appointments_clinic_date","ix_appointments_clinic_booked_at"})
+        # Saved rows learn who booked them from their first sync; the first load's rows stay unknown.
+        [backfill]=[str(call.args[0]) for call in fake.execute.call_args_list]
+        for words in ("lower(logs.direction::text)","WHEN 'crm_to_od' THEN 'crm' ELSE 'practice'",
+                      "events.first_load","appointments.booked_by IS NULL"):
+            self.assertIn(words,backfill)
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual({call.args[0] for call in down.drop_index.call_args_list},set(made))
+        self.assertEqual({call.args for call in down.drop_column.call_args_list},
+                         {("appointments",name) for name in added})
     def test_first_load_migration_adds_what_the_model_declares(self):
         # f4a100000013: each clinic's start (services.first_load), and the first load's mark on line events.
         import importlib.util

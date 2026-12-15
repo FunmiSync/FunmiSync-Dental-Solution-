@@ -44,6 +44,7 @@ from sqlalchemy.exc import IntegrityError
 
 # NotFound here is the provider's answer "no such record" (not services.errors.NotFound).
 from app.domain.errors import CredentialsRejected, IntegrationError, NotFound as NotFoundError, RequestRefused
+from app.infrastructure.cache.dashboard_cache import invalidate_dashboards
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
 from app.infrastructure.cache.sync_log_cache import invalidate_hot_sync_log_cache
 from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_scope
@@ -480,9 +481,11 @@ async def _still_on(db, clinic: RegisteredClinics) -> RegisteredClinics:
 
 async def _pages_changed(clinic: RegisteredClinics, *, shown_everywhere: bool = False) -> None:
     """Drop cached pages that show what changed. The DSO's clinic list shows whether a clinic's
-    settings are complete; the name and timezone also show on its sync-log and billing pages."""
+    settings are complete; the name and timezone also show on its sync-log and billing pages,
+    and on the Overview (the clinic's own, and its DSO's, which counts days on its clock)."""
     if clinic.dso_id:
         await invalidate_dso_clinic_list_cache(dso_id=clinic.dso_id)
+    await invalidate_dashboards(clinic_id=clinic.id, dso_id=clinic.dso_id if shown_everywhere else None)
     if shown_everywhere:
         await invalidate_hot_sync_log_cache(dso_id=clinic.dso_id, clinic_id=clinic.id)
         await invalidate_billing_scope(clinic_id=clinic.id, dso_id=clinic.dso_id)

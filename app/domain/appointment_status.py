@@ -17,6 +17,12 @@ STATUSES = (SCHEDULED, BROKEN, COMPLETE)
 NO_SHOW = "no_show"
 CANCELLED = "cancelled"
 
+# Where a visit was first booked (appointments.booked_by), for the dashboard: in the CRM (the
+# clinic's marketing) or in the dental system (its front desk). A visit both systems already had
+# before the clinic's first load is neither: who booked it is not known (None).
+BOOKED_IN_CRM = "crm"
+BOOKED_IN_PRACTICE = "practice"
+
 
 def core_status(word: str | None) -> str | None:
     """One of STATUSES written in any case ("scheduled", "BROKEN"), as the core writes it; None

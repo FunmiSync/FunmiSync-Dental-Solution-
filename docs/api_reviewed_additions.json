@@ -9204,5 +9204,1448 @@
         "description": "The key the cancel link carries (owner, 2026-12-12): it stands in for a login, which the tab\nToroForge's checkout brings the payer back to may not have."
       }
     }
+  },
+  "dashboard": {
+    "_reviewed": "2026-12-15: the Overview's numbers (owner). Two new routes. GET /clinics/{clinic_id}/dashboard?days=7|30|90|365, the clinic team only (a DSO's roles do not open a clinic): bookings by who made them (CRM: marketing; dental system: front desk), showed up, no-shows, chair time freed, refilled and lost, 90-day patterns, and the call list for the next 7 days (the clinic's own patients: name, phone, reasons). GET /dsos/{dso_id}/dashboard?days=, the DSO team: the same totals per clinic and for the group, never a patient (no call list, no names, no phones; the service never reads the patients table). AppointmentRequest gains an optional new_patient (default false): internal, set when FumiSync added the patient, never received or returned by a route. No existing route changed. Caching (owner, same day): both pages gain updated_at (when the oldest of their numbers were read) and refreshing (a newer copy is being made: the page asks again within seconds), and are sent with Cache-Control: private, no-store.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/dashboard",
+        "options": {
+          "response_model": "clinic_dashboard_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "days",
+            "type": "int",
+            "default": "Query(default=30)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/dsos/{dso_id}/dashboard",
+        "options": {
+          "response_model": "dso_dashboard_out"
+        },
+        "parameters": [
+          {
+            "name": "dso_id",
+            "type": "UUID"
+          },
+          {
+            "name": "days",
+            "type": "int",
+            "default": "Query(default=30)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "AppointmentRequest": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "date_str": {
+            "type": "str",
+            "required": true
+          },
+          "start_str": {
+            "type": "str",
+            "required": true
+          },
+          "end_str": {
+            "type": "str",
+            "required": true
+          },
+          "status": {
+            "type": "str",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "str",
+            "required": true
+          },
+          "event_id": {
+            "type": "str",
+            "required": true
+          },
+          "contact_id": {
+            "type": "str",
+            "required": true
+          },
+          "Note": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "pop_up": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "pat_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "commslog": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "pat_Num": {
+            "type": "int",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "broken_kind": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "new_patient": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "dashboard_totals_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "bookings": {
+            "type": "int",
+            "required": true
+          },
+          "previous_bookings": {
+            "type": "int",
+            "required": true
+          },
+          "booked_crm": {
+            "type": "int",
+            "required": true
+          },
+          "booked_practice": {
+            "type": "int",
+            "required": true
+          },
+          "booked_unknown": {
+            "type": "int",
+            "required": true
+          },
+          "booked_while_closed": {
+            "type": "int",
+            "required": true
+          },
+          "booked_while_closed_by_crm": {
+            "type": "int",
+            "required": true
+          },
+          "show_rate": {
+            "type": "float | None",
+            "required": true
+          },
+          "previous_show_rate": {
+            "type": "float | None",
+            "required": true
+          },
+          "show_rate_crm": {
+            "type": "float | None",
+            "required": true
+          },
+          "show_rate_practice": {
+            "type": "float | None",
+            "required": true
+          },
+          "counted": {
+            "type": "int",
+            "required": true
+          },
+          "counted_crm": {
+            "type": "int",
+            "required": true
+          },
+          "counted_practice": {
+            "type": "int",
+            "required": true
+          },
+          "no_shows": {
+            "type": "int",
+            "required": true
+          },
+          "previous_no_shows": {
+            "type": "int",
+            "required": true
+          },
+          "freed_minutes": {
+            "type": "int",
+            "required": true
+          },
+          "refilled_minutes": {
+            "type": "int",
+            "required": true
+          },
+          "lost_minutes": {
+            "type": "int",
+            "required": true
+          },
+          "previous_lost_minutes": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "dashboard_day_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "date": {
+            "type": "date",
+            "required": true
+          },
+          "booked_crm": {
+            "type": "int",
+            "required": true
+          },
+          "booked_practice": {
+            "type": "int",
+            "required": true
+          },
+          "booked_unknown": {
+            "type": "int",
+            "required": true
+          },
+          "previous_booked": {
+            "type": "int",
+            "required": true
+          },
+          "showed": {
+            "type": "int",
+            "required": true
+          },
+          "missed": {
+            "type": "int",
+            "required": true
+          },
+          "previous_showed": {
+            "type": "int",
+            "required": true
+          },
+          "previous_missed": {
+            "type": "int",
+            "required": true
+          },
+          "no_shows": {
+            "type": "int",
+            "required": true
+          },
+          "previous_no_shows": {
+            "type": "int",
+            "required": true
+          },
+          "freed_minutes": {
+            "type": "int",
+            "required": true
+          },
+          "refilled_minutes": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "visit_outcomes_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "showed": {
+            "type": "int",
+            "required": true
+          },
+          "no_show": {
+            "type": "int",
+            "required": true
+          },
+          "late_cancel": {
+            "type": "int",
+            "required": true
+          },
+          "cancelled": {
+            "type": "int",
+            "required": true
+          },
+          "not_marked": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "dashboard_outcomes_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "all": {
+            "type": "visit_outcomes_out",
+            "required": true
+          },
+          "crm": {
+            "type": "visit_outcomes_out",
+            "required": true
+          },
+          "practice": {
+            "type": "visit_outcomes_out",
+            "required": true
+          }
+        }
+      },
+      "dashboard_heat_cell_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "weekday": {
+            "type": "int",
+            "required": true
+          },
+          "band": {
+            "type": "int",
+            "required": true
+          },
+          "visits": {
+            "type": "int",
+            "required": true
+          },
+          "missed": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "dashboard_lead_time_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "bucket": {
+            "type": "Literal['same_week', '1_2_weeks', '3_4_weeks', '5_plus_weeks']",
+            "required": true
+          },
+          "visits": {
+            "type": "int",
+            "required": true
+          },
+          "missed": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "dashboard_first_visits_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "new_patient": {
+            "type": "bool",
+            "required": true
+          },
+          "booked_by": {
+            "type": "Literal['crm', 'practice']",
+            "required": true
+          },
+          "visits": {
+            "type": "int",
+            "required": true
+          },
+          "showed": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "dashboard_patterns_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "days": {
+            "type": "int",
+            "required": true
+          },
+          "visits": {
+            "type": "int",
+            "required": true
+          },
+          "heatmap": {
+            "type": "List[dashboard_heat_cell_out]",
+            "required": true
+          },
+          "lead_time": {
+            "type": "List[dashboard_lead_time_out]",
+            "required": true
+          },
+          "first_visits": {
+            "type": "List[dashboard_first_visits_out]",
+            "required": true
+          }
+        }
+      },
+      "dashboard_call_reason_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "code": {
+            "type": "str",
+            "required": true
+          },
+          "text": {
+            "type": "str",
+            "required": true
+          },
+          "strong": {
+            "type": "bool",
+            "required": true
+          }
+        }
+      },
+      "dashboard_call_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "appointment_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "start": {
+            "type": "str",
+            "required": true
+          },
+          "minutes": {
+            "type": "int",
+            "required": true
+          },
+          "patient_name": {
+            "type": "str",
+            "required": true
+          },
+          "phone": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "booked_by": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "reasons": {
+            "type": "List[dashboard_call_reason_out]",
+            "required": true
+          }
+        }
+      },
+      "clinic_dashboard_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "timezone": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "days": {
+            "type": "int",
+            "required": true
+          },
+          "start": {
+            "type": "date",
+            "required": true
+          },
+          "end": {
+            "type": "date",
+            "required": true
+          },
+          "data_since": {
+            "type": "Optional[date]",
+            "required": false,
+            "default": null
+          },
+          "crm_name": {
+            "type": "str",
+            "required": true
+          },
+          "practice_name": {
+            "type": "str",
+            "required": true
+          },
+          "totals": {
+            "type": "dashboard_totals_out",
+            "required": true
+          },
+          "daily": {
+            "type": "List[dashboard_day_out]",
+            "required": true
+          },
+          "outcomes": {
+            "type": "dashboard_outcomes_out",
+            "required": true
+          },
+          "patterns": {
+            "type": "dashboard_patterns_out",
+            "required": true
+          },
+          "call_list": {
+            "type": "List[dashboard_call_out]",
+            "required": true
+          },
+          "updated_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "refreshing": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      },
+      "dso_dashboard_clinic_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "status": {
+            "type": "Literal['active', 'disabled']",
+            "required": true
+          },
+          "attention": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "totals": {
+            "type": "dashboard_totals_out",
+            "required": true
+          },
+          "daily_bookings": {
+            "type": "List[int]",
+            "required": true
+          }
+        }
+      },
+      "dso_dashboard_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "dso_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "days": {
+            "type": "int",
+            "required": true
+          },
+          "start": {
+            "type": "date",
+            "required": true
+          },
+          "end": {
+            "type": "date",
+            "required": true
+          },
+          "totals": {
+            "type": "dashboard_totals_out",
+            "required": true
+          },
+          "daily": {
+            "type": "List[dashboard_day_out]",
+            "required": true
+          },
+          "patterns": {
+            "type": "dashboard_patterns_out",
+            "required": true
+          },
+          "clinics": {
+            "type": "List[dso_dashboard_clinic_out]",
+            "required": true
+          },
+          "updated_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "refreshing": {
+            "type": "bool",
+            "required": false,
+            "default": false
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/clinics/{clinic_id}/dashboard": {
+        "get": {
+          "tags": [
+            "Dashboard"
+          ],
+          "summary": "Get Clinic Dashboard",
+          "operationId": "get_clinic_dashboard_clinics__clinic_id__dashboard_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "days",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "default": 30,
+                "title": "Days"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/clinic_dashboard_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/dsos/{dso_id}/dashboard": {
+        "get": {
+          "tags": [
+            "Dashboard"
+          ],
+          "summary": "Get Dso Dashboard",
+          "operationId": "get_dso_dashboard_dsos__dso_id__dashboard_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "dso_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Dso Id"
+              }
+            },
+            {
+              "name": "days",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "default": 30,
+                "title": "Days"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/dso_dashboard_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "clinic_dashboard_out": {
+        "properties": {
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "timezone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
+          },
+          "days": {
+            "type": "integer",
+            "title": "Days"
+          },
+          "start": {
+            "type": "string",
+            "format": "date",
+            "title": "Start"
+          },
+          "end": {
+            "type": "string",
+            "format": "date",
+            "title": "End"
+          },
+          "data_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Data Since"
+          },
+          "crm_name": {
+            "type": "string",
+            "title": "Crm Name"
+          },
+          "practice_name": {
+            "type": "string",
+            "title": "Practice Name"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/dashboard_totals_out"
+          },
+          "daily": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_day_out"
+            },
+            "type": "array",
+            "title": "Daily"
+          },
+          "outcomes": {
+            "$ref": "#/components/schemas/dashboard_outcomes_out"
+          },
+          "patterns": {
+            "$ref": "#/components/schemas/dashboard_patterns_out"
+          },
+          "call_list": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_call_out"
+            },
+            "type": "array",
+            "title": "Call List"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "refreshing": {
+            "type": "boolean",
+            "title": "Refreshing",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "clinic_id",
+          "clinic_name",
+          "days",
+          "start",
+          "end",
+          "crm_name",
+          "practice_name",
+          "totals",
+          "daily",
+          "outcomes",
+          "patterns",
+          "call_list",
+          "updated_at"
+        ],
+        "title": "clinic_dashboard_out"
+      },
+      "dashboard_call_out": {
+        "properties": {
+          "appointment_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Appointment Id"
+          },
+          "start": {
+            "type": "string",
+            "title": "Start"
+          },
+          "minutes": {
+            "type": "integer",
+            "title": "Minutes"
+          },
+          "patient_name": {
+            "type": "string",
+            "title": "Patient Name"
+          },
+          "phone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone"
+          },
+          "booked_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Booked By"
+          },
+          "reasons": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_call_reason_out"
+            },
+            "type": "array",
+            "title": "Reasons"
+          }
+        },
+        "type": "object",
+        "required": [
+          "appointment_id",
+          "start",
+          "minutes",
+          "patient_name",
+          "reasons"
+        ],
+        "title": "dashboard_call_out"
+      },
+      "dashboard_call_reason_out": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "text": {
+            "type": "string",
+            "title": "Text"
+          },
+          "strong": {
+            "type": "boolean",
+            "title": "Strong"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "text",
+          "strong"
+        ],
+        "title": "dashboard_call_reason_out"
+      },
+      "dashboard_day_out": {
+        "properties": {
+          "date": {
+            "type": "string",
+            "format": "date",
+            "title": "Date"
+          },
+          "booked_crm": {
+            "type": "integer",
+            "title": "Booked Crm"
+          },
+          "booked_practice": {
+            "type": "integer",
+            "title": "Booked Practice"
+          },
+          "booked_unknown": {
+            "type": "integer",
+            "title": "Booked Unknown"
+          },
+          "previous_booked": {
+            "type": "integer",
+            "title": "Previous Booked"
+          },
+          "showed": {
+            "type": "integer",
+            "title": "Showed"
+          },
+          "missed": {
+            "type": "integer",
+            "title": "Missed"
+          },
+          "previous_showed": {
+            "type": "integer",
+            "title": "Previous Showed"
+          },
+          "previous_missed": {
+            "type": "integer",
+            "title": "Previous Missed"
+          },
+          "no_shows": {
+            "type": "integer",
+            "title": "No Shows"
+          },
+          "previous_no_shows": {
+            "type": "integer",
+            "title": "Previous No Shows"
+          },
+          "freed_minutes": {
+            "type": "integer",
+            "title": "Freed Minutes"
+          },
+          "refilled_minutes": {
+            "type": "integer",
+            "title": "Refilled Minutes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "date",
+          "booked_crm",
+          "booked_practice",
+          "booked_unknown",
+          "previous_booked",
+          "showed",
+          "missed",
+          "previous_showed",
+          "previous_missed",
+          "no_shows",
+          "previous_no_shows",
+          "freed_minutes",
+          "refilled_minutes"
+        ],
+        "title": "dashboard_day_out"
+      },
+      "dashboard_first_visits_out": {
+        "properties": {
+          "new_patient": {
+            "type": "boolean",
+            "title": "New Patient"
+          },
+          "booked_by": {
+            "type": "string",
+            "enum": [
+              "crm",
+              "practice"
+            ],
+            "title": "Booked By"
+          },
+          "visits": {
+            "type": "integer",
+            "title": "Visits"
+          },
+          "showed": {
+            "type": "integer",
+            "title": "Showed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "new_patient",
+          "booked_by",
+          "visits",
+          "showed"
+        ],
+        "title": "dashboard_first_visits_out"
+      },
+      "dashboard_heat_cell_out": {
+        "properties": {
+          "weekday": {
+            "type": "integer",
+            "title": "Weekday"
+          },
+          "band": {
+            "type": "integer",
+            "title": "Band"
+          },
+          "visits": {
+            "type": "integer",
+            "title": "Visits"
+          },
+          "missed": {
+            "type": "integer",
+            "title": "Missed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "weekday",
+          "band",
+          "visits",
+          "missed"
+        ],
+        "title": "dashboard_heat_cell_out"
+      },
+      "dashboard_lead_time_out": {
+        "properties": {
+          "bucket": {
+            "type": "string",
+            "enum": [
+              "same_week",
+              "1_2_weeks",
+              "3_4_weeks",
+              "5_plus_weeks"
+            ],
+            "title": "Bucket"
+          },
+          "visits": {
+            "type": "integer",
+            "title": "Visits"
+          },
+          "missed": {
+            "type": "integer",
+            "title": "Missed"
+          }
+        },
+        "type": "object",
+        "required": [
+          "bucket",
+          "visits",
+          "missed"
+        ],
+        "title": "dashboard_lead_time_out"
+      },
+      "dashboard_outcomes_out": {
+        "properties": {
+          "all": {
+            "$ref": "#/components/schemas/visit_outcomes_out"
+          },
+          "crm": {
+            "$ref": "#/components/schemas/visit_outcomes_out"
+          },
+          "practice": {
+            "$ref": "#/components/schemas/visit_outcomes_out"
+          }
+        },
+        "type": "object",
+        "required": [
+          "all",
+          "crm",
+          "practice"
+        ],
+        "title": "dashboard_outcomes_out"
+      },
+      "dashboard_patterns_out": {
+        "properties": {
+          "days": {
+            "type": "integer",
+            "title": "Days"
+          },
+          "visits": {
+            "type": "integer",
+            "title": "Visits"
+          },
+          "heatmap": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_heat_cell_out"
+            },
+            "type": "array",
+            "title": "Heatmap"
+          },
+          "lead_time": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_lead_time_out"
+            },
+            "type": "array",
+            "title": "Lead Time"
+          },
+          "first_visits": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_first_visits_out"
+            },
+            "type": "array",
+            "title": "First Visits"
+          }
+        },
+        "type": "object",
+        "required": [
+          "days",
+          "visits",
+          "heatmap",
+          "lead_time",
+          "first_visits"
+        ],
+        "title": "dashboard_patterns_out"
+      },
+      "dashboard_totals_out": {
+        "properties": {
+          "bookings": {
+            "type": "integer",
+            "title": "Bookings"
+          },
+          "previous_bookings": {
+            "type": "integer",
+            "title": "Previous Bookings"
+          },
+          "booked_crm": {
+            "type": "integer",
+            "title": "Booked Crm"
+          },
+          "booked_practice": {
+            "type": "integer",
+            "title": "Booked Practice"
+          },
+          "booked_unknown": {
+            "type": "integer",
+            "title": "Booked Unknown"
+          },
+          "booked_while_closed": {
+            "type": "integer",
+            "title": "Booked While Closed"
+          },
+          "booked_while_closed_by_crm": {
+            "type": "integer",
+            "title": "Booked While Closed By Crm"
+          },
+          "show_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Show Rate"
+          },
+          "previous_show_rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Show Rate"
+          },
+          "show_rate_crm": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Show Rate Crm"
+          },
+          "show_rate_practice": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Show Rate Practice"
+          },
+          "counted": {
+            "type": "integer",
+            "title": "Counted"
+          },
+          "counted_crm": {
+            "type": "integer",
+            "title": "Counted Crm"
+          },
+          "counted_practice": {
+            "type": "integer",
+            "title": "Counted Practice"
+          },
+          "no_shows": {
+            "type": "integer",
+            "title": "No Shows"
+          },
+          "previous_no_shows": {
+            "type": "integer",
+            "title": "Previous No Shows"
+          },
+          "freed_minutes": {
+            "type": "integer",
+            "title": "Freed Minutes"
+          },
+          "refilled_minutes": {
+            "type": "integer",
+            "title": "Refilled Minutes"
+          },
+          "lost_minutes": {
+            "type": "integer",
+            "title": "Lost Minutes"
+          },
+          "previous_lost_minutes": {
+            "type": "integer",
+            "title": "Previous Lost Minutes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "bookings",
+          "previous_bookings",
+          "booked_crm",
+          "booked_practice",
+          "booked_unknown",
+          "booked_while_closed",
+          "booked_while_closed_by_crm",
+          "show_rate",
+          "previous_show_rate",
+          "show_rate_crm",
+          "show_rate_practice",
+          "counted",
+          "counted_crm",
+          "counted_practice",
+          "no_shows",
+          "previous_no_shows",
+          "freed_minutes",
+          "refilled_minutes",
+          "lost_minutes",
+          "previous_lost_minutes"
+        ],
+        "title": "dashboard_totals_out"
+      },
+      "dso_dashboard_clinic_out": {
+        "properties": {
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "disabled"
+            ],
+            "title": "Status"
+          },
+          "attention": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attention"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/dashboard_totals_out"
+          },
+          "daily_bookings": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Daily Bookings"
+          }
+        },
+        "type": "object",
+        "required": [
+          "clinic_id",
+          "clinic_name",
+          "status",
+          "totals",
+          "daily_bookings"
+        ],
+        "title": "dso_dashboard_clinic_out"
+      },
+      "dso_dashboard_out": {
+        "properties": {
+          "dso_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Dso Id"
+          },
+          "days": {
+            "type": "integer",
+            "title": "Days"
+          },
+          "start": {
+            "type": "string",
+            "format": "date",
+            "title": "Start"
+          },
+          "end": {
+            "type": "string",
+            "format": "date",
+            "title": "End"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/dashboard_totals_out"
+          },
+          "daily": {
+            "items": {
+              "$ref": "#/components/schemas/dashboard_day_out"
+            },
+            "type": "array",
+            "title": "Daily"
+          },
+          "patterns": {
+            "$ref": "#/components/schemas/dashboard_patterns_out"
+          },
+          "clinics": {
+            "items": {
+              "$ref": "#/components/schemas/dso_dashboard_clinic_out"
+            },
+            "type": "array",
+            "title": "Clinics"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Updated At"
+          },
+          "refreshing": {
+            "type": "boolean",
+            "title": "Refreshing",
+            "default": false
+          }
+        },
+        "type": "object",
+        "required": [
+          "dso_id",
+          "days",
+          "start",
+          "end",
+          "totals",
+          "daily",
+          "patterns",
+          "clinics",
+          "updated_at"
+        ],
+        "title": "dso_dashboard_out",
+        "description": "Totals only: no patient is named anywhere in it (owner, 2026-12-15)."
+      },
+      "visit_outcomes_out": {
+        "properties": {
+          "showed": {
+            "type": "integer",
+            "title": "Showed"
+          },
+          "no_show": {
+            "type": "integer",
+            "title": "No Show"
+          },
+          "late_cancel": {
+            "type": "integer",
+            "title": "Late Cancel"
+          },
+          "cancelled": {
+            "type": "integer",
+            "title": "Cancelled"
+          },
+          "not_marked": {
+            "type": "integer",
+            "title": "Not Marked"
+          }
+        },
+        "type": "object",
+        "required": [
+          "showed",
+          "no_show",
+          "late_cancel",
+          "cancelled",
+          "not_marked"
+        ],
+        "title": "visit_outcomes_out"
+      }
+    }
   }
 }

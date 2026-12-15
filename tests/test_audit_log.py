@@ -78,6 +78,7 @@ class AuditLogTestCase(ClinicTeamTestCase):
             return await build()
         for active in (patch.object(audit_log_service, "cached", build_now),
                        patch.object(registration, "invalidate_dso_clinic_list_cache", AsyncMock()),
+                       patch.object(registration, "invalidate_dashboards", AsyncMock()),
                        patch.object(registration, "check_timezone_matches_crm", AsyncMock()),
                        patch.object(dso_clinic_page_service, "invalidate_dso_clinic_list_cache", AsyncMock()),
                        patch.object(invite_service, "_invalidate_team_cache", AsyncMock()),

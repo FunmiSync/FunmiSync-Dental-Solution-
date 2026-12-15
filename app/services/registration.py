@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
+from app.infrastructure.cache.dashboard_cache import invalidate_dashboards
 from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic_list_cache
 from app.config import settings
 from app.infrastructure import line_queue
@@ -172,6 +173,7 @@ async def register_dso_clinic(db: AsyncSession, *, dso: Dso, payload: cliniccrea
         log_extra={"user_id": actor_user_id, "request_id": request_id, "clinic_name": payload.clinic_name, "dso_id": dso.id},
     )
     await invalidate_dso_clinic_list_cache(dso_id=dso.id)
+    await invalidate_dashboards(dso_id=dso.id)  # a new row on the group's Overview
     logger.info("DSO clinic created",
                 extra={"user_id": actor_user_id, "clinic_name": clinic.clinic_name, "dso_id": dso.id, "owner_id": dso.user_id})
     return clinic

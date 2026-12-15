@@ -27,6 +27,14 @@ SLOT_MINUTES = 5
 MAX_HOURS = 9
 
 
+def count_move(row: Any, start_text: str) -> None:
+    """Count one move on the row (appointments.times_moved, for the dashboard) when its time
+    changes to start_text, in DATETIME_FORMAT. Setting a new row's first time is not a move, nor
+    is the same time coming back from the other system."""
+    if row.start_time and row.start_time.strip() != start_text:
+        row.times_moved = (row.times_moved or 0) + 1
+
+
 def appointment_window(date_str: str, start_time: str, end_time: str, clinic_timezone: str) -> tuple[datetime, datetime]:
     """The booking's start and end as the clinic's local wall-clock times (naive).
 

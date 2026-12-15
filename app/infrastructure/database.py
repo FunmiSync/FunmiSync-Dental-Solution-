@@ -147,6 +147,7 @@ REQUIRED_SCHEMA = (
     "SELECT fee_minor FROM payment_transactions LIMIT 0",  # f4a100000015
     "SELECT changes_resend_from FROM clinic_integrations LIMIT 0",  # f4a100000016
     "SELECT started_by_user_id, provider_fee_minor FROM payment_transactions LIMIT 0",  # f4a100000017
+    "SELECT booked_by, booked_at, times_moved, new_patient FROM appointments LIMIT 0",  # f4a100000020
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or
@@ -157,6 +158,7 @@ REQUIRED_INDEXES = {
     "member_invites": ("uq_pending_dso_invite", "uq_pending_clinic_invite"),
     "wallets": ("uq_wallet_address",),  # a wallet's address, never two alike (f4a100000019)
 }
+# Not here: the dashboard's two appointment indexes (f4a100000020) only make it faster.
 
 
 def _index_names(connection, table: str) -> set[str]:
