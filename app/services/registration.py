@@ -1,6 +1,7 @@
 """Create users, DSOs and clinics, each with its owner membership, atomically."""
 import logging
 import secrets
+from typing import Sequence
 from uuid import UUID
 
 from sqlalchemy import select
@@ -15,10 +16,12 @@ from app.infrastructure import line_queue
 from app.integrations.crm.registry import crm_adapter_for, crm_name
 from app.integrations.practice.registry import practice_system_name, sends_changes, system_name
 from app.models.entities import Dso, DsoPracticeFeed, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
-from app.schemas.api import chair_map_value, cliniccreate, full_name_value
+from app.domain.agreements import CLINIC_BUSINESS, DSO_BUSINESS
+from app.schemas.api import agreement_in, baa_signature_in, chair_map_value, cliniccreate, full_name_value
 from app.security.oauth2 import hashpassword
 from app.services.audit_logs import Actor, person_by_id, record_event
 from app.services import account_emails, crm_clock, first_load, signup
+from app.services.agreements import NOT_SEEN, Business, Seen, Signer, add_baa, add_personal
 from app.services.clinic_connections import PRACTICE, new_connections
 from app.services.clinic_time import same_clock
 from app.services.errors import InvalidRequest, NotFound, OperationFailed
@@ -33,9 +36,11 @@ class RegistrationConflict(InvalidRequest):
 # ---------------------------------------------------------------- users
 # Signing up with an email and password: services.signup (no code, no account).
 
-async def create_google_user(db: AsyncSession, *, full_name: str | None, google_user: dict) -> Users:
+async def create_google_user(db: AsyncSession, *, full_name: str | None, google_user: dict,
+                             agreements: Sequence[agreement_in] = (), seen: Seen = NOT_SEEN) -> Users:
     """Google has checked the email is this person's, so the account is created at once. The name
-    is the one typed, or else Google's; a sign-up waiting for a code for this email is dropped."""
+    is the one typed, or else Google's; a sign-up waiting for a code for this email is dropped.
+    agreements: the Terms of Service and Privacy Policy ticked on the sign-up form, saved with it."""
     try:
         full_name = full_name or full_name_value(google_user.get("name") or "")
     except ValueError as exc:
@@ -59,6 +64,9 @@ async def create_google_user(db: AsyncSession, *, full_name: str | None, google_
     try:
         await signup.forget_pending(db, email=google_user["email"])
         db.add(user)
+        await db.flush()
+        await add_personal(db, signer=Signer(user_id=user.id, name=user.full_name, email=user.email),
+                           documents=agreements, seen=seen)
         await db.commit()
         await db.refresh(user)
     except IntegrityError as exc:
@@ -76,23 +84,28 @@ async def create_google_user(db: AsyncSession, *, full_name: str | None, google_
 # ----------------------------------------------------------------- DSOs
 
 async def create_dso(db: AsyncSession, *, user_id: UUID, name: str, shares_practice_database: bool = False,
-                     emr_type: str | None = None, computer_name: str | None = None) -> Dso:
+                     emr_type: str | None = None, computer_name: str | None = None,
+                     baa: baa_signature_in | None = None, seen: Seen = NOT_SEEN) -> Dso:
     """shares_practice_database: the DSO's clinics share one dental-system database, of emr_type
     (owner, 2026-12-08). Its one sending (dso_practice_feeds) is created with it; computer_name
-    may also be typed later, on the DSO's settings. Nothing is sent before a clinic's first load."""
+    may also be typed later, on the DSO's settings. Nothing is sent before a clinic's first load.
+    baa: its Business Associate Agreement, signed by its creator for it and all its clinics (owner,
+    2026-12-15). Not signed here (none sent, or older words): its admins are asked in the app."""
     if shares_practice_database and not sends_changes(emr_type or ""):
         raise InvalidRequest(f"FumiSync cannot be sent the changes of {emr_type!r} yet. Choose another dental "
                              "system, or register the DSO's clinics as not sharing one database.")
     try:
         return await _insert_dso(db, user_id=user_id, name=name,
-                                 shared=(emr_type, computer_name) if shares_practice_database else None)
+                                 shared=(emr_type, computer_name) if shares_practice_database else None,
+                                 baa=baa, seen=seen)
     except SQLAlchemyError as exc:
         logger.error("DSO registration failed (%s)", type(exc).__name__)
         raise OperationFailed("Unable to register DSO") from exc
 
 
 async def _insert_dso(db: AsyncSession, *, user_id: UUID, name: str,
-                      shared: tuple[str, str | None] | None = None) -> Dso:
+                      shared: tuple[str, str | None] | None = None, baa: baa_signature_in | None = None,
+                      seen: Seen = NOT_SEEN) -> Dso:
     if await db.scalar(select(Dso.id).where(Dso.user_id == user_id).limit(1)):
         raise RegistrationConflict("This Dso already exist")
     try:
@@ -106,8 +119,12 @@ async def _insert_dso(db: AsyncSession, *, user_id: UUID, name: str,
             provider, computer = shared
             db.add(DsoPracticeFeed(dso_id=dso.id, provider=provider, computer_name=computer))
             summary += f", whose clinics share one {system_name(provider)} database"
-        record_event(db, by=await person_by_id(db, user_id), action="dso_created", category="organization",
+        creator = await person_by_id(db, user_id)
+        record_event(db, by=creator, action="dso_created", category="organization",
                      summary=summary, target=name, dso_id=dso.id, entity_type="dso", entity_id=dso.id)
+        if baa is not None:
+            add_baa(db, signer=Signer(user_id=user_id, name=creator.name, email=creator.email or ""),
+                    business=Business(DSO_BUSINESS, dso.id, name), signature=baa, seen=seen)
         await db.commit()
         await db.refresh(dso)
         return dso
@@ -128,7 +145,10 @@ async def get_dso(db: AsyncSession, *, dso_id: UUID) -> Dso:
 
 # -------------------------------------------------------------- clinics
 
-async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate, owner_id: UUID, request_id: str | None = None) -> RegisteredClinics:
+async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate, owner_id: UUID, request_id: str | None = None,
+                                     seen: Seen = NOT_SEEN) -> RegisteredClinics:
+    """payload.baa: the clinic's Business Associate Agreement, signed by whoever registers it (owner,
+    2026-12-15). Not signed here (none sent, or older words): its admins are asked in the app."""
     await check_timezone_matches_crm(payload, request_id=request_id)
     same_clinic = select(RegisteredClinics.id).where(
         RegisteredClinics.owner_id == owner_id,
@@ -147,6 +167,7 @@ async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate,
         admin_user_id=owner_id,
         same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": owner_id, "request_id": request_id, "clinic_name": payload.clinic_name},
+        baa=payload.baa, seen=seen,
     )
     logger.info("Standalone clinic created",
                 extra={"user_id": owner_id, "clinic_name": clinic.clinic_name, "owner_id": owner_id})
@@ -256,10 +277,12 @@ def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
 
 
 async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *, admin_user_id: UUID,
-                                  same_clinic, duplicate: str, log_extra: dict) -> RegisteredClinics:
+                                  same_clinic, duplicate: str, log_extra: dict,
+                                  baa: baa_signature_in | None = None, seen: Seen = NOT_SEEN) -> RegisteredClinics:
     """Insert the clinic and its admin role together. same_clinic: the query the caller checked
     before inserting. If another request saved that clinic in between, the database's unique
-    rule refuses this insert; the answer is then the caller's usual duplicate message."""
+    rule refuses this insert; the answer is then the caller's usual duplicate message. baa: a
+    standalone clinic's Business Associate Agreement, signed with it, before its first load."""
     try:
         db.add(clinic)
         await db.flush()
@@ -277,6 +300,9 @@ async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *
                      summary=f"{'Created' if clinic.dso_id else 'Registered'} the clinic {clinic.clinic_name}",
                      target=clinic.clinic_name, clinic_id=clinic.id, dso_id=clinic.dso_id, entity_type="clinic",
                      entity_id=clinic.id)
+        if baa is not None and clinic.dso_id is None:
+            add_baa(db, signer=Signer(user_id=admin_user_id, name=admin.name, email=admin.email or ""),
+                    business=Business(CLINIC_BUSINESS, clinic.id, clinic.clinic_name), signature=baa, seen=seen)
         await _email_clinic_registered(db, clinic, admin)
         # Its start, saved with it: the worker tests its keys first, then copies its coming
         # appointments (services.first_load). Registration never waits on either system for it.

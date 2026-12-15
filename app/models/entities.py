@@ -735,6 +735,58 @@ def _audit_rows_are_final(mapper, connection, row):
         raise AuditRowsAreFinal("audit_logs rows are final: they cannot be changed or deleted")
 
 
+class AgreementAcceptance(Base, Autoid):
+    """Someone accepted one of FumiSync's agreements, in one version (app.domain.agreements):
+    the proof, kept as it was then (migration f4a100000021, owner 2026-12-15).
+
+    A person's own Terms of Service or Privacy Policy: dso_id and clinic_id are empty. A
+    business's Business Associate Agreement: signed by one of its admins for a DSO (dso_id) or a
+    standalone clinic (clinic_id), with the signer's job title. The signer's name and email, and
+    the business's name, are copied as they were, so the proof reads the same after any rename.
+
+    Ids are kept without foreign keys, as in audit_logs: the proof outlives a removed person.
+    Rows are final: the app never changes or deletes one, and neither does the database."""
+    __tablename__ = "agreement_acceptances"
+
+    document: Mapped[str] = mapped_column(String(20), nullable=False)  # terms | privacy | baa
+    version: Mapped[str] = mapped_column(String(20), nullable=False)
+    user_id = Column(UUID(as_uuid=True), nullable=False)
+    signer_name: Mapped[str] = mapped_column(String, nullable=False)
+    signer_email: Mapped[str] = mapped_column(String, nullable=False)
+    signer_title: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # BAA only
+    dso_id = Column(UUID(as_uuid=True), nullable=True)
+    clinic_id = Column(UUID(as_uuid=True), nullable=True)
+    business_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # BAA only
+    ip_address: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    accepted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("document IN ('terms', 'privacy', 'baa')", name="ck_agreement_document"),
+        CheckConstraint(
+            "(document = 'baa' AND signer_title IS NOT NULL AND business_name IS NOT NULL "
+            "AND ((dso_id IS NULL) <> (clinic_id IS NULL))) "
+            "OR (document <> 'baa' AND dso_id IS NULL AND clinic_id IS NULL)",
+            name="ck_agreement_business"),
+        # A person accepts each version of their own documents once; a business signs each
+        # version of its BAA once (whichever admin signs first).
+        Index("uq_agreement_person", "user_id", "document", "version", unique=True,
+              postgresql_where=text("document <> 'baa'")),
+        Index("uq_agreement_dso_baa", "dso_id", "version", unique=True,
+              postgresql_where=text("document = 'baa' AND dso_id IS NOT NULL")),
+        Index("uq_agreement_clinic_baa", "clinic_id", "version", unique=True,
+              postgresql_where=text("document = 'baa' AND clinic_id IS NOT NULL")),
+    )
+
+
+@event.listens_for(AgreementAcceptance, "before_update")
+@event.listens_for(AgreementAcceptance, "before_delete")
+def _agreement_rows_are_final(mapper, connection, row):
+    session = object_session(row)
+    if session is None or session.is_modified(row) or row in session.deleted:
+        raise AuditRowsAreFinal("agreement_acceptances rows are final: they cannot be changed or deleted")
+
+
 class RoleAssignment(Base, Autoid):
     __tablename__ = "role_assignments"
 

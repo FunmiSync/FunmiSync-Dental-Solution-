@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000020"])
+        self.assertEqual(script.get_heads(),["f4a100000021"])
+        self.assertEqual(script.get_revision("f4a100000021").down_revision,"f4a100000020")
         self.assertEqual(script.get_revision("f4a100000020").down_revision,"f4a100000019")
         self.assertEqual(script.get_revision("f4a100000019").down_revision,"f4a100000018")
         self.assertEqual(script.get_revision("f4a100000018").down_revision,"f4a100000017")
@@ -766,6 +767,43 @@ class MigrationPreparationTests(unittest.TestCase):
         self.assertEqual({call.args[0] for call in down.drop_index.call_args_list},set(made))
         self.assertEqual({call.args for call in down.drop_column.call_args_list},
                          {("appointments",name) for name in added})
+    def test_agreements_migration_adds_what_the_model_declares(self):
+        # f4a100000021: who accepted which version of FumiSync's agreements (owner, 2026-12-15).
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import AgreementAcceptance
+        spec=importlib.util.spec_from_file_location("agreements_migration","alembic/versions/f4a100000021_agreements.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    bool(column.foreign_keys))
+        [call]=fake.create_table.call_args_list
+        table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
+        model=AgreementAcceptance.__table__
+        self.assertEqual(table.name,model.name)
+        self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in model.columns})
+        self.assertFalse(any(c.foreign_keys for c in table.columns))  # the proof outlives a removed person
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        self.assertEqual(checks(table),checks(model))
+        made={call.args[0]:(tuple(call.args[2]),call.kwargs.get("unique",False),
+                            str(call.kwargs["postgresql_where"]) if "postgresql_where" in call.kwargs else None)
+              for call in fake.create_index.call_args_list}
+        declared={i.name:(tuple(c.name for c in i.columns),bool(i.unique),
+                          str(i.dialect_options["postgresql"]["where"]) if i.dialect_options["postgresql"]["where"] is not None else None)
+                  for i in model.indexes}
+        self.assertEqual(made,declared)
+        # Rows are final in the database too, as audit_logs.
+        executed=" ".join(str(call.args[0]) for call in fake.execute.call_args_list)
+        for words in ("RAISE EXCEPTION","BEFORE UPDATE OR DELETE ON agreement_acceptances"):
+            self.assertIn(words,executed)
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual({call.args[0] for call in down.drop_index.call_args_list},set(made))
+        self.assertEqual([call.args[0] for call in down.drop_table.call_args_list],["agreement_acceptances"])
     def test_first_load_migration_adds_what_the_model_declares(self):
         # f4a100000013: each clinic's start (services.first_load), and the first load's mark on line events.
         import importlib.util

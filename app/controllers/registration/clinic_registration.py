@@ -9,6 +9,7 @@ from app.models.entities import Users
 from app.schemas.api import cliniccreate, clinicout
 from app.security.oauth2 import get_current_user
 from app.security.rbac import require_dso_manage
+from app.services.agreements import seen_from
 from app.services.registration import get_dso, register_dso_clinic, register_standalone_clinic
 
 log = logging.getLogger(__name__)
@@ -26,6 +27,7 @@ async def standalone_clinic(payload : cliniccreate,  request: Request, db: Async
         payload=payload,
         owner_id=current_user.id,
         request_id=request.state.request_id,
+        seen=seen_from(request),
     )
 
 

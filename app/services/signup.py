@@ -14,6 +14,7 @@ new code (remind_on_login). Existing accounts, and Google sign-ups, count as ver
 """
 import logging
 from datetime import datetime, timedelta, timezone
+from typing import Sequence
 
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -22,8 +23,10 @@ from starlette.concurrency import run_in_threadpool
 from app.infrastructure import line_queue
 from app.infrastructure.transaction_lock import hold_until_commit
 from app.models.entities import EmailCode, PendingSignup, Users
+from app.schemas.api import agreement_in
 from app.security.oauth2 import hashpassword, verify_password
 from app.services import account_emails, email_codes
+from app.services.agreements import NOT_SEEN, Seen, Signer, add_personal
 from app.services.audit_logs import record_audit
 from app.services.clinic_health import as_utc
 from app.services.errors import InvalidRequest, OperationFailed, PermissionDenied, ServiceError
@@ -103,9 +106,11 @@ async def start(db, *, full_name: str, email: str, password: str) -> dict:
     return _started(email, f"We sent a 6-digit code to {email}. Enter it to finish signing up.")
 
 
-async def verify(db, *, email: str, code: str, password: str) -> Users:
+async def verify(db, *, email: str, code: str, password: str, agreements: Sequence[agreement_in] = (),
+                 seen: Seen = NOT_SEEN) -> Users:
     """Create the user from the pending sign-up, once the code is right. Raises CodeRejected
-    (wrong or expired code), TooManyRequests (too many wrong codes), InvalidRequest."""
+    (wrong or expired code), TooManyRequests (too many wrong codes), InvalidRequest. agreements:
+    the Terms of Service and Privacy Policy ticked on the sign-up form, saved with the account."""
     email = email.strip().lower()
     # Locks in the order start takes them (the sign-up, then its code), so the two never wait
     # on each other.
@@ -126,6 +131,8 @@ async def verify(db, *, email: str, code: str, password: str) -> Users:
         db.add(user)
         await db.flush()
         record_audit(db, entity_type="user", entity_id=user.id, action="register")
+        await add_personal(db, signer=Signer(user_id=user.id, name=user.full_name, email=email),
+                           documents=agreements, seen=seen)
         await db.delete(pending)
         await db.commit()
         await db.refresh(user)

@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 63  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15)
+    assert len(app.openapi()["paths"]) == 64  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -189,7 +189,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # - POST /kyc and GET /kyc-status (2026-12-10: wallets are FumiSync's own, no KYC)
         # + POST cancel a top-up with its link's key, no login (2026-12-12)
         # + GET a clinic's and a DSO's Overview numbers (2026-12-15)
-        self.assertEqual(len(captured["routes"]), 70)
+        # + POST accept the Terms of Service, Privacy Policy and a business's BAA (2026-12-15)
+        self.assertEqual(len(captured["routes"]), 71)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
         # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
         # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
@@ -204,7 +205,10 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # - the 4 KYC shapes (2026-12-10: wallets are FumiSync's own, no KYC)
         # + toroforge_wallet_funding_cancel_by_link_request, the cancel link's key (2026-12-12)
         # + the 13 Overview shapes: clinic_dashboard_out, dso_dashboard_out and their parts (2026-12-15)
-        self.assertEqual(len(captured["schemas"]), 98)
+        # + the 8 agreements shapes: agreement_in, baa_signature_in, baa_for_business_in,
+        #   accept_agreements_request, agreement_ref_out, agreement_accepted_out, my_agreements_out,
+        #   business_baa_out (2026-12-15)
+        self.assertEqual(len(captured["schemas"]), 106)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -329,7 +333,7 @@ class ModelMetadataTests(unittest.TestCase):
         # + SyncAlert, UserNotification, AlertEmail, ClinicIntegrations, PendingSignup, EmailCode, OutboundEmail
         # + DsoPracticeFeed
         # + ClinicFirstLoad (f4a100000013) - WalletCreationRequest (f4a100000019: a wallet is made in one step)
-        self.assertEqual(len(Base.registry.mappers), 28)
+        self.assertEqual(len(Base.registry.mappers), 29)  # + agreement_acceptances (f4a100000021)
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -365,7 +369,9 @@ class ModelMetadataTests(unittest.TestCase):
                                         # then a move in FumiSync's ledger, those gone (f4a100000019)
                                         "wallet_transfers",
                                         # FumiSync's fee on a wallet top-up (f4a100000015)
-                                        "payment_transactions"})
+                                        "payment_transactions",
+                                        # who accepted which version of FumiSync's agreements (f4a100000021)
+                                        "agreement_acceptances"})
         # user_notifications also carries the bell's notices about a clinic (f4a100000012).
         # wallets: a name, FumiSync's own unique address, and no ToroForge wallet (f4a100000019).
         expected.pop("wallet_creation_requests")  # a wallet is made in one step (f4a100000019)
