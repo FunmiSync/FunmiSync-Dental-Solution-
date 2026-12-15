@@ -579,5 +579,76 @@ class GhlNameMigrationTests(unittest.IsolatedAsyncioTestCase):
         await worker.rollback()
 
 
+@unittest.skipUnless(POSTGRES, "needs FUMISYNC_TEST_POSTGRES_URL (docker-compose.test.yml)")
+class AgreementsMigrationTests(NoticeMigrationTests):
+    """f4a100000021 (who accepted FumiSync's agreements), run by Alembic on PostgreSQL itself, in a
+    schema of its own: up, its rules (one acceptance per version, a BAA names one business, rows are
+    final), and back down."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "agreements_migration", ROOT / "alembic/versions/f4a100000021_agreements.py")
+        self.migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.migration)
+
+    async def changed(self, connection, sql, **values) -> bool:
+        from sqlalchemy.exc import DBAPIError
+        try:
+            async with connection.begin_nested():
+                await connection.execute(text(sql), values)
+        except DBAPIError as refused:
+            self.assertIn("rows are final", str(refused))
+            return False
+        return True
+
+    async def test_it_keeps_the_proof_final_and_reverses(self):
+        from app.models.entities import AgreementAcceptance
+        person, dso, clinic = uuid4(), uuid4(), uuid4()
+        insert = ("INSERT INTO agreement_acceptances (document, version, user_id, signer_name, signer_email, "
+                  "signer_title, dso_id, clinic_id, business_name) "
+                  "VALUES (:document, :version, :user, 'Ada', 'ada@example.com', :title, :dso, :clinic, :business)")
+        own = dict(document="terms", version="2026-12-15", user=person, title=None, dso=None, clinic=None, business=None)
+        baa = dict(document="baa", version="2026-12-15", user=person, title="Owner", dso=dso, clinic=None,
+                   business="Bright Smiles")
+        async with self.engine.begin() as connection:
+            await connection.execute(text(f"SET LOCAL search_path TO {self.schema}"))
+            await connection.run_sync(self.alembic(self.migration.upgrade))
+            columns = dict((await connection.execute(text(
+                "SELECT column_name, is_nullable FROM information_schema.columns "
+                "WHERE table_schema = :schema AND table_name = 'agreement_acceptances'"), {"schema": self.schema})).all())
+            self.assertEqual(columns, {column.name: "YES" if column.nullable else "NO"
+                                       for column in AgreementAcceptance.__table__.columns})
+
+            await connection.execute(text(insert), own)
+            await connection.execute(text(insert), baa)
+            self.assertTrue(await self.refused(connection, insert, **own))  # the same version twice
+            self.assertTrue(await self.refused(connection, insert, **{**baa, "user": uuid4()}))  # a second signer
+            await connection.execute(text(insert), {**own, "version": "2027-01-01"})  # a new version is a new row
+            await connection.execute(text(insert), {**baa, "dso": None, "clinic": clinic, "business": "Lagoon"})
+            for wrong in ({**baa, "title": None}, {**baa, "business": None}, {**baa, "dso": None},
+                          {**baa, "dso": uuid4(), "clinic": uuid4()}, {**own, "dso": dso},
+                          {**own, "document": "nda"}):
+                self.assertTrue(await self.refused(connection, insert, **wrong), wrong)
+
+            self.assertFalse(await self.changed(connection, "UPDATE agreement_acceptances SET version = '1999-01-01'"))
+            self.assertFalse(await self.changed(connection, "DELETE FROM agreement_acceptances"))
+            self.assertEqual((await connection.execute(text("SELECT count(*) FROM agreement_acceptances"))).scalar(), 4)
+
+            await connection.run_sync(self.alembic(self.migration.downgrade))
+            left = (await connection.execute(text(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema = :schema "
+                "AND table_name = 'agreement_acceptances'"), {"schema": self.schema})).scalar()
+            self.assertEqual(left, 0)
+            functions = (await connection.execute(text(
+                "SELECT count(*) FROM pg_proc WHERE proname = 'agreement_acceptances_are_final'"))).scalar()
+            self.assertEqual(functions, 0)
+
+    # The notices' own tests are not run again here.
+    test_it_adds_the_notices_keeps_every_alert_and_reverses = None
+    test_receipts_let_a_notice_be_about_a_dsos_wallet_and_reverse = None
+
+
 if __name__ == "__main__":
     unittest.main()

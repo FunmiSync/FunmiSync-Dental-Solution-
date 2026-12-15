@@ -46,6 +46,89 @@ def _password(value):
         raise ValueError("Password must be nonempty and at most 72 UTF-8 bytes")
 
 
+def signer_title_value(value: str) -> str:
+    """The job title of whoever signs a Business Associate Agreement ("Owner", "Practice
+    manager"): spaces tidied, 2 to 80 characters, no link or email address inside."""
+    value = " ".join(value.split())
+    if not 2 <= len(value) <= 80:
+        raise ValueError("Job title must be 2 to 80 characters")
+    if _LINK_OR_EMAIL.search(value):
+        raise ValueError("A job title can't contain a link, an email address, or < >")
+    return value
+
+
+# FumiSync's agreements (app.domain.agreements, owner 2026-12-15). The version is the one the
+# person read: an agreement in any other version is not recorded as accepted.
+class agreement_in(BaseModel):
+    """A person accepting their own Terms of Service or Privacy Policy."""
+    document: Literal["terms", "privacy"]
+    version: str = Field(max_length=20)
+
+
+class baa_signature_in(BaseModel):
+    """An admin signing the Business Associate Agreement for the DSO or standalone clinic they
+    are registering. Their name and email come from their account."""
+    version: str = Field(max_length=20)
+    signer_title: str = Field(max_length=200)
+
+    @model_validator(mode="after")
+    def valid_title(self):
+        self.signer_title = signer_title_value(self.signer_title)
+        return self
+
+
+class baa_for_business_in(baa_signature_in):
+    """An admin signing the BAA for a business they already have: a DSO, or a clinic with no DSO."""
+    business_type: Literal["dso", "clinic"]
+    business_id: UUID
+
+
+class accept_agreements_request(BaseModel):
+    """What someone accepts on the one-time agreements screen: their own documents, and the BAA
+    of each business they are an admin of that has not signed it yet."""
+    accept: List[agreement_in] = Field(default_factory=list, max_length=2)
+    baa: List[baa_for_business_in] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def something_to_accept(self):
+        if not self.accept and not self.baa:
+            raise ValueError("Nothing to accept")
+        return self
+
+
+class agreement_ref_out(BaseModel):
+    document: Literal["terms", "privacy"]
+    version: str
+
+
+class agreement_accepted_out(BaseModel):
+    document: Literal["terms", "privacy"]
+    version: str
+    accepted_at: datetime
+
+
+class my_agreements_out(BaseModel):
+    """needed: the person's own documents they have not accepted in their current version.
+    accepted: the last version of each they accepted, and when."""
+    needed: List[agreement_ref_out]
+    accepted: List[agreement_accepted_out]
+
+
+class business_baa_out(BaseModel):
+    """The Business Associate Agreement of the business a workspace belongs to: its DSO, or the
+    clinic itself when it has no DSO."""
+    business_type: Literal["dso", "clinic"]
+    business_id: UUID
+    business_name: str
+    version: str                   # the version to sign now
+    signed: bool                   # signed in that version
+    can_sign: bool                 # this person is one of the business's admins
+    signed_version: Optional[str] = None  # the last version signed, if any
+    signed_by_name: Optional[str] = None
+    signed_by_title: Optional[str] = None
+    signed_at: Optional[datetime] = None
+
+
 
 
 
@@ -133,6 +216,8 @@ class logoutresponse(BaseModel):
 class google_register_request(BaseModel):
     full_name: Optional[str] = None  # empty: the name Google gives
     credential:str
+    # The Terms of Service and Privacy Policy ticked on the sign-up form, saved with the account.
+    agreements: List[agreement_in] = Field(default_factory=list, max_length=2)
 
     @model_validator(mode="after")
     def valid_identity(self):
@@ -169,6 +254,8 @@ class signup_verify_request(BaseModel):
     email: EmailStr
     code: str
     password: str  # the one typed at sign-up: only the person who chose it finishes the sign-up
+    # The Terms of Service and Privacy Policy ticked on the sign-up form, saved with the account.
+    agreements: List[agreement_in] = Field(default_factory=list, max_length=2)
 
     @model_validator(mode="after")
     def valid_code(self):
@@ -204,6 +291,8 @@ class registerdso(BaseModel):
     shares_practice_database: bool = False
     emr_type: Optional[str] = None       # the shared database's dental system, e.g. "opendental"
     computer_name: Optional[str] = None  # the computer that sends its changes (as dental_computer_in)
+    # The Business Associate Agreement, signed by its creator for the DSO and all its clinics.
+    baa: Optional[baa_signature_in] = None
 
     @model_validator(mode="after")
     def valid_name(self):
@@ -260,6 +349,9 @@ class cliniccreate(BaseModel):
     # The computer that sends the dental system's changes (as dental_computer_in), if known now.
     # Not for a clinic of a DSO sharing one database: the DSO's computer sends them.
     computer_name: Optional[str] = None
+    # A standalone clinic's Business Associate Agreement, signed by whoever registers it. A DSO's
+    # clinic is covered by its DSO's: ignored there.
+    baa: Optional[baa_signature_in] = None
 
     @model_validator(mode="after")
     def valid_clinic(self):
@@ -337,6 +429,8 @@ class workspace_item(BaseModel):
     dso_name: Optional[str] = None
     clinic_id: Optional[UUID] = None
     clinic_name: Optional[str] = None
+    # The BAA of the business this workspace belongs to (its DSO, or a standalone clinic).
+    baa: Optional[business_baa_out] = None
 
 
 
@@ -368,6 +462,9 @@ class my_workspaces_out(BaseModel):
     workspaces: List[workspace_item]
     default_workspace: Optional[workspace_ref] = None
     full_name: str
+    email: Optional[str] = None
+    # Their own Terms of Service and Privacy Policy: what is still to accept, and what was.
+    agreements: Optional[my_agreements_out] = None
 
 
 

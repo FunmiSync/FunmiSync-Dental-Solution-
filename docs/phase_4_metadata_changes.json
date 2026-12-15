@@ -184,5 +184,14 @@
       "CREATE UNIQUE INDEX ix_payment_transactions_id ON payment_transactions (id)",
       "CREATE UNIQUE INDEX ix_payment_transactions_idempotency_key ON payment_transactions (idempotency_key)"
     ]
+  },
+  "agreement_acceptances": {
+    "ddl": "\nCREATE TABLE agreement_acceptances (\n\tdocument VARCHAR(20) NOT NULL, \n\tversion VARCHAR(20) NOT NULL, \n\tuser_id UUID NOT NULL, \n\tsigner_name VARCHAR NOT NULL, \n\tsigner_email VARCHAR NOT NULL, \n\tsigner_title VARCHAR, \n\tdso_id UUID, \n\tclinic_id UUID, \n\tbusiness_name VARCHAR, \n\tip_address VARCHAR, \n\tuser_agent VARCHAR, \n\taccepted_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_agreement_document CHECK (document IN ('terms', 'privacy', 'baa')), \n\tCONSTRAINT ck_agreement_business CHECK ((document = 'baa' AND signer_title IS NOT NULL AND business_name IS NOT NULL AND ((dso_id IS NULL) <> (clinic_id IS NULL))) OR (document <> 'baa' AND dso_id IS NULL AND clinic_id IS NULL))\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_agreement_acceptances_id ON agreement_acceptances (id)",
+      "CREATE UNIQUE INDEX uq_agreement_clinic_baa ON agreement_acceptances (clinic_id, version) WHERE document = 'baa' AND clinic_id IS NOT NULL",
+      "CREATE UNIQUE INDEX uq_agreement_dso_baa ON agreement_acceptances (dso_id, version) WHERE document = 'baa' AND dso_id IS NOT NULL",
+      "CREATE UNIQUE INDEX uq_agreement_person ON agreement_acceptances (user_id, document, version) WHERE document <> 'baa'"
+    ]
   }
 }

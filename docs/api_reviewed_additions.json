@@ -10647,5 +10647,1130 @@
         "title": "visit_outcomes_out"
       }
     }
+  },
+  "agreements": {
+    "reviewed": "2026-12-15: FumiSync's agreements (owner). Sign-up carries the Terms of Service and Privacy Policy ticked on the form; registering a DSO or a standalone clinic carries its Business Associate Agreement; /me/workspaces says what each person and business still has to accept; POST /me/agreements accepts it. Every new field is optional, so an older frontend keeps working and is asked in the app.",
+    "contract_routes": [
+      {
+        "method": "POST",
+        "options": {
+          "status_code": "status.HTTP_204_NO_CONTENT"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "accept_agreements_request"
+          },
+          {
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user",
+            "name": "current_user",
+            "type": "Users"
+          }
+        ],
+        "path": "/me/agreements"
+      }
+    ],
+    "contract_schemas": {
+      "accept_agreements_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "accept": {
+            "default": "Field(default_factory=list, max_length=2)",
+            "required": false,
+            "type": "List[agreement_in]"
+          },
+          "baa": {
+            "default": "Field(default_factory=list, max_length=20)",
+            "required": false,
+            "type": "List[baa_for_business_in]"
+          }
+        }
+      },
+      "agreement_accepted_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "accepted_at": {
+            "required": true,
+            "type": "datetime"
+          },
+          "document": {
+            "required": true,
+            "type": "Literal['terms', 'privacy']"
+          },
+          "version": {
+            "required": true,
+            "type": "str"
+          }
+        }
+      },
+      "agreement_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "document": {
+            "required": true,
+            "type": "Literal['terms', 'privacy']"
+          },
+          "version": {
+            "default": "Field(max_length=20)",
+            "required": true,
+            "type": "str"
+          }
+        }
+      },
+      "agreement_ref_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "document": {
+            "required": true,
+            "type": "Literal['terms', 'privacy']"
+          },
+          "version": {
+            "required": true,
+            "type": "str"
+          }
+        }
+      },
+      "baa_for_business_in": {
+        "bases": [
+          "baa_signature_in"
+        ],
+        "fields": {
+          "business_id": {
+            "required": true,
+            "type": "UUID"
+          },
+          "business_type": {
+            "required": true,
+            "type": "Literal['dso', 'clinic']"
+          }
+        }
+      },
+      "baa_signature_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "signer_title": {
+            "default": "Field(max_length=200)",
+            "required": true,
+            "type": "str"
+          },
+          "version": {
+            "default": "Field(max_length=20)",
+            "required": true,
+            "type": "str"
+          }
+        }
+      },
+      "business_baa_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "business_id": {
+            "required": true,
+            "type": "UUID"
+          },
+          "business_name": {
+            "required": true,
+            "type": "str"
+          },
+          "business_type": {
+            "required": true,
+            "type": "Literal['dso', 'clinic']"
+          },
+          "can_sign": {
+            "required": true,
+            "type": "bool"
+          },
+          "signed": {
+            "required": true,
+            "type": "bool"
+          },
+          "signed_at": {
+            "default": null,
+            "required": false,
+            "type": "Optional[datetime]"
+          },
+          "signed_by_name": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "signed_by_title": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "signed_version": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "version": {
+            "required": true,
+            "type": "str"
+          }
+        }
+      },
+      "cliniccreate": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "baa": {
+            "default": null,
+            "required": false,
+            "type": "Optional[baa_signature_in]"
+          },
+          "calendar_id": {
+            "required": true,
+            "type": "str"
+          },
+          "clinic_name": {
+            "required": true,
+            "type": "str"
+          },
+          "clinic_number": {
+            "required": true,
+            "type": "int"
+          },
+          "clinic_timezone": {
+            "required": true,
+            "type": "str"
+          },
+          "computer_name": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "crm_api_key": {
+            "required": true,
+            "type": "str"
+          },
+          "crm_type": {
+            "required": true,
+            "type": "str"
+          },
+          "emr_type": {
+            "required": true,
+            "type": "str"
+          },
+          "location_id": {
+            "required": true,
+            "type": "str"
+          },
+          "od_customer_key": {
+            "required": true,
+            "type": "str"
+          },
+          "od_developer_key": {
+            "required": true,
+            "type": "str"
+          },
+          "operatory_calendar_map": {
+            "default": "Field()",
+            "required": true,
+            "type": "Dict[str, List[operatorymap]]"
+          }
+        }
+      },
+      "google_register_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "agreements": {
+            "default": "Field(default_factory=list, max_length=2)",
+            "required": false,
+            "type": "List[agreement_in]"
+          },
+          "credential": {
+            "required": true,
+            "type": "str"
+          },
+          "full_name": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          }
+        }
+      },
+      "my_agreements_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "accepted": {
+            "required": true,
+            "type": "List[agreement_accepted_out]"
+          },
+          "needed": {
+            "required": true,
+            "type": "List[agreement_ref_out]"
+          }
+        }
+      },
+      "my_workspaces_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "agreements": {
+            "default": null,
+            "required": false,
+            "type": "Optional[my_agreements_out]"
+          },
+          "default_workspace": {
+            "default": null,
+            "required": false,
+            "type": "Optional[workspace_ref]"
+          },
+          "email": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "full_name": {
+            "required": true,
+            "type": "str"
+          },
+          "user_id": {
+            "required": true,
+            "type": "UUID"
+          },
+          "workspace_count": {
+            "required": true,
+            "type": "int"
+          },
+          "workspaces": {
+            "required": true,
+            "type": "List[workspace_item]"
+          }
+        }
+      },
+      "registerdso": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "baa": {
+            "default": null,
+            "required": false,
+            "type": "Optional[baa_signature_in]"
+          },
+          "computer_name": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "emr_type": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "name": {
+            "required": true,
+            "type": "str"
+          },
+          "shares_practice_database": {
+            "default": false,
+            "required": false,
+            "type": "bool"
+          }
+        }
+      },
+      "signup_verify_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "agreements": {
+            "default": "Field(default_factory=list, max_length=2)",
+            "required": false,
+            "type": "List[agreement_in]"
+          },
+          "code": {
+            "required": true,
+            "type": "str"
+          },
+          "email": {
+            "required": true,
+            "type": "EmailStr"
+          },
+          "password": {
+            "required": true,
+            "type": "str"
+          }
+        }
+      },
+      "workspace_item": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "access_source": {
+            "required": true,
+            "type": "Literal['owner', 'dso_assignment', 'clinic_assignment']"
+          },
+          "baa": {
+            "default": null,
+            "required": false,
+            "type": "Optional[business_baa_out]"
+          },
+          "clinic_id": {
+            "default": null,
+            "required": false,
+            "type": "Optional[UUID]"
+          },
+          "clinic_name": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "dso_id": {
+            "default": null,
+            "required": false,
+            "type": "Optional[UUID]"
+          },
+          "dso_name": {
+            "default": null,
+            "required": false,
+            "type": "Optional[str]"
+          },
+          "role": {
+            "required": true,
+            "type": "Literal['admin', 'manager', 'staff']"
+          },
+          "scope_type": {
+            "required": true,
+            "type": "Literal['dso', 'clinic']"
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/me/agreements": {
+        "post": {
+          "description": "The one-time agreements screen (owner, 2026-12-15): your own Terms of Service and Privacy\nPolicy, and the Business Associate Agreement of a business you are an admin of. 409: the\nversion read is no longer current; 403: not an admin of that business.",
+          "operationId": "accept_agreements_me_agreements_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/accept_agreements_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "summary": "Accept Agreements",
+          "tags": [
+            "Workspaces"
+          ]
+        }
+      },
+      "/register/verify": {
+        "post": {
+          "description": "The right code creates the account and logs the person in. The Terms of Service and Privacy\nPolicy ticked on the sign-up form are saved with it.",
+          "operationId": "verify_registration_register_verify_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/signup_verify_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "201": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/loginresponse"
+                  }
+                }
+              },
+              "description": "Successful Response"
+            },
+            "422": {
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              },
+              "description": "Validation Error"
+            }
+          },
+          "summary": "Verify Registration",
+          "tags": [
+            "Registration"
+          ]
+        }
+      }
+    },
+    "openapi_schemas": {
+      "accept_agreements_request": {
+        "description": "What someone accepts on the one-time agreements screen: their own documents, and the BAA\nof each business they are an admin of that has not signed it yet.",
+        "properties": {
+          "accept": {
+            "items": {
+              "$ref": "#/components/schemas/agreement_in"
+            },
+            "maxItems": 2,
+            "title": "Accept",
+            "type": "array"
+          },
+          "baa": {
+            "items": {
+              "$ref": "#/components/schemas/baa_for_business_in"
+            },
+            "maxItems": 20,
+            "title": "Baa",
+            "type": "array"
+          }
+        },
+        "title": "accept_agreements_request",
+        "type": "object"
+      },
+      "agreement_accepted_out": {
+        "properties": {
+          "accepted_at": {
+            "format": "date-time",
+            "title": "Accepted At",
+            "type": "string"
+          },
+          "document": {
+            "enum": [
+              "terms",
+              "privacy"
+            ],
+            "title": "Document",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document",
+          "version",
+          "accepted_at"
+        ],
+        "title": "agreement_accepted_out",
+        "type": "object"
+      },
+      "agreement_in": {
+        "description": "A person accepting their own Terms of Service or Privacy Policy.",
+        "properties": {
+          "document": {
+            "enum": [
+              "terms",
+              "privacy"
+            ],
+            "title": "Document",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 20,
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document",
+          "version"
+        ],
+        "title": "agreement_in",
+        "type": "object"
+      },
+      "agreement_ref_out": {
+        "properties": {
+          "document": {
+            "enum": [
+              "terms",
+              "privacy"
+            ],
+            "title": "Document",
+            "type": "string"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "document",
+          "version"
+        ],
+        "title": "agreement_ref_out",
+        "type": "object"
+      },
+      "baa_for_business_in": {
+        "description": "An admin signing the BAA for a business they already have: a DSO, or a clinic with no DSO.",
+        "properties": {
+          "business_id": {
+            "format": "uuid",
+            "title": "Business Id",
+            "type": "string"
+          },
+          "business_type": {
+            "enum": [
+              "dso",
+              "clinic"
+            ],
+            "title": "Business Type",
+            "type": "string"
+          },
+          "signer_title": {
+            "maxLength": 200,
+            "title": "Signer Title",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 20,
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "signer_title",
+          "business_type",
+          "business_id"
+        ],
+        "title": "baa_for_business_in",
+        "type": "object"
+      },
+      "baa_signature_in": {
+        "description": "An admin signing the Business Associate Agreement for the DSO or standalone clinic they\nare registering. Their name and email come from their account.",
+        "properties": {
+          "signer_title": {
+            "maxLength": 200,
+            "title": "Signer Title",
+            "type": "string"
+          },
+          "version": {
+            "maxLength": 20,
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version",
+          "signer_title"
+        ],
+        "title": "baa_signature_in",
+        "type": "object"
+      },
+      "business_baa_out": {
+        "description": "The Business Associate Agreement of the business a workspace belongs to: its DSO, or the\nclinic itself when it has no DSO.",
+        "properties": {
+          "business_id": {
+            "format": "uuid",
+            "title": "Business Id",
+            "type": "string"
+          },
+          "business_name": {
+            "title": "Business Name",
+            "type": "string"
+          },
+          "business_type": {
+            "enum": [
+              "dso",
+              "clinic"
+            ],
+            "title": "Business Type",
+            "type": "string"
+          },
+          "can_sign": {
+            "title": "Can Sign",
+            "type": "boolean"
+          },
+          "signed": {
+            "title": "Signed",
+            "type": "boolean"
+          },
+          "signed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signed At"
+          },
+          "signed_by_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signed By Name"
+          },
+          "signed_by_title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signed By Title"
+          },
+          "signed_version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Signed Version"
+          },
+          "version": {
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "business_type",
+          "business_id",
+          "business_name",
+          "version",
+          "signed",
+          "can_sign"
+        ],
+        "title": "business_baa_out",
+        "type": "object"
+      },
+      "cliniccreate": {
+        "properties": {
+          "baa": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/baa_signature_in"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "calendar_id": {
+            "title": "Calendar Id",
+            "type": "string"
+          },
+          "clinic_name": {
+            "title": "Clinic Name",
+            "type": "string"
+          },
+          "clinic_number": {
+            "title": "Clinic Number",
+            "type": "integer"
+          },
+          "clinic_timezone": {
+            "title": "Clinic Timezone",
+            "type": "string"
+          },
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          },
+          "crm_api_key": {
+            "title": "Crm Api Key",
+            "type": "string"
+          },
+          "crm_type": {
+            "title": "Crm Type",
+            "type": "string"
+          },
+          "emr_type": {
+            "title": "Emr Type",
+            "type": "string"
+          },
+          "location_id": {
+            "title": "Location Id",
+            "type": "string"
+          },
+          "od_customer_key": {
+            "title": "Od Customer Key",
+            "type": "string"
+          },
+          "od_developer_key": {
+            "title": "Od Developer Key",
+            "type": "string"
+          },
+          "operatory_calendar_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "title": "Operatory Calendar Map",
+            "type": "object"
+          }
+        },
+        "required": [
+          "crm_type",
+          "emr_type",
+          "clinic_name",
+          "clinic_number",
+          "clinic_timezone",
+          "od_developer_key",
+          "od_customer_key",
+          "crm_api_key",
+          "location_id",
+          "calendar_id",
+          "operatory_calendar_map"
+        ],
+        "title": "cliniccreate",
+        "type": "object"
+      },
+      "google_register_request": {
+        "properties": {
+          "agreements": {
+            "items": {
+              "$ref": "#/components/schemas/agreement_in"
+            },
+            "maxItems": 2,
+            "title": "Agreements",
+            "type": "array"
+          },
+          "credential": {
+            "title": "Credential",
+            "type": "string"
+          },
+          "full_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Full Name"
+          }
+        },
+        "required": [
+          "credential"
+        ],
+        "title": "google_register_request",
+        "type": "object"
+      },
+      "my_agreements_out": {
+        "description": "needed: the person's own documents they have not accepted in their current version.\naccepted: the last version of each they accepted, and when.",
+        "properties": {
+          "accepted": {
+            "items": {
+              "$ref": "#/components/schemas/agreement_accepted_out"
+            },
+            "title": "Accepted",
+            "type": "array"
+          },
+          "needed": {
+            "items": {
+              "$ref": "#/components/schemas/agreement_ref_out"
+            },
+            "title": "Needed",
+            "type": "array"
+          }
+        },
+        "required": [
+          "needed",
+          "accepted"
+        ],
+        "title": "my_agreements_out",
+        "type": "object"
+      },
+      "my_workspaces_out": {
+        "properties": {
+          "agreements": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/my_agreements_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "default_workspace": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/workspace_ref"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "email": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Email"
+          },
+          "full_name": {
+            "title": "Full Name",
+            "type": "string"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          },
+          "workspace_count": {
+            "title": "Workspace Count",
+            "type": "integer"
+          },
+          "workspaces": {
+            "items": {
+              "$ref": "#/components/schemas/workspace_item"
+            },
+            "title": "Workspaces",
+            "type": "array"
+          }
+        },
+        "required": [
+          "user_id",
+          "workspace_count",
+          "workspaces",
+          "full_name"
+        ],
+        "title": "my_workspaces_out",
+        "type": "object"
+      },
+      "registerdso": {
+        "properties": {
+          "baa": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/baa_signature_in"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          },
+          "emr_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Emr Type"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "shares_practice_database": {
+            "default": false,
+            "title": "Shares Practice Database",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "registerdso",
+        "type": "object"
+      },
+      "signup_verify_request": {
+        "properties": {
+          "agreements": {
+            "items": {
+              "$ref": "#/components/schemas/agreement_in"
+            },
+            "maxItems": 2,
+            "title": "Agreements",
+            "type": "array"
+          },
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "title": "Email",
+            "type": "string"
+          },
+          "password": {
+            "title": "Password",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "code",
+          "password"
+        ],
+        "title": "signup_verify_request",
+        "type": "object"
+      },
+      "workspace_item": {
+        "properties": {
+          "access_source": {
+            "enum": [
+              "owner",
+              "dso_assignment",
+              "clinic_assignment"
+            ],
+            "title": "Access Source",
+            "type": "string"
+          },
+          "baa": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/business_baa_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "dso_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Name"
+          },
+          "role": {
+            "enum": [
+              "admin",
+              "manager",
+              "staff"
+            ],
+            "title": "Role",
+            "type": "string"
+          },
+          "scope_type": {
+            "enum": [
+              "dso",
+              "clinic"
+            ],
+            "title": "Scope Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_type",
+          "role",
+          "access_source"
+        ],
+        "title": "workspace_item",
+        "type": "object"
+      }
+    }
   }
 }

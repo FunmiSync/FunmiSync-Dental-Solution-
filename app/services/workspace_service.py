@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.entities import Dso, RegisteredClinics, RoleAssignment, ScopeType, Users
 from app.schemas.api import workspace_item, workspace_ref
+from app.services import agreements
 
 
 async def build_my_workspaces(db: AsyncSession, *, user: Users) -> dict:
@@ -54,12 +55,18 @@ async def build_my_workspaces(db: AsyncSession, *, user: Users) -> dict:
         ),
     )
 
+    # What they still have to accept (owner, 2026-12-15): their own Terms of Service and Privacy
+    # Policy, and each business's Business Associate Agreement. The app asks before anything else.
+    await agreements.add_workspace_baas(db, workspaces)
+
     return {
         "user_id": user.id,
         "workspace_count": len(workspaces),
         "workspaces": workspaces,
         "default_workspace": _default_workspace(workspaces),
         "full_name": user.full_name,
+        "email": user.email,
+        "agreements": await agreements.my_agreements(db, user_id=user.id),
     }
 
 
