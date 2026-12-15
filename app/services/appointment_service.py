@@ -15,7 +15,7 @@ from dataclasses import dataclass
 import logging 
 import asyncio
 from typing import Literal
-from app.domain.appointment_status import BROKEN, CANCELLED
+from app.domain.appointment_status import BOOKED_IN_CRM, BROKEN, CANCELLED
 from app.domain.errors import CredentialsRejected, IncompleteAnswer, ProviderBusy, RequestRefused, UnexpectedAnswer
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
 from app.integrations.practice.ports import ChairBooking, NewAppointment, PracticeSystem
@@ -28,7 +28,7 @@ from app.security.encryption import hash_lookup
 from uuid import uuid5, NAMESPACE_URL
 from app.services.booking_rules import (
     ALREADY_THERE, CHANGED_THERE_LATER, COMPLETED, DATETIME_FORMAT, SEND, Slot, against_the_system, appointment_window,
-    chair_is_free, chairs_for,
+    chair_is_free, chairs_for, count_move,
 )
 from app.services.clinic_time import system_time_in_utc
 
@@ -232,7 +232,7 @@ class AppointmentService():
         start_text = start_dt.strftime(DATETIME_FORMAT)
         end_text = end_dt.strftime(DATETIME_FORMAT)
 
-        reserve = await self.book_reserve(req, start_text=start_text, end_text=end_text)
+        reserve = await self.book_reserve(req, start_text=start_text, end_text=end_text, received_at=received_at)
         if reserve and reserve.pat_id != req.pat_id:
             await self._refuse_if_maybe_booked(reserve)
             reserve.pat_id = req.pat_id  # it never reached the dental system: it simply takes the new patient
@@ -333,6 +333,7 @@ class AppointmentService():
         what we last wrote there."""
         _keep_break_reason(reserve, req)
         self._apply_status_transition(reserve, req.status)
+        count_move(reserve, start_text)
         reserve.date = req.date_str
         reserve.start_time = start_text
         reserve.end_time = end_text
@@ -569,7 +570,10 @@ class AppointmentService():
             f"contact and cancel the old one in {name}.",
             subject=f"appointment:{hash_lookup(row.event_id)}")
 
-    async def book_reserve(self, req: AppointmentRequest, start_text: str, end_text: str) -> Appointments | None:
+    async def book_reserve(self, req: AppointmentRequest, start_text: str, end_text: str, *,
+                           received_at: datetime | None = None) -> Appointments | None:
+        """The CRM appointment's row, made when it first arrives: booked in the CRM (marketing),
+        when the booking reached us (received_at; now when not given)."""
         if  not req.event_id:
             return None 
 
@@ -590,6 +594,12 @@ class AppointmentService():
         pat_id=req.pat_id,          
         AptNum=None,               
         broken_kind=req.broken_kind if req.status == BROKEN else None,
+        booked_by=BOOKED_IN_CRM,
+        booked_at=_as_utc(received_at) if received_at else self._utcnow(),
+        times_moved=0,
+        # FumiSync added the patient to the dental system for this booking: a first visit. Otherwise
+        # the dental system says, once it sends the appointment back (crm_appointment_service).
+        new_patient=True if req.new_patient else None,
          )
         
         try:

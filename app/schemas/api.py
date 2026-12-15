@@ -301,6 +301,7 @@ class AppointmentRequest(BaseModel):
     pat_Num : int 
     clinic_timezone:  str 
     broken_kind: Optional[str] = None  # why the CRM says a Broken one broke (no_show, cancelled), when it says
+    new_patient: bool = False  # FumiSync added the patient to the dental system for this booking
 
 ######  Invite Request
 class create_dso_invite_request(BaseModel):
@@ -1000,6 +1001,146 @@ class keys_saved_out(BaseModel):
 
 class webhook_secret_rotated_out(webhook_config_out):
     message: str                   # the old secret has stopped: paste this one into the CRM workflow now
+
+
+###########  DASHBOARD (the Overview; services.dashboard_service says what each number means)
+class dashboard_totals_out(BaseModel):
+    bookings: int
+    previous_bookings: int
+    booked_crm: int                # booked in the CRM: marketing
+    booked_practice: int           # booked in the dental system: the front desk
+    booked_unknown: int            # both systems had it before FumiSync
+    booked_while_closed: int       # at weekends, or before 8 AM or from 6 PM, clinic time
+    booked_while_closed_by_crm: int
+    show_rate: float | None        # percent; None: no visit to count yet
+    previous_show_rate: float | None
+    show_rate_crm: float | None
+    show_rate_practice: float | None
+    counted: int                   # the visits show_rate is worked out from (showed, no-shows, late cancels)
+    counted_crm: int               # ... show_rate_crm's
+    counted_practice: int          # ... show_rate_practice's
+    no_shows: int
+    previous_no_shows: int
+    freed_minutes: int             # no-shows and late cancels
+    refilled_minutes: int
+    lost_minutes: int
+    previous_lost_minutes: int
+
+
+class dashboard_day_out(BaseModel):
+    date: date                     # day i of the period; previous_*: day i of the period before
+    booked_crm: int
+    booked_practice: int
+    booked_unknown: int
+    previous_booked: int
+    showed: int
+    missed: int                    # no-shows and late cancels
+    previous_showed: int
+    previous_missed: int
+    no_shows: int
+    previous_no_shows: int
+    freed_minutes: int
+    refilled_minutes: int
+
+
+class visit_outcomes_out(BaseModel):
+    showed: int
+    no_show: int
+    late_cancel: int               # cancelled in the 24 hours before its time
+    cancelled: int                 # cancelled earlier, or not known when
+    not_marked: int                # still Scheduled after its time
+
+
+class dashboard_outcomes_out(BaseModel):
+    all: visit_outcomes_out
+    crm: visit_outcomes_out
+    practice: visit_outcomes_out
+
+
+class dashboard_heat_cell_out(BaseModel):
+    weekday: int                   # 0 Monday .. 6 Sunday
+    band: int                      # 0 before 10 AM, 1 10-12, 2 12-2 PM, 3 2-4 PM, 4 from 4 PM
+    visits: int
+    missed: int
+
+
+class dashboard_lead_time_out(BaseModel):
+    bucket: Literal["same_week", "1_2_weeks", "3_4_weeks", "5_plus_weeks"]
+    visits: int
+    missed: int
+
+
+class dashboard_first_visits_out(BaseModel):
+    new_patient: bool
+    booked_by: Literal["crm", "practice"]
+    visits: int
+    showed: int
+
+
+class dashboard_patterns_out(BaseModel):
+    days: int                      # always the last 90 days, whatever the range
+    visits: int
+    heatmap: List[dashboard_heat_cell_out]
+    lead_time: List[dashboard_lead_time_out]
+    first_visits: List[dashboard_first_visits_out]
+
+
+class dashboard_call_reason_out(BaseModel):
+    code: str                      # missed_often, missed_last, moved, booked_ahead, first_visit
+    text: str
+    strong: bool
+
+
+class dashboard_call_out(BaseModel):
+    appointment_id: UUID
+    start: str                     # the clinic's wall-clock time, YYYY-MM-DDTHH:MM
+    minutes: int
+    patient_name: str
+    phone: Optional[str] = None
+    booked_by: Optional[str] = None
+    reasons: List[dashboard_call_reason_out]
+
+
+class clinic_dashboard_out(BaseModel):
+    clinic_id: UUID
+    clinic_name: str
+    timezone: Optional[str] = None
+    days: int
+    start: date
+    end: date
+    data_since: Optional[date] = None  # the earliest visit FumiSync holds for the clinic
+    crm_name: str
+    practice_name: str
+    totals: dashboard_totals_out
+    daily: List[dashboard_day_out]
+    outcomes: dashboard_outcomes_out
+    patterns: dashboard_patterns_out
+    call_list: List[dashboard_call_out]  # the next 7 days, soonest first
+    updated_at: datetime               # when the oldest of its numbers were read
+    refreshing: bool = False           # a newer copy is being made: ask again in a few seconds
+
+
+class dso_dashboard_clinic_out(BaseModel):
+    clinic_id: UUID
+    clinic_name: str
+    status: Literal["active", "disabled"]
+    attention: Optional[str] = None
+    totals: dashboard_totals_out
+    daily_bookings: List[int]
+
+
+class dso_dashboard_out(BaseModel):
+    """Totals only: no patient is named anywhere in it (owner, 2026-12-15)."""
+    dso_id: UUID
+    days: int
+    start: date
+    end: date
+    totals: dashboard_totals_out
+    daily: List[dashboard_day_out]
+    patterns: dashboard_patterns_out
+    clinics: List[dso_dashboard_clinic_out]
+    updated_at: datetime               # when the oldest of its numbers were read
+    refreshing: bool = False           # a newer copy is being made: ask again in a few seconds
 
 
 # Vendor payloads live with their adapters; still importable here for older imports.

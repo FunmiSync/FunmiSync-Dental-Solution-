@@ -393,6 +393,13 @@ class OpenDentalWebhookTests(unittest.TestCase):
         self.assertEqual((change.appointment_id, change.patient_id, change.chair, change.status, change.clinic_number),
                          (700, 101, 1, SCHEDULED, 1))
         self.assertEqual((change.start, change.end), (datetime(2026, 12, 1, 9), datetime(2026, 12, 1, 9, 40)))
+        self.assertEqual((change.entered_at, change.new_patient), (None, None))  # the row does not say
+
+    def test_when_it_was_entered_and_a_first_visit_are_read_for_the_dashboard(self):
+        row = od_row(SecDateTEntry="2026-11-20 16:45:10", IsNewPatient="true")
+        change = self.events.to_change({"table": "Appointment", "row": row})
+        self.assertEqual((change.entered_at, change.new_patient), (datetime(2026, 11, 20, 16, 45, 10), True))
+        self.assertFalse(self.events.to_change({"table": "Appointment", "row": od_row(IsNewPatient="false")}).new_patient)
 
     def test_opendentals_statuses_in_the_cores_words(self):
         cases = {"Scheduled": SCHEDULED, "ASAP": SCHEDULED, "Complete": COMPLETE, "Broken": BROKEN,
@@ -607,6 +614,9 @@ class NewAppointmentTests(PracticeToCrmTestCase):
                           "calendar"))
         patient = await self.db.get(Patients, row.pat_id)
         self.assertEqual((patient.pat_num, decode_secret(patient.contact_id)), (101, "contact-1"))
+        # The dashboard: booked by the front desk, just now (the row has no entry time), not moved.
+        self.assertEqual((row.booked_by, row.times_moved, row.new_patient), ("practice", 0, None))
+        self.assertLess(now() - row.booked_at.replace(tzinfo=timezone.utc), timedelta(minutes=1))
         [event] = await self.practice_events()
         self.assertEqual(event.processing_status, "processed")
         log = await self.sync_log(event)
@@ -828,6 +838,7 @@ class LinkedAppointmentTests(PracticeToCrmTestCase):
         self.assertEqual((len(self.ghl.searches), self.od.patient_reads), (searches, reads))
         row = await self.appointment()
         self.assertEqual((row.start_time, row.end_time), ("2026-12-01 11:00:00", "2026-12-01 11:30:00"))
+        self.assertEqual(row.times_moved, 1)  # the dashboard's "moved" count
 
     async def test_our_own_change_coming_back_and_a_chair_move_never_join_the_line(self):
         await self.booked()

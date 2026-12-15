@@ -1327,6 +1327,21 @@ class StaffChangeTests(ClinicLineTestCase):
         self.assertEqual(len(self.od.creates), 1)
 
 
+
+class DashboardFactsTests(ClinicLineTestCase):
+    async def test_a_crm_booking_is_marketings_and_a_patient_fumisync_added_is_a_first_visit(self):
+        # The Overview (owner, 2026-12-15): who booked it, when it arrived, a first visit.
+        self.od.patients[500] = {"PatNum": 500, "FName": "Mary", "LName": "Bello", "Birthdate": "1990-01-01"}
+        john = await self.event("John", "Ade", "09:00", appointment="john")  # not in OpenDental: FumiSync adds him
+        mary = await self.event("Mary", "Bello", "11:00", appointment="mary")  # already a patient
+        await self.run_line()
+        rows = {row.event_id: row for row in (await self.db.scalars(select(Appointments))).all()}
+        self.assertEqual((rows["john"].booked_by, rows["john"].new_patient, rows["john"].times_moved), ("crm", True, 0))
+        self.assertEqual((rows["mary"].booked_by, rows["mary"].new_patient, rows["mary"].times_moved), ("crm", None, 0))
+        for event, row in ((john, rows["john"]), (mary, rows["mary"])):
+            self.assertEqual(row.booked_at.replace(tzinfo=None), event.received_at.replace(tzinfo=None))
+
+
 class CrmClockTests(ClinicLineTestCase):
     """The CRM writes each change's times on its location's clock, and we read them on the
     clinic's. Registration checks the two agree; the line asks again before it sends anything,

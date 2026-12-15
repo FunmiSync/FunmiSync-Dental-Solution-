@@ -727,7 +727,8 @@ class TeamEmailTests(AccountEmailTestCase):
         await self.db.commit()
         timezone_check = patch.object(GhlCrm, "account_timezone", AsyncMock(return_value="America/New_York"))
         cache = patch.object(registration, "invalidate_dso_clinic_list_cache", AsyncMock())
-        for active in (timezone_check, cache):
+        overview = patch.object(registration, "invalidate_dashboards", AsyncMock())
+        for active in (timezone_check, cache, overview):
             active.start()
             self.addCleanup(active.stop)
 

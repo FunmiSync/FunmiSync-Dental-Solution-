@@ -67,7 +67,8 @@ class SettingsTestCase(ClinicTeamTestCase):
         self.calendar_owner = AsyncMock(side_effect=lambda **asked: asked["account_ref"])
         self.wake = AsyncMock()
         self.caches = {name: AsyncMock() for name in (
-            "invalidate_dso_clinic_list_cache", "invalidate_hot_sync_log_cache", "invalidate_billing_scope")}
+            "invalidate_dso_clinic_list_cache", "invalidate_hot_sync_log_cache", "invalidate_billing_scope",
+            "invalidate_dashboards")}
         practice = MagicMock(side_effect=lambda clinic, keys=None: MagicMock(check_keys=self.check_keys))
         for active in (patch.object(clinic_settings, "practice_system_for", practice),
                        patch.object(GhlCrm, "account_timezone", self.crm_timezone),
@@ -517,6 +518,8 @@ class NameAndTimezoneTests(SettingsTestCase):
         self.assertEqual(await self.log(), [("kemi", "Renamed the clinic from Harbour to Harbour Point", "success")])
         self.caches["invalidate_hot_sync_log_cache"].assert_awaited_once_with(dso_id=self.dso.id, clinic_id=self.harbour.id)
         self.caches["invalidate_billing_scope"].assert_awaited_once_with(clinic_id=self.harbour.id, dso_id=self.dso.id)
+        # Its Overview and its DSO's show the name: both are built again.
+        self.caches["invalidate_dashboards"].assert_awaited_once_with(clinic_id=self.harbour.id, dso_id=self.dso.id)
 
     async def test_a_stand_alone_owner_cannot_give_two_clinics_one_name(self):
         await self.clinic("Cove", owner=self.femi)

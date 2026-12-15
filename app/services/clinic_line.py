@@ -461,7 +461,8 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
     )
     appointments = AppointmentService(db=db, practice=practice, clinic=clinic)
     await appointments.refuse_patient_change(change.appointment_ref, change.contact_ref)  # before any lookup
-    resolved = await PatientService(db, practice, clinic.id).resolve_patnum(pat=patient, contact_id=change.contact_ref)
+    patients = PatientService(db, practice, clinic.id)
+    resolved = await patients.resolve_patnum(pat=patient, contact_id=change.contact_ref)
     if resolved is None:
         raise ValueError("The contact could not be matched to a patient")
     pat_id, pat_num = resolved
@@ -471,6 +472,7 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
         calendar_id=change.calendar_ref, event_id=change.appointment_ref, contact_id=change.contact_ref,
         pop_up=change.popup, commslog=change.comm_log, Note=change.note,
         pat_Num=pat_num, clinic_timezone=clinic.clinic_timezone, pat_id=pat_id, broken_kind=change.broken_kind,
+        new_patient=patients.added_patient,
     )
     booking = await appointments.book(request, sync_log_service=logs, sync_log=sync_log, received_at=event.received_at)
     if booking is None:

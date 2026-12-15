@@ -99,6 +99,9 @@ class ApiContractTests(unittest.TestCase):
         link = additions["top_up_cancel_link"]  # reviewed 2026-12-12: the cancel page cancels with its link's key
         expected["routes"].extend(link["contract_routes"])
         expected["schemas"].update(link["contract_schemas"])
+        dashboard = additions["dashboard"]  # reviewed 2026-12-15: the Overview's numbers, a clinic's and a DSO's
+        expected["routes"].extend(dashboard["contract_routes"])
+        expected["schemas"].update(dashboard["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

@@ -87,6 +87,10 @@ class PracticeChange:
     clinic_number: int | None = None  # the system's clinic, when one database holds several
     changed_at: datetime | None = None
     deleted: bool = False
+    # For the dashboard: when the appointment was entered in the system (its own clock, like
+    # changed_at), and whether the system marks it as the patient's first visit. None: not said.
+    entered_at: datetime | None = None
+    new_patient: bool | None = None
 
 
 @runtime_checkable
