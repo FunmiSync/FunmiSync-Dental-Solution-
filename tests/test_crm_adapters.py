@@ -113,7 +113,7 @@ class WebhookRouteTests(unittest.TestCase):
                                       webhook_auth_failure_count=0, last_webhook_auth_failed_at=None)
         self.db.scalar.return_value = self.clinic
         app.dependency_overrides[get_db] = lambda: self.db
-        patcher = patch("app.infrastructure.middleware.async_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
+        patcher = patch("app.infrastructure.middleware.ops_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
         patcher.start()
         self.addCleanup(patcher.stop)
         self.addCleanup(app.dependency_overrides.clear)

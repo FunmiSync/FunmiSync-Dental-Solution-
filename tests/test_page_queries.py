@@ -131,7 +131,7 @@ class BillingAndTeamPagesTests(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
         self.redis = FakeRedis()
-        patcher = patch.object(versioned, "async_redis", self.redis)
+        patcher = patch.object(versioned, "cache_redis", self.redis)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -222,7 +222,7 @@ class BillingAndTeamPagesTests(unittest.IsolatedAsyncioTestCase):
 class VersionedCacheTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.redis = FakeRedis()
-        patcher = patch.object(versioned, "async_redis", self.redis)
+        patcher = patch.object(versioned, "cache_redis", self.redis)
         patcher.start()
         self.addCleanup(patcher.stop)
 

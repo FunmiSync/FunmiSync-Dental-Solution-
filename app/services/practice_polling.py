@@ -42,7 +42,7 @@ from app.domain.appointment_status import BROKEN
 from app.domain.dental_systems import INSTALLED_SYSTEMS
 from app.domain.errors import CredentialsRejected, IncompleteAnswer, NotFound, ProviderBusy, UnexpectedAnswer
 from app.infrastructure.cache.resilience import optional_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import ops_redis
 from app.integrations.crm.registry import crm_name
 from app.integrations.practice.nexhealth.adapter import NexHealthPractice, as_event, day_window, read_visit
 from app.integrations.practice.nexhealth.events import deleted_event
@@ -174,7 +174,7 @@ async def _save(db, clinic_id: UUID, outcome: Outcome, *, at: datetime, read_fro
 @optional_cache
 async def _whole_read_due(clinic_id: UUID) -> bool | None:
     """True once an hour per clinic, whichever process asks: the first to ask in the hour."""
-    return bool(await async_redis.set(f"installed:whole-read:{clinic_id}", "1", nx=True, ex=WHOLE_READ_EVERY))
+    return bool(await ops_redis.set(f"installed:whole-read:{clinic_id}", "1", nx=True, ex=WHOLE_READ_EVERY))
 
 
 async def _look_whole(db, clinic: RegisteredClinics, system: NexHealthPractice) -> list[dict]:

@@ -17,7 +17,12 @@ class Settings(BaseSettings):
     encryption_key: str = Field(...)
     hash_key: str | None = Field(default=None)
     invite_ttl_hours: int = Field(...)
+    # Two Redis servers (app/infrastructure/queue.py). REDIS_URL: the work that must not be lost
+    # (job queues, pacing, rate limits, sign-in attempts); its server evicts nothing. REDIS_CACHE_URL:
+    # what can be built again (page caches, live screen updates); its server evicts the entries
+    # that have a lifetime when full (volatile-lru). Empty: both are the server at REDIS_URL.
     redis_url: str = Field(...)
+    redis_cache_url: str = Field(default="")
     backend_base_url: str = Field(...)
     google_client_id: str = Field(...)
     toroforge_network: str = Field(...)

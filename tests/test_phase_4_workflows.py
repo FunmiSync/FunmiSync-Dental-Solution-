@@ -281,7 +281,8 @@ class ReadinessAndStreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_readiness_reports_dependency_outage_as_503(self):
         from app.controllers.health import readiness
         with patch("app.controllers.health.ping_db",return_value=(False,"failure")), \
-             patch("app.controllers.health.async_redis",SimpleNamespace(ping=AsyncMock(return_value=True))):
+             patch("app.controllers.health.ops_redis",SimpleNamespace(ping=AsyncMock(return_value=True))), \
+             patch("app.controllers.health.cache_redis",SimpleNamespace(ping=AsyncMock(return_value=True))):
             response=await readiness()
         self.assertEqual(response.status_code,503);self.assertFalse(json.loads(response.body)["database"])
 
@@ -300,7 +301,7 @@ class ReadinessAndStreamTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(stream_access,"AsyncSessionLocal",return_value=session), \
              patch.object(stream_access,"get_current_user",return_value=SimpleNamespace(id=uuid4())), \
              patch.object(stream_access,"require_clinic_access",side_effect=[None,HTTPException(403)]) as access, \
-             patch.object(streaming,"async_redis",SimpleNamespace(pubsub=lambda:pubsub)):
+             patch.object(streaming,"cache_redis",SimpleNamespace(pubsub=lambda:pubsub)):
             response=await module.stream_clinic_sync_logs_events(uuid4(),request)
             body="".join([part async for part in response.body_iterator])
         self.assertIn("access_revoked",body);self.assertNotIn("private event",body)
@@ -313,7 +314,7 @@ class ReadinessAndStreamTests(unittest.IsolatedAsyncioTestCase):
         from app.controllers.sync_logs import streaming
         request=SimpleNamespace(headers={},cookies={},url=SimpleNamespace(path="/dsos/x/sync-logs/stream"))
         pubsub=MagicMock()
-        with patch.object(streaming,"async_redis",SimpleNamespace(pubsub=lambda:pubsub)), \
+        with patch.object(streaming,"cache_redis",SimpleNamespace(pubsub=lambda:pubsub)), \
              self.assertRaises(HTTPException) as caught:
             await module.stream_dso_sync_logs_page(uuid4(),request)
         self.assertEqual(caught.exception.status_code,401)
@@ -329,7 +330,7 @@ class ReadinessAndStreamTests(unittest.IsolatedAsyncioTestCase):
         db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
             first=lambda: SimpleNamespace(id=clinic_id, dso_id=dso_id))))
         redis = SimpleNamespace(publish=AsyncMock())
-        with patch.object(sync_log_events, "async_redis", redis), \
+        with patch.object(sync_log_events, "cache_redis", redis), \
              patch.object(sync_log_events, "invalidate_hot_sync_log_cache", AsyncMock()):
             await sync_log_events.publish_sync_log_changed(db, clinic_id=clinic_id, sync_log_id=log_id)
 
@@ -343,7 +344,7 @@ class ReadinessAndStreamTests(unittest.IsolatedAsyncioTestCase):
         request = SimpleNamespace(is_disconnected=AsyncMock(side_effect=[False, True]))
         pubsub = SimpleNamespace(subscribe=AsyncMock(), unsubscribe=AsyncMock(), aclose=AsyncMock(),
                                  get_message=AsyncMock(return_value={"type": "message", "data": published}))
-        with patch.object(streaming, "async_redis", SimpleNamespace(pubsub=lambda: pubsub)), \
+        with patch.object(streaming, "cache_redis", SimpleNamespace(pubsub=lambda: pubsub)), \
              patch.object(streaming, "THROTTLE_SECONDS", 0):
             frames = [frame async for frame in streaming._sync_log_events(request, channel="c", revalidate=AsyncMock())]
         [update] = [frame for frame in frames if frame.startswith("event: sync_logs_changed")]

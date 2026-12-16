@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import Request, Response, status
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import ops_redis
 from app.security.oauth2 import decode_token
 from app.infrastructure.rate_counter import increment_window
 
@@ -31,10 +31,10 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         identifier = await self._identifier(request)
         key = f"rl:{identifier}"
         try: 
-            current_count = await increment_window(async_redis, key, RATE_LIMIT_WINDOW_SECONDS)
+            current_count = await increment_window(ops_redis, key, RATE_LIMIT_WINDOW_SECONDS)
 
             if current_count > RATE_LIMIT_MAX_REQUESTS:
-                ttl = await async_redis.ttl(key)
+                ttl = await ops_redis.ttl(key)
                 retry_after = ttl if ttl and ttl >  0 else RATE_LIMIT_WINDOW_SECONDS   #type: ignore[arg-type]
                 log.warning("Rate limit hit for %s: retry_after=%s method=%s path=%s",
                             identifier, retry_after, request.method, request.url.path)

@@ -19,7 +19,7 @@ from app.infrastructure.database import worker_session
 from app.infrastructure.providers.toroforge.client import ToroForgeClient
 from app.infrastructure.providers.toroforge.config import get_toroforge_config
 from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import disconnect_app_redis, ops_redis
 from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, practice_polling, \
     practice_writes, quarantine, signup
 from app.services import reconciliation_service as reconciliation
@@ -96,7 +96,7 @@ async def _check_project_wallet() -> None:
     (billing.project_wallet)? A shortfall is an error for our team. Done only when ToroForge
     answered: if it did not, the next sweep asks again. Its trouble never stops the sweep."""
     try:
-        if await async_redis.exists(PROJECT_WALLET_CHECKED):
+        if await ops_redis.exists(PROJECT_WALLET_CHECKED):
             return
         client = ToroForgeClient(config=get_toroforge_config(), breaker=ToroForgeClient.toroforge_breaker)
         try:
@@ -104,7 +104,7 @@ async def _check_project_wallet() -> None:
                 found = await project_wallet.compare(db, ToroForgePaymentClient(client))
         finally:
             await client.aclose()
-        await async_redis.set(PROJECT_WALLET_CHECKED, "1", ex=DAY)
+        await ops_redis.set(PROJECT_WALLET_CHECKED, "1", ex=DAY)
     except Exception as exc:
         # Only the kind: ToroForge's refusals can repeat the address back.
         logger.warning("Could not compare the project wallet with the balances (%s); the next sweep tries again",
@@ -261,7 +261,7 @@ async def _run_job(work):
         # outside systems' client, Redis) so a worker that runs several jobs in one process
         # never reuses a dead socket.
         await http_client.close_shared_client()
-        await async_redis.connection_pool.disconnect()
+        await disconnect_app_redis()
 
 
 async def work_through_clinic(clinic_id: UUID, *, batch_size: int = clinic_line.BATCH_SIZE) -> dict:

@@ -30,7 +30,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from uuid import uuid4
 
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import ops_redis
 
 logger = logging.getLogger(__name__)
 
@@ -193,7 +193,7 @@ class Turns:
 
     def __init__(self, name: str, redis=None):
         self.name = name
-        self.redis = redis if redis is not None else async_redis
+        self.redis = redis if redis is not None else ops_redis
         self.turn, self.line, self.seen = (f"pace:{name}:turn", f"pace:{name}:line", f"pace:{name}:seen")
         self.local: LocalTurns | None = None
 

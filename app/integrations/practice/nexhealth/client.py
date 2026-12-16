@@ -38,7 +38,7 @@ from app.domain.operations import RequestNotSent
 from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
 from app.infrastructure.circuit_breaker import CircuitBreaker
 from app.infrastructure.http_client import ProviderErrors, call_provider
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import cache_redis
 from app.security.encryption import fingerprint_value
 
 logger = logging.getLogger(__name__)
@@ -114,18 +114,18 @@ def _token_key(api_key: str) -> str:
 
 @optional_cache
 async def _kept_token(name: str) -> dict | None:
-    return decode_cached_text(await async_redis.get(name))
+    return decode_cached_text(await cache_redis.get(name))
 
 
 @optional_cache
 async def _keep_token(name: str, token: str, until: float) -> None:
-    await async_redis.set(name, encode_cache_payload({"token": token, "until": until}),
+    await cache_redis.set(name, encode_cache_payload({"token": token, "until": until}),
                           ex=max(1, int(until - time.time())))
 
 
 @optional_cache
 async def _forget_kept_token(name: str) -> None:
-    await async_redis.delete(name)
+    await cache_redis.delete(name)
 
 
 async def _token(system: str, *, fresh: bool = False) -> str:

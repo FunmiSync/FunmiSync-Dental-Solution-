@@ -530,7 +530,7 @@ class SharedWebhookTests(SharedTestCase):
         self.addCleanup(app.dependency_overrides.clear)
         request = httpx.Request("POST", f"http://test/webhook/practice/{emr}/dso/{dso_id or self.dso.id}{path_end}",
                                 json=rows, headers={"Authorization": key, "Event-Type": f"WatchTable: {table}"})
-        with patch("app.infrastructure.middleware.async_redis", type("R", (), {"eval": AsyncMock(return_value=1)})()):
+        with patch("app.infrastructure.middleware.ops_redis", type("R", (), {"eval": AsyncMock(return_value=1)})()):
             response = await httpx.ASGITransport(app=app).handle_async_request(request)
             await response.aread()
             return response

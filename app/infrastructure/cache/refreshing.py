@@ -44,7 +44,7 @@ from uuid import uuid4
 
 from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
 from app.infrastructure.cache.versioned import RELEASE_IF_OURS, version_of
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import cache_redis
 
 logger = logging.getLogger(__name__)
 
@@ -258,7 +258,7 @@ async def write_copy(entry: str, value: dict, *, built: float, fresh_seconds: fl
 
 @optional_cache
 async def read_copy(entry: str) -> dict | None:
-    record = decode_cached_text(await async_redis.get(entry))
+    record = decode_cached_text(await cache_redis.get(entry))
     if not isinstance(record, dict) or not {"built", "fresh_until", "keep_until", "value"} <= record.keys():
         return None
     return record
@@ -268,7 +268,7 @@ async def read_copy(entry: str) -> dict | None:
 async def _write(entry: str, record: dict) -> None:
     keep = max(1, math.ceil(record["keep_until"] - _clock()))
     payload = await asyncio.to_thread(encode_cache_payload, record)  # a group's year: large to encrypt
-    await async_redis.set(entry, payload, ex=keep)
+    await cache_redis.set(entry, payload, ex=keep)
 
 
 def _ms(seconds: float) -> int:
@@ -277,7 +277,7 @@ def _ms(seconds: float) -> int:
 
 @optional_cache
 async def _claim(lock: str, token: str) -> bool:
-    return bool(await async_redis.set(lock, token, nx=True, px=_ms(LOCK_SECONDS)))
+    return bool(await cache_redis.set(lock, token, nx=True, px=_ms(LOCK_SECONDS)))
 
 
 # Renew the lock only if it still holds our token, as one step on the Redis server.
@@ -291,27 +291,27 @@ return 0
 
 @optional_cache
 async def _extend(lock: str, token: str) -> bool:
-    return bool(await async_redis.eval(EXTEND_IF_OURS, 1, lock, token, _ms(LOCK_SECONDS)))
+    return bool(await cache_redis.eval(EXTEND_IF_OURS, 1, lock, token, _ms(LOCK_SECONDS)))
 
 
 @optional_cache
 async def _release(lock: str, token: str) -> None:
-    await async_redis.eval(RELEASE_IF_OURS, 1, lock, token)
+    await cache_redis.eval(RELEASE_IF_OURS, 1, lock, token)
 
 
 @optional_cache
 async def _held(lock: str) -> bool:
-    return bool(await async_redis.exists(lock))
+    return bool(await cache_redis.exists(lock))
 
 
 @optional_cache
 async def _rest(entry: str) -> None:
-    await async_redis.set(f"{entry}:resting", "1", px=_ms(REST_AFTER_FAILURE))
+    await cache_redis.set(f"{entry}:resting", "1", px=_ms(REST_AFTER_FAILURE))
 
 
 @optional_cache
 async def _resting(entry: str) -> bool:
-    return bool(await async_redis.exists(f"{entry}:resting"))
+    return bool(await cache_redis.exists(f"{entry}:resting"))
 
 
 # --------------------------------------------------------------------------- Redis down

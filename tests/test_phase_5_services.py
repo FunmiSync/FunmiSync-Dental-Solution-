@@ -708,7 +708,7 @@ class AppClientTestCase(unittest.TestCase):
         self.app, self.db = app, fake_async_session()
         app.dependency_overrides[get_db] = lambda: self.db
         app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=uuid4(), email="new@example.com")
-        self.rate_limit = patch("app.infrastructure.middleware.async_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
+        self.rate_limit = patch("app.infrastructure.middleware.ops_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
         self.rate_limit.start()
         self.client = TestClient(app)
 
@@ -730,7 +730,7 @@ class HttpTranslationTests(AppClientTestCase):
     def test_failed_login_is_401_with_detail(self):
         self.db.scalar.return_value = None
         redis = SimpleNamespace(get=AsyncMock(return_value=None), eval=AsyncMock(return_value=1))
-        with patch("app.services.auth.login_attempts.async_redis", redis):
+        with patch("app.services.auth.login_attempts.ops_redis", redis):
             response = self.client.post("/login", json={"email": "nobody@example.com", "password": "wrong-password"})
         self.assertEqual(response.status_code, 401)
         self.assertEqual(response.json(), {"detail": "Invalid Email or Password "})
