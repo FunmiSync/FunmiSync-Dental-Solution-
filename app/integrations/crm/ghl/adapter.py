@@ -49,6 +49,23 @@ class GhlCrm:
         location = calendar.get("locationId") if isinstance(calendar, dict) else None
         return location.strip() if isinstance(location, str) and location.strip() else None
 
+    async def calendars(self, *, api_key: str, account_ref: str) -> list[tuple[str, str]] | None:
+        # GET /calendars/?locationId= answers {"calendars": [{"id", "name", "isActive", ...}]}.
+        # A calendar switched off in GoHighLevel books nothing, so it is not offered.
+        reply = await GHL(api_key, account_ref, None).get_calendars()
+        rows = reply.get("calendars") if isinstance(reply, dict) else None
+        if not isinstance(rows, list):
+            return None
+        found = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("isActive") is False:
+                continue
+            calendar_id, name = row.get("id"), row.get("name")
+            if isinstance(calendar_id, str) and calendar_id.strip():
+                found.append((calendar_id.strip(), name.strip() if isinstance(name, str) and name.strip()
+                              else calendar_id.strip()))
+        return sorted(found, key=lambda item: item[1].lower())
+
     async def account_timezone(self, *, api_key: str, account_ref: str) -> str | None:
         # GET /locations/{id} answers {"location": {..., "timezone": "America/Chicago"}}.
         # Older locations may carry legacy names such as "US/Central"; the core compares

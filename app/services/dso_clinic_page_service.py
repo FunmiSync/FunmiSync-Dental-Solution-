@@ -221,6 +221,8 @@ async def _synced_today(db: AsyncSession, clinics) -> dict[UUID, int]:
     rows = (await db.execute(
         select(AppointmentSyncLog.clinic_id, func.count())
         .where(AppointmentSyncLog.sync_status == SyncStatus.PROCESSED,
+               # Not a write the dental system has yet to make (practice_writes): Pending, not synced.
+               or_(AppointmentSyncLog.write_state.is_(None), AppointmentSyncLog.write_state != "pending"),
                on_local_days(AppointmentSyncLog.clinic_id, AppointmentSyncLog.started_at,
                              [(clinic.id, clinic.clinic_timezone) for clinic in clinics], None, None))
         .group_by(AppointmentSyncLog.clinic_id))).all()

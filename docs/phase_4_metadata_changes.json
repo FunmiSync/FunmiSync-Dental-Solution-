@@ -59,7 +59,7 @@
     ]
   },
   "appointments": {
-    "ddl": "\nCREATE TABLE appointments (\n\t\"AptNum\" INTEGER, \n\tevent_id VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tprevious_status VARCHAR, \n\tstatus_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tstart_time VARCHAR NOT NULL, \n\tend_time VARCHAR NOT NULL, \n\tdate VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\tcommslog_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tpopups_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tlast_event_received_at TIMESTAMP WITH TIME ZONE, \n\tnote_hash VARCHAR, \n\tbroken_kind VARCHAR, \n\tbooked_by VARCHAR, \n\tbooked_at TIMESTAMP WITH TIME ZONE, \n\ttimes_moved INTEGER DEFAULT '0' NOT NULL, \n\tnew_patient BOOLEAN, \n\tclinic_id UUID NOT NULL, \n\tpat_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT \"uq_clinic_AptNum\" UNIQUE (clinic_id, \"AptNum\"), \n\tCONSTRAINT uq_clinic_eventid UNIQUE (clinic_id, event_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(pat_id) REFERENCES patients (id) ON DELETE CASCADE\n)\n\n",
+    "ddl": "\nCREATE TABLE appointments (\n\t\"AptNum\" BIGINT, \n\tevent_id VARCHAR NOT NULL, \n\tstatus VARCHAR NOT NULL, \n\tprevious_status VARCHAR, \n\tstatus_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tstart_time VARCHAR NOT NULL, \n\tend_time VARCHAR NOT NULL, \n\tdate VARCHAR NOT NULL, \n\tcalendar_id VARCHAR NOT NULL, \n\tcommslog_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tpopups_done BOOLEAN DEFAULT 'false' NOT NULL, \n\tlast_event_received_at TIMESTAMP WITH TIME ZONE, \n\tnote_hash VARCHAR, \n\tbroken_kind VARCHAR, \n\tbooked_by VARCHAR, \n\tbooked_at TIMESTAMP WITH TIME ZONE, \n\ttimes_moved INTEGER DEFAULT '0' NOT NULL, \n\tnew_patient BOOLEAN, \n\tclinic_id UUID NOT NULL, \n\tpat_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT \"uq_clinic_AptNum\" UNIQUE (clinic_id, \"AptNum\"), \n\tCONSTRAINT uq_clinic_eventid UNIQUE (clinic_id, event_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(pat_id) REFERENCES patients (id) ON DELETE CASCADE\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_appointments_clinic_booked_at ON appointments (clinic_id, booked_at)",
       "CREATE INDEX ix_appointments_clinic_date ON appointments (clinic_id, date)",
@@ -98,7 +98,7 @@
     ]
   },
   "clinic_integrations": {
-    "ddl": "\nCREATE TABLE clinic_integrations (\n\tclinic_id UUID NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tprovider VARCHAR NOT NULL, \n\tcredentials JSON NOT NULL, \n\taccount_ref VARCHAR, \n\twebhook_secret VARCHAR, \n\tkeys_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tkeys_changed_by UUID, \n\tsecret_changed_at TIMESTAMP WITH TIME ZONE, \n\tsecret_changed_by UUID, \n\tcomputer_name VARCHAR, \n\tfirst_load_done_at TIMESTAMP WITH TIME ZONE, \n\tchanges_connected_at TIMESTAMP WITH TIME ZONE, \n\tchanges_problem VARCHAR, \n\tchanges_check_at TIMESTAMP WITH TIME ZONE, \n\tlast_change_at TIMESTAMP WITH TIME ZONE, \n\tchanges_owed_from TIMESTAMP WITH TIME ZONE, \n\tchanges_resend_from TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_integration_kind UNIQUE (clinic_id, kind), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(keys_changed_by) REFERENCES users (id) ON DELETE SET NULL, \n\tFOREIGN KEY(secret_changed_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE clinic_integrations (\n\tclinic_id UUID NOT NULL, \n\tkind VARCHAR NOT NULL, \n\tprovider VARCHAR NOT NULL, \n\tcredentials JSON NOT NULL, \n\taccount_ref VARCHAR, \n\twebhook_secret VARCHAR, \n\tkeys_changed_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tkeys_changed_by UUID, \n\tsecret_changed_at TIMESTAMP WITH TIME ZONE, \n\tsecret_changed_by UUID, \n\tcomputer_name VARCHAR, \n\tfirst_load_done_at TIMESTAMP WITH TIME ZONE, \n\tchanges_connected_at TIMESTAMP WITH TIME ZONE, \n\tchanges_problem VARCHAR, \n\tchanges_check_at TIMESTAMP WITH TIME ZONE, \n\tlast_change_at TIMESTAMP WITH TIME ZONE, \n\tchanges_owed_from TIMESTAMP WITH TIME ZONE, \n\tchanges_resend_from TIMESTAMP WITH TIME ZONE, \n\tdentists JSON, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_integration_kind UNIQUE (clinic_id, kind), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(keys_changed_by) REFERENCES users (id) ON DELETE SET NULL, \n\tFOREIGN KEY(secret_changed_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE UNIQUE INDEX ix_clinic_integrations_id ON clinic_integrations (id)"
     ]
@@ -192,6 +192,40 @@
       "CREATE UNIQUE INDEX uq_agreement_clinic_baa ON agreement_acceptances (clinic_id, version) WHERE document = 'baa' AND clinic_id IS NOT NULL",
       "CREATE UNIQUE INDEX uq_agreement_dso_baa ON agreement_acceptances (dso_id, version) WHERE document = 'baa' AND dso_id IS NOT NULL",
       "CREATE UNIQUE INDEX uq_agreement_person ON agreement_acceptances (user_id, document, version) WHERE document <> 'baa'"
+    ]
+  },
+  "patients": {
+    "ddl": "\nCREATE TABLE patients (\n\t\"FName\" VARCHAR, \n\t\"LName\" VARCHAR, \n\t\"Gender\" VARCHAR NOT NULL, \n\tphone VARCHAR NOT NULL, \n\temail VARCHAR, \n\tpat_num BIGINT, \n\tcontact_id VARCHAR NOT NULL, \n\tcontact_id_hash VARCHAR, \n\tclinic_id UUID NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_patnum UNIQUE (clinic_id, pat_num), \n\tCONSTRAINT uq_clinic_contactid_hash UNIQUE (clinic_id, contact_id_hash), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_patients_contact_id_hash ON patients (contact_id_hash)",
+      "CREATE UNIQUE INDEX ix_patients_id ON patients (id)"
+    ]
+  },
+  "appointment_sync_logs": {
+    "ddl": "\nCREATE TABLE appointment_sync_logs (\n\tclinic_id UUID NOT NULL, \n\tpat_id UUID, \n\tappointment_id UUID, \n\tinbound_event_id UUID, \n\tdirection sync_direction_enum NOT NULL, \n\tappointment_status VARCHAR NOT NULL, \n\tsync_status sync_status_enum DEFAULT 'QUEUED' NOT NULL, \n\tchange_key VARCHAR NOT NULL, \n\tevent_id VARCHAR, \n\tcontact_id VARCHAR, \n\tapt_num BIGINT, \n\tpatient_name VARCHAR, \n\tpatient_name_search VARCHAR, \n\treason VARCHAR, \n\tattempt_count INTEGER DEFAULT '0' NOT NULL, \n\toperation VARCHAR, \n\tpayload TEXT, \n\tfailure_source sync_failure_source_enum DEFAULT 'NONE' NOT NULL, \n\tcounts_toward_usage BOOLEAN DEFAULT 'false' NOT NULL, \n\tis_billable BOOLEAN DEFAULT 'false' NOT NULL, \n\tbilling_processed_at TIMESTAMP WITH TIME ZONE, \n\tstarted_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tcompleted_at TIMESTAMP WITH TIME ZONE, \n\twrite_state VARCHAR(10), \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_appointment_sync_logs_change_key UNIQUE (change_key), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(pat_id) REFERENCES patients (id) ON DELETE CASCADE, \n\tFOREIGN KEY(appointment_id) REFERENCES appointments (id) ON DELETE SET NULL, \n\tFOREIGN KEY(inbound_event_id) REFERENCES inbound_events (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_appointment_sync_logs_counts_toward_usage ON appointment_sync_logs (counts_toward_usage)",
+      "CREATE INDEX ix_appointment_sync_logs_failure_source ON appointment_sync_logs (failure_source)",
+      "CREATE INDEX ix_appointment_sync_logs_is_billable ON appointment_sync_logs (is_billable)",
+      "CREATE INDEX ix_appointment_sync_logs_patient_name_search ON appointment_sync_logs (patient_name_search)",
+      "CREATE INDEX ix_sync_logs_clinic_started_id ON appointment_sync_logs (clinic_id, started_at, id)",
+      "CREATE INDEX ix_sync_logs_clinic_status_started_at ON appointment_sync_logs (clinic_id, sync_status, started_at, id)",
+      "CREATE INDEX ix_sync_logs_started_id ON appointment_sync_logs (started_at, id)",
+      "CREATE UNIQUE INDEX ix_appointment_sync_logs_id ON appointment_sync_logs (id)"
+    ]
+  },
+  "practice_installs": {
+    "ddl": "\nCREATE TABLE practice_installs (\n\tclinic_id UUID NOT NULL, \n\tinstaller VARCHAR(20) NOT NULL, \n\tit_name VARCHAR, \n\tit_email VARCHAR, \n\tit_phone VARCHAR, \n\tinstall_key VARCHAR, \n\tkey_saved_at TIMESTAMP WITH TIME ZONE, \n\tkey_emailed_at TIMESTAMP WITH TIME ZONE, \n\tsession_asked_at TIMESTAMP WITH TIME ZONE, \n\tsession_at TIMESTAMP WITH TIME ZONE, \n\tlinked_at TIMESTAMP WITH TIME ZONE, \n\tsubdomain VARCHAR(100), \n\tlocation_id BIGINT, \n\tsubscribed_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_practice_install_installer CHECK (installer IN ('clinic_it', 'fumisync')), \n\tCONSTRAINT uq_practice_install_location UNIQUE (subdomain, location_id), \n\tUNIQUE (clinic_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_practice_installs_id ON practice_installs (id)"
+    ]
+  },
+  "practice_writes": {
+    "ddl": "\nCREATE TABLE practice_writes (\n\tclinic_id UUID NOT NULL, \n\tsync_log_id UUID, \n\tappointment_id UUID, \n\tkind VARCHAR(10) NOT NULL, \n\tapt_num BIGINT NOT NULL, \n\tsent JSON NOT NULL, \n\tstarts_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tsent_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tstate VARCHAR(10) NOT NULL, \n\tresends INTEGER DEFAULT '0' NOT NULL, \n\treplaced BIGINT, \n\tanswer VARCHAR(60), \n\tsettled_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_practice_write_kind CHECK (kind IN ('create', 'change')), \n\tCONSTRAINT ck_practice_write_state CHECK (state IN ('pending', 'resend', 'written', 'failed')), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(sync_log_id) REFERENCES appointment_sync_logs (id) ON DELETE SET NULL, \n\tFOREIGN KEY(appointment_id) REFERENCES appointments (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_practice_writes_clinic_apt ON practice_writes (clinic_id, apt_num)",
+      "CREATE INDEX ix_practice_writes_open ON practice_writes (state, sent_at) WHERE state IN ('pending', 'resend')",
+      "CREATE UNIQUE INDEX ix_practice_writes_id ON practice_writes (id)"
     ]
   }
 }

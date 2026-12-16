@@ -132,6 +132,11 @@ class CrmAdapter(Protocol):
         does not say. Raises NotFound when the CRM has no such calendar, other
         app.domain.errors (or CircuitBreakerOpenError) when it cannot be asked."""
 
+    async def calendars(self, *, api_key: str, account_ref: str) -> list[tuple[str, str]] | None:
+        """The account's calendars as (id, name), for the settings page to offer by name; None
+        when the reply does not list them (the page then asks for the id). Raises
+        app.domain.errors (or CircuitBreakerOpenError) when the CRM cannot be asked."""
+
     async def account_timezone(self, *, api_key: str, account_ref: str) -> str | None:
         """The timezone the clinic's CRM account keeps appointment times in, or None when its
         reply does not say. Raises app.domain.errors (or CircuitBreakerOpenError) when the

@@ -27,9 +27,12 @@ SyncStatusValue: TypeAlias = Literal[
     "queued",
     "processing",
     "retrying",
+    "pending",
     "processed",
     "failed",
 ]
+# A write a dental system makes later (practice_writes): accepted, not yet written there.
+WRITE_PENDING = "pending"
 SyncLogQueryRow: TypeAlias = tuple[AppointmentSyncLog, RegisteredClinics]
 
 
@@ -63,6 +66,15 @@ def _status_value(value: object) -> SyncStatusValue:
     raise ValueError(f"Unsupported sync status: {value}")
 
 
+def _with_status(query, status: SyncStatus):
+    """Synced (processed) leaves out what a dental system has not written yet: it reads Pending."""
+    query = query.filter(AppointmentSyncLog.sync_status == status)
+    if status == SyncStatus.PROCESSED:
+        query = query.filter(or_(AppointmentSyncLog.write_state.is_(None),
+                                 AppointmentSyncLog.write_state != WRITE_PENDING))
+    return query
+
+
 def direction_label(direction: SyncDirectionValue, clinic: RegisteredClinics) -> str:
     """Which way the change went, in the clinic's own systems, e.g. "GoHighLevel -> OpenDental"."""
     crm, system = crm_name(clinic.crm_type), practice_system_name(clinic)
@@ -74,6 +86,7 @@ def status_label(status: SyncStatusValue) -> str:
         "queued": "In Progress",
         "processing": "In Progress",
         "retrying": "Needs Retry",
+        "pending": "Pending",
         "processed": "Synced",
         "failed": "Failed",
     }
@@ -180,6 +193,8 @@ def clinic_scope_query(clinic_id: UUID):
 def serialize_key(log: AppointmentSyncLog, clinic: RegisteredClinics) -> sync_log_row_out:
     raw_direction = _direction_value(log.direction)
     raw_status = _status_value(log.sync_status)
+    if raw_status == "processed" and log.write_state == WRITE_PENDING:
+        raw_status = "pending"  # the dental system accepted it; its server has not written it yet
 
     return sync_log_row_out(
         id=log.id,
@@ -219,9 +234,12 @@ async def _status_totals(db: AsyncSession, *conditions) -> sync_log_summary_out:
     """The summary's four totals over the logs matching conditions, in one query: one
     count(*) FILTER (WHERE status ...) each, instead of a query per total."""
     status = AppointmentSyncLog.sync_status
+    pending = AppointmentSyncLog.write_state == WRITE_PENDING
     synced, in_progress, retrying, failed = (await db.execute(
-        select(func.count().filter(status == SyncStatus.PROCESSED),
-               func.count().filter(status.in_([SyncStatus.QUEUED, SyncStatus.PROCESSING])),
+        select(func.count().filter(status == SyncStatus.PROCESSED, or_(AppointmentSyncLog.write_state.is_(None),
+                                                                      ~pending)),
+               func.count().filter(or_(status.in_([SyncStatus.QUEUED, SyncStatus.PROCESSING]),
+                                       and_(status == SyncStatus.PROCESSED, pending))),
                func.count().filter(status == SyncStatus.RETRYING),
                func.count().filter(status == SyncStatus.FAILED))
         .select_from(AppointmentSyncLog)
@@ -340,7 +358,7 @@ async def build_items(
         query = query.filter(AppointmentSyncLog.clinic_id == clinic_id)
 
     if status is not None:
-        query = query.filter(AppointmentSyncLog.sync_status == status)
+        query = _with_status(query, status)
 
     query = apply_sync_log_search(query, search)
 
@@ -429,7 +447,7 @@ async def build_clinic_items(
     query = clinic_scope_query(clinic_id).filter(await _on_local_days(db, date_from, date_to, clinic_id=clinic_id))
 
     if status is not None:
-        query = query.filter(AppointmentSyncLog.sync_status == status)
+        query = _with_status(query, status)
 
     query = apply_sync_log_search(query, search)
     

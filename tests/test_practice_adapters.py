@@ -298,10 +298,10 @@ class PracticeRegistryTests(unittest.TestCase):
             self.assertEqual(practice_system_name(opendental), "OpenDental")
 
     def test_a_system_without_an_adapter_keeps_its_name_and_cannot_be_synced(self):
-        eaglesoft = self.clinic("eaglesoft")
-        self.assertEqual(practice_system_name(eaglesoft), "eaglesoft")
+        curve = self.clinic("curvehero")  # dropped until customers ask (owner, 2026-12-16)
+        self.assertEqual(practice_system_name(curve), "curvehero")
         with self.assertRaises(LookupError):
-            practice_system_for(eaglesoft)
+            practice_system_for(curve)
 
     def test_a_clinic_registered_before_it_could_choose_is_opendental(self):
         # Registered by the code before clinic_integrations, which connected to OpenDental only.

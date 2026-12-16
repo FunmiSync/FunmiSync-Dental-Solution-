@@ -105,6 +105,9 @@ class ApiContractTests(unittest.TestCase):
         agreements = additions["agreements"]  # reviewed 2026-12-15: Terms, Privacy and each business's BAA
         expected["routes"].extend(agreements["contract_routes"])
         expected["schemas"].update(agreements["contract_schemas"])
+        installed = additions["installed_dental_systems"]  # reviewed 2026-12-16: systems installed on the clinic's server
+        expected["routes"].extend(installed["contract_routes"])
+        expected["schemas"].update(installed["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

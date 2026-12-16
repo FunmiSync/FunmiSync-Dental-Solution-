@@ -56,6 +56,7 @@ from sqlalchemy import exists, func, or_, select, tuple_
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
+from app.domain.dental_systems import is_installed
 from app.domain.errors import CredentialsRejected, ProviderBusy, ProviderUnavailable, RequestRefused
 from app.domain.operations import OutcomeNotKnownYet, ReconciliationRequired
 from app.infrastructure import line_queue
@@ -75,10 +76,11 @@ from app.models.entities import (
 from app.schemas.api import AppointmentRequest, patient_model
 from app.security.encryption import decode_json_secret, encrypt_json_secret, fingerprint_value, hash_lookup
 from app.services.clinic_connections import CRM, PRACTICE, credential
-from app.services import crm_clock, sync_alerts
+from app.services import crm_clock, practice_writes, sync_alerts
 from app.services.appointment_service import (
     PATIENT_CHANGED, PATIENT_MATCH, PRACTICE_CREDENTIALS, PRACTICE_REFUSED, PRACTICE_UNREACHABLE,
     AppointmentService, ClinicProblem, CustomerConfigurationSyncError, PracticeSyncError, call_practice,
+    keys_rejected_message,
 )
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService, SyncLogInput
 from app.services.audit_logs import Actor, record_audit, record_event, support
@@ -393,7 +395,7 @@ async def process_event(db, clinic: RegisteredClinics, event: InboundEvent) -> s
             # keys. The event waits, untouched, until the clinic is enabled again.
             return await _wait(db, logs, event, sync_log, "Clinic is disabled; kept until it is enabled again",
                                until=None, source=SyncFailureSource.CUSTOMER_CONFIGURATION)
-        problem = _as_clinic_problem(exc, system)
+        problem = _as_clinic_problem(exc, system, installed=is_installed(practice_provider(clinic)))
         logger.warning("CRM event needs the clinic", extra={"clinic_id": str(clinic.id), "problem": problem.code})
         if problem.code == PRACTICE_CREDENTIALS:
             # Retrying cannot fix wrong keys, so this uses none of the event's retries.
@@ -485,13 +487,37 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
             log, reason=f"A newer change to this appointment was already sent to {practice.name}"))
         return "superseded"
 
+    if booking.action == "skipped":
+        logger.info("CRM event not booked: the dental system books only appointments that are on", extra=log_ctx)
+        _finish(event, "processed")
+        await _save(db, sync_log, lambda log: logs.mark_success(
+            log, reason=f"Not booked in {practice.name}: it takes only appointments that are on, and the CRM shows "
+                        f"this one as {request.status.lower()}", operation="skipped", pat_id=pat_id, billable=False))
+        return "processed"
+
     logger.info("Appointment synced", extra={**log_ctx, "apt_num": booking.apt_num, "action": booking.action})
     appointment_id = await db.scalar(select(Appointments.id).filter_by(clinic_id=clinic.id, event_id=request.event_id).limit(1))
     _finish(event, "processed")
     await _save(db, sync_log, lambda log: logs.mark_success(
         log, reason=f"Created in {practice.name} successfully", operation=booking.action,
         appointment_id=appointment_id, pat_id=pat_id, apt_num=booking.apt_num))
+    if practice_writes.writes_later(practice):
+        await _expect_write(db, logs, clinic, sync_log, booking, status=request.status)
     return "processed"
+
+
+async def _expect_write(db, logs: AppointmentSyncLogService, clinic: RegisteredClinics,
+                        sync_log: AppointmentSyncLog | None, booking, *, status: str) -> None:
+    """A system that writes later (practice_writes): the log reads Pending until it says it wrote
+    it. Its own trouble never undoes the booking, which the system has: the log then reads Synced."""
+    try:
+        await practice_writes.expect(db, clinic, sync_log, action=booking.action, apt_num=booking.apt_num,
+                                     chair=booking.chair, start=booking.start, end=booking.end, status=status,
+                                     logs=logs)
+    except Exception:
+        await db.rollback()
+        logger.exception("Could not note a write the dental system makes later",
+                         extra={"clinic_id": str(clinic.id), "apt_num": booking.apt_num})
 
 
 async def _as_crm_shows_now(clinic: RegisteredClinics, change: AppointmentChange, *,
@@ -571,12 +597,11 @@ async def _apply_practice_event(db, logs: AppointmentSyncLogService, clinic: Reg
     return "processed"
 
 
-def _as_clinic_problem(exc: Exception, system: str) -> ClinicProblem:
+def _as_clinic_problem(exc: Exception, system: str, *, installed: bool = False) -> ClinicProblem:
     if isinstance(exc, ClinicProblem):
         return exc
     if isinstance(exc, CredentialsRejected):
-        return ClinicProblem(PRACTICE_CREDENTIALS, f"{system} rejected the clinic's API keys. "
-                             f"Update the clinic's {system} keys.")
+        return ClinicProblem(PRACTICE_CREDENTIALS, keys_rejected_message(system, installed=installed))
     if isinstance(exc, PatientMatchError):
         return ClinicProblem(PATIENT_MATCH, f"{exc} Check the patient in {system} and in the CRM.")
     return ClinicProblem(PRACTICE_REFUSED, f"{system} refused the request. Check the clinic's chair "

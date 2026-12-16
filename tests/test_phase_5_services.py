@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, OperationalError
 from local_database import close_local_session, fake_async_session, local_session
-from app.models.entities import Audit_logs as AuditLogs, ClinicFirstLoad, ClinicIntegrations, Dso, MemberInvite, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
+from app.models.entities import Audit_logs as AuditLogs, ClinicFirstLoad, ClinicIntegrations, Dso, MemberInvite, PracticeInstall, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
 from app.schemas.api import cliniccreate
 from app.security.encryption import decode_secret
 from app.security.oauth2 import hashpassword
@@ -181,7 +181,7 @@ class ClinicRegistrationTests(ServiceTestCase):
         # saved with the clinic; nothing in the code fixes it. The frontend offers only the
         # systems FumiSync syncs, so another name is saved as sent.
         for number, (chosen, saved, named) in enumerate((("opendental", "opendental", "OpenDental"),
-                                                         (" Dentrix ", "dentrix", "dentrix"))):
+                                                         (" CurveHero ", "curvehero", "curvehero"))):
             with self.subTest(chosen=chosen):
                 owner = await self.user(f"owner{number}@example.com")
                 clinic = await register_standalone_clinic(self.db, payload=clinic_payload(emr_type=chosen),
@@ -189,6 +189,42 @@ class ClinicRegistrationTests(ServiceTestCase):
                 [practice] = await self.all_rows(ClinicIntegrations, clinic_id=clinic.id, kind="practice")
                 self.assertEqual(practice.provider, saved)
                 self.assertEqual(practice_system_name(clinic), named)
+
+    async def test_a_system_installed_on_the_clinics_server_registers_without_keys_or_chairs(self):
+        # Owner, 2026-12-16: Dentrix, Eaglesoft and Dentrix Enterprise connect through a program on
+        # the clinic's server. The clinic types no keys; its chairs are matched once FumiSync's
+        # team has linked it, and only then does its first load start.
+        owner = await self.user("owner@example.com")
+        payload = clinic_payload(emr_type="dentrix", od_developer_key="", od_customer_key="", operatory_calendar_map={},
+                                 installer="fumisync", it_name="Sam IT", it_email="sam@it.example.com")
+        clinic = await register_standalone_clinic(self.db, payload=payload, owner_id=owner.id)
+        [practice] = await self.all_rows(ClinicIntegrations, clinic_id=clinic.id, kind="practice")
+        self.assertEqual((practice.provider, practice.credentials), ("dentrix", {}))
+        self.assertEqual(clinic.operatory_calendar_map, {})
+        [install] = await self.all_rows(PracticeInstall, clinic_id=clinic.id)
+        self.assertEqual((install.installer, install.it_name, install.it_email, install.install_key),
+                         ("fumisync", "Sam IT", "sam@it.example.com", None))
+        self.assertEqual(await self.all_rows(ClinicFirstLoad, clinic_id=clinic.id), [])
+
+    def test_an_installed_systems_form_says_who_installs_it(self):
+        fields = dict(od_developer_key="", od_customer_key="", operatory_calendar_map={})
+        refused = {
+            "keys": dict(emr_type="eaglesoft", installer="clinic_it", od_developer_key="k", od_customer_key=""),
+            "no installer": dict(emr_type="eaglesoft"),
+            "our team without the IT contact": dict(emr_type="eaglesoft", installer="fumisync"),
+            "Enterprise without the IT contact": dict(emr_type="dentrix_enterprise"),
+            "Enterprise by our team": dict(emr_type="dentrix_enterprise", installer="fumisync", it_name="Sam",
+                                           it_email="sam@it.example.com"),
+        }
+        for case, changes in refused.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                clinic_payload(**{**fields, **changes})
+        own_it = clinic_payload(**fields, emr_type="eaglesoft", installer="clinic_it")
+        self.assertEqual((own_it.installer, own_it.it_email), ("clinic_it", None))  # their IT installs: no contact needed
+        enterprise = clinic_payload(**fields, emr_type="dentrix_enterprise", it_name="Sam", it_email="sam@it.example.com")
+        self.assertEqual(enterprise.installer, "clinic_it")
+        with self.assertRaises(ValueError):  # the IT contact is only for those systems
+            clinic_payload(installer="clinic_it")
 
     def test_the_form_must_say_which_dental_system(self):
         fields = clinic_payload().model_dump()

@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000021"])
+        self.assertEqual(script.get_heads(),["f4a100000022"])
+        self.assertEqual(script.get_revision("f4a100000022").down_revision,"f4a100000021")
         self.assertEqual(script.get_revision("f4a100000021").down_revision,"f4a100000020")
         self.assertEqual(script.get_revision("f4a100000020").down_revision,"f4a100000019")
         self.assertEqual(script.get_revision("f4a100000019").down_revision,"f4a100000018")
@@ -767,6 +768,51 @@ class MigrationPreparationTests(unittest.TestCase):
         self.assertEqual({call.args[0] for call in down.drop_index.call_args_list},set(made))
         self.assertEqual({call.args for call in down.drop_column.call_args_list},
                          {("appointments",name) for name in added})
+    def test_installed_systems_migration_adds_what_the_model_declares(self):
+        # f4a100000022: Dentrix, Eaglesoft and Dentrix Enterprise through a program on the clinic's
+        # server (owner, 2026-12-16): dental ids as BIGINT, each calendar's dentist, each install,
+        # and each booking or change sent to them until it is written (Pending, then Synced).
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import AppointmentSyncLog, ClinicIntegrations, PracticeInstall, PracticeWrite
+        spec=importlib.util.spec_from_file_location("installed_migration","alembic/versions/f4a100000022_installed_dental_systems.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    bool(column.foreign_keys))
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        uniques=lambda t:{tuple(col.name for col in c.columns) for c in t.constraints if isinstance(c,sa.UniqueConstraint)}
+        created={call.args[0]:sa.Table(call.args[0],sa.MetaData(),*call.args[1:]) for call in fake.create_table.call_args_list}
+        self.assertEqual(set(created),{"practice_installs","practice_writes"})
+        for model in (PracticeInstall.__table__,PracticeWrite.__table__):
+            table=created[model.name]
+            self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in model.columns})
+            self.assertEqual(checks(table),checks(model))
+            self.assertEqual(uniques(table),uniques(model))
+        self.assertEqual(uniques(created["practice_installs"]),{("clinic_id",),("subdomain","location_id")})  # one install per clinic, one clinic per location
+        indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False)) for c in fake.create_index.call_args_list}
+        declared={i.name:(i.table.name,tuple(col.name for col in i.columns),bool(i.unique))
+                  for model in (PracticeInstall.__table__,PracticeWrite.__table__) for i in model.indexes}
+        self.assertEqual(indexes,declared)
+        [open_writes]=[c for c in fake.create_index.call_args_list if c.args[0]=="ix_practice_writes_open"]
+        [model_open]=[i for i in PracticeWrite.__table__.indexes if i.name=="ix_practice_writes_open"]
+        self.assertEqual(str(open_writes.kwargs["postgresql_where"]),str(model_open.dialect_options["postgresql"]["where"]))  # only the open writes
+        added={(c.args[0],c.args[1].name):described(c.args[1]) for c in fake.add_column.call_args_list}
+        self.assertEqual(added,{("clinic_integrations","dentists"):described(ClinicIntegrations.__table__.c.dentists),
+                                ("appointment_sync_logs","write_state"):described(AppointmentSyncLog.__table__.c.write_state)})
+        widened={(c.args[0],c.args[1]):c.kwargs["type_"].compile(dialect) for c in fake.alter_column.call_args_list}
+        self.assertEqual(widened,{("appointments","AptNum"):"BIGINT",("patients","pat_num"):"BIGINT",
+                                  ("appointment_sync_logs","apt_num"):"BIGINT"})
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["practice_writes","practice_installs"])
+        self.assertEqual({c.args for c in down.drop_column.call_args_list},
+                         {("clinic_integrations","dentists"),("appointment_sync_logs","write_state")})
+        self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},set(declared))
     def test_agreements_migration_adds_what_the_model_declares(self):
         # f4a100000021: who accepted which version of FumiSync's agreements (owner, 2026-12-15).
         import importlib.util

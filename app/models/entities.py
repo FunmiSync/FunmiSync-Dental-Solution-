@@ -336,6 +336,10 @@ class ClinicIntegrations(Base, Autoid):
     # away, so whatever sending is there is stopped first and made again from here
     # (practice_changes.connect). Cleared once the system confirms it.
     changes_resend_from: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # A dental system that books with a dentist (Dentrix, Eaglesoft and Dentrix Enterprise, through
+    # NexHealth): the dentist each CRM calendar books with, {calendar id: the system's dentist id},
+    # chosen by the clinic on its settings page (f4a100000022). None for the others.
+    dentists: Mapped[Optional[dict[str, int]]] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     clinic = relationship("RegisteredClinics", back_populates="integrations")
 
@@ -415,6 +419,87 @@ class ClinicFirstLoad(Base, Autoid):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
 
+
+class PracticeInstall(Base, Autoid):
+    """A clinic whose dental system is reached through a program installed on its server
+    (Dentrix, Eaglesoft, Dentrix Enterprise: app.domain.dental_systems), and how far its install
+    has come (f4a100000022). One per such clinic, made when it registers.
+
+    installer: who installs the program, as the clinic chose (clinic_it or fumisync); Dentrix
+    Enterprise's is installed by our install partner's team with the clinic's IT. The IT contact is who
+    FumiSync's team works with. FumiSync's team saves the install key once it has one
+    (tools.installed_systems), and books a session when the clinic asks for one; the clinic's
+    keys (where the program is found) are saved on its practice connection once it is linked.
+
+    subdomain and location_id: where the clinic is in NexHealth, copied from those keys when it is
+    linked, so a webhook message (which names both) finds its clinic. Neither is a secret.
+    subscribed_at: when the practice's webhook subscriptions were last made (owner, 2026-12-16:
+    its changes and our bookings' results come by webhook).
+    """
+    __tablename__ = "practice_installs"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False, unique=True)
+    installer: Mapped[str] = mapped_column(String(20), nullable=False)
+    it_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    it_email: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    it_phone: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    install_key: Mapped[Optional[str]] = mapped_column(String, nullable=True)  # encrypted
+    key_saved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    key_emailed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    session_asked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    session_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    linked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    subdomain: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    location_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    subscribed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("installer IN ('clinic_it', 'fumisync')", name="ck_practice_install_installer"),
+        UniqueConstraint("subdomain", "location_id", name="uq_practice_install_location"),
+    )
+
+
+class PracticeWrite(Base, Autoid):
+    """A booking or a change FumiSync sent to a dental system that writes it later (Dentrix,
+    Eaglesoft, Dentrix Enterprise: the program on the clinic's server writes what NexHealth accepted,
+    on its next cycle), until the system says it is written or that it is not (f4a100000022).
+
+    kind: create (a new booking) or change (a move or a cancel). apt_num: the system's id for the
+    appointment (NexHealth's). sent: what was sent, to know the system's answer and to send a
+    change again: {"start": "...", "end": "...", "chair": 3, "cancelled": false}, no patient
+    details. starts_at: when the visit starts (UTC): the system drops a write not done by then.
+    state: pending (waiting for the system's word), resend (it said not written: sent once more
+    by the sweep), written, failed. resends: how many times it was sent again (at most
+    practice_writes.RESENDS). replaced: the id of the booking this one was sent again in place of.
+    """
+    __tablename__ = "practice_writes"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    sync_log_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("appointment_sync_logs.id", ondelete="SET NULL"), nullable=True)
+    appointment_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("appointments.id", ondelete="SET NULL"), nullable=True)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    apt_num: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sent: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(String(10), nullable=False)
+    resends: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    replaced: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    answer: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    settled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('create', 'change')", name="ck_practice_write_kind"),
+        CheckConstraint("state IN ('pending', 'resend', 'written', 'failed')", name="ck_practice_write_state"),
+        Index("ix_practice_writes_clinic_apt", "clinic_id", "apt_num"),
+        Index("ix_practice_writes_open", "state", "sent_at",
+              postgresql_where=text("state IN ('pending', 'resend')")),
+    )
+
 class Patients(Base, Autoid):
     __tablename__ = "patients"
     FName = Column(String, nullable=True)
@@ -422,7 +507,8 @@ class Patients(Base, Autoid):
     Gender = Column(String, nullable=False)
     phone = Column(String, nullable=False)
     email = Column(String, nullable=True)
-    pat_num: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # The dental system's patient id. BIGINT (f4a100000022): NexHealth's ids are 64-bit.
+    pat_num: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     contact_id = Column(String, nullable=False)
     contact_id_hash = Column(String, nullable=True, index=True)
     clinic_id = Column(UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
@@ -438,7 +524,8 @@ class Patients(Base, Autoid):
 
 class Appointments(Base, Autoid):
     __tablename__ = "appointments"
-    AptNum: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # The dental system's appointment id. BIGINT (f4a100000022): NexHealth's are past 1.8 billion.
+    AptNum: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     event_id: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, nullable=False)
     previous_status: Mapped[Optional[str]] = mapped_column(String, nullable=True)
@@ -860,7 +947,7 @@ class AppointmentSyncLog(Base, Autoid):
     change_key: Mapped[str] = mapped_column(String, nullable=False)
     event_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     contact_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
-    apt_num: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    apt_num: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     patient_name: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     patient_name_search: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True,)
     reason: Mapped[Optional[str]] = mapped_column(String, nullable=True)
@@ -873,6 +960,9 @@ class AppointmentSyncLog(Base, Autoid):
     billing_processed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True),nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True),nullable=False,server_default=func.now())
     completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True),nullable=True)
+    # A write a dental system does later (PracticeWrite): "pending" until it says the write is
+    # done, then "written". NULL for every other log (f4a100000022).
+    write_state: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("change_key", name="uq_appointment_sync_logs_change_key"),

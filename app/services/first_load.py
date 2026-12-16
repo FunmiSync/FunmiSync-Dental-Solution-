@@ -39,6 +39,7 @@ from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
 
+from app.domain.dental_systems import is_installed
 from app.domain.errors import (
     CredentialsRejected, IncompleteAnswer, IntegrationError, RequestRefused, UnexpectedAnswer,
 )
@@ -212,14 +213,8 @@ async def _ask_both(clinic: RegisteredClinics) -> tuple[dict[str, str], list[str
     settings_page = "Save the right one on the clinic's settings page: the clinic's first load starts as soon as it is."
     try:
         await practice_system_for(clinic).check_keys()
-    except CredentialsRejected:
-        wrong[PRACTICE_CREDENTIALS] = (
-            f"{system} says the clinic's {system} keys are not correct: it refused the developer key and the "
-            f"customer key, and does not say which of the two is wrong. Check both. {settings_page}")
-    except RequestRefused as exc:
-        wrong[PRACTICE_CREDENTIALS] = (
-            f"{system} refused to answer with the clinic's {system} keys for clinic number {clinic.clinic_number} "
-            f"({exc}). Check the developer key, the customer key and the clinic's number in {system}. {settings_page}")
+    except (CredentialsRejected, RequestRefused) as exc:
+        wrong[PRACTICE_CREDENTIALS] = _keys_refused(clinic, system, exc)
     except LookupError:
         wrong[PRACTICE_CREDENTIALS] = f"FumiSync cannot connect to {system} yet, so the clinic's keys cannot be tested."
     except CANNOT_ASK as exc:
@@ -335,9 +330,7 @@ async def _keys_rejected_while_reading(db, clinic: RegisteredClinics, system: st
     if load is None or load.stage != LOADING or load.queued is not None:
         await db.commit()
         return "nothing to do"
-    message = (f"{system} says the clinic's {system} keys are not correct: it refused the developer key and the "
-               f"customer key, and does not say which of the two is wrong. Check both. Save the right one on the "
-               "clinic's settings page: the clinic's first load starts as soon as it is.")
+    message = _keys_refused(clinic, system, CredentialsRejected())
     load.stage, load.test_at, load.read_at, load.problem = KEYS_WRONG, None, None, message
     await db.commit()
     await sync_alerts.raise_alert(db, clinic, audience=sync_alerts.CLINIC, code=PRACTICE_CREDENTIALS,
@@ -364,6 +357,21 @@ async def _read_again_later(db, clinic: RegisteredClinics, system: str, exc: Exc
     return "read again later"
 
 
+def _keys_refused(clinic: RegisteredClinics, system: str, exc: Exception) -> str:
+    """What the clinic is told when its dental system refuses its keys."""
+    settings_page = "Save the right one on the clinic's settings page: the clinic's first load starts as soon as it is."
+    if is_installed(practice_provider(clinic)):
+        # No keys of the clinic's own: FumiSync's team linked the program on its server.
+        return (f"{system} does not let FumiSync reach the clinic yet, so nothing is copied. Contact FumiSync: our "
+                "team checks the link to the program on the clinic's server. Saving the chairs again on this page "
+                "starts the clinic's first load once it works.")
+    if isinstance(exc, CredentialsRejected):
+        return (f"{system} says the clinic's {system} keys are not correct: it refused the developer key and the "
+                f"customer key, and does not say which of the two is wrong. Check both. {settings_page}")
+    return (f"{system} refused to answer with the clinic's {system} keys for clinic number {clinic.clinic_number} "
+            f"({exc}). Check the developer key, the customer key and the clinic's number in {system}. {settings_page}")
+
+
 # ------------------------------------------------------------------ the settings page
 
 async def status(db, clinic: RegisteredClinics) -> dict:
@@ -373,6 +381,10 @@ async def status(db, clinic: RegisteredClinics) -> dict:
     load = await _row(db, clinic.id)
     if practice is not None and practice.first_load_done_at is not None:
         return await _after_live_changes_started(db, clinic, load, system=system, crm=crm)
+    if load is None and is_installed(practice_provider(clinic)):
+        return {"stage": "not_started", "message": f"Once {system} is connected, match the clinic's chairs to its "
+                                                   f"{crm} calendars on this page to start copying its appointments.",
+                "appointments": None, "left": None}
     if load is None:
         return {"stage": "not_started", "message": f"Save the clinic's {system} keys again on this page to start "
                                                    f"copying its appointments to {crm}.", "appointments": None, "left": None}

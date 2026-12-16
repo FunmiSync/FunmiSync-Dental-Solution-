@@ -224,18 +224,76 @@ def invite(*, inviter: str, inviter_email: str | None, team: str, role: str, ema
                       f"{expires_on}. Not expecting it? You can ignore this email.")])
 
 
-def clinic_registered(*, name: str, clinic: str, practice_system: str, crm: str, link: str) -> Email:
+def clinic_registered(*, name: str, clinic: str, practice_system: str, crm: str, link: str,
+                      installed: bool = False) -> Email:
+    """installed: the dental system is reached through a sync program on the clinic's server
+    (app.domain.dental_systems): its install comes first, not a computer name."""
+    first = ((f"Have the sync program installed on the server where {practice_system} runs. The Settings page "
+              "has the install key and the steps for your IT, or a session with FumiSync's team.",)
+             if installed else
+             (f"Enter the name of the computer that runs {practice_system}'s API service, so "
+              f"{practice_system} can send FumiSync its changes.",))
     return _email(
         subject=f"{clinic} is set up on FumiSync",
         preview="A couple of steps left before appointments start syncing.",
         headline=f"{clinic} is registered",
         blocks=[para(f"Hi {name}, {clinic} is now on FumiSync. To start syncing, open the clinic's ",
                      Strong("Settings"), " and:"),
-                steps((f"Enter the name of the computer that runs {practice_system}'s API service, so "
-                       f"{practice_system} can send FumiSync its changes.",),
+                steps(first,
                       (f"Add FumiSync's webhook address and secret, shown on the Settings page, to your {crm} "
                        "workflow.",)),
+                *([para(f"Once the program is running, FumiSync connects {clinic} to it and emails you to match "
+                        f"its chairs to your {crm} calendars.")] if installed else []),
                 button("Open settings", link),
+                link_fallback(link),
+                small("Questions? Reply to this email and our support team will help.")])
+
+
+# The sync program's name as Windows lists it: the one place FumiSync names its connection partner
+# (owner, 2026-12-16), so an IT team can allow it in their antivirus and firewall.
+SYNC_PROGRAM_WINDOWS_NAME = "NexHealth Synchronizer"
+
+
+def install_key(*, it_name: str, sender: str | None, clinic: str, practice_system: str, key: str,
+                download_url: str | None) -> Email:
+    """To the clinic's IT: the key that ties the sync program on the clinic's server to FumiSync.
+    sender: who on the clinic's team sent it; None when FumiSync sent it once the key was ready."""
+    opening = ((f"Hi {it_name}, {sender} at ", Strong(clinic), " asked FumiSync to send you this.") if sender else
+               (f"Hi {it_name}, ", Strong(clinic), " is connecting its dental system to FumiSync and named you as its "
+                "IT contact."))
+    return _email(
+        subject=f"Install key for {clinic}'s {practice_system} server",
+        preview=f"Connect {clinic}'s {practice_system} to FumiSync: the key and four steps.",
+        headline="Install the sync program",
+        blocks=[para(*opening),
+                para(f"FumiSync keeps the clinic's {practice_system} schedule and its CRM in step, through a small sync "
+                     f"program on the server where {practice_system} runs."),
+                para("The install key for this server:"),
+                code_box(key),
+                steps((f"Sign in to the server where {practice_system} runs. It is usually the computer that is always "
+                       "on, often with SERVER in its name.",),
+                      ("Allow the sync program in your antivirus and firewall. Windows lists it as ",
+                       Strong(f"“{SYNC_PROGRAM_WINDOWS_NAME}”"), ", our connection partner's program."),
+                      ("Run the installer and type in the install key above.",),
+                      ("Leave the server on during opening hours. Bookings from the CRM wait while it is off.",)),
+                *([button("Download the installer", download_url), link_fallback(download_url)] if download_url else []),
+                para(f"Once it is running, FumiSync connects {clinic} to it and lets the clinic know. Usually the same "
+                     "day."),
+                small(f"The key works for this server only. Keep it out of shared chats. Questions, or would you "
+                      f"rather install it with us on a remote session? Write to {SUPPORT}.")])
+
+
+def dental_server_connected(*, name: str, clinic: str, practice_system: str, crm: str, link: str) -> Email:
+    """To the clinic's managers: FumiSync's team linked the clinic to the sync program on its server."""
+    return _email(
+        subject=f"{clinic}'s {practice_system} server is connected",
+        preview=f"Match its chairs to your {crm} calendars to start syncing.",
+        headline="Your server is connected",
+        blocks=[para(f"Hi {name}, FumiSync is now connected to the server where {clinic}'s {practice_system} runs."),
+                para("One step left: open the clinic's ", Strong("Settings"), f" and pick the {crm} calendar each "
+                     f"{practice_system} chair books onto. Saving starts syncing: first every appointment of the next "
+                     "60 days, then each change as it is made."),
+                button("Match chairs", link),
                 link_fallback(link),
                 small("Questions? Reply to this email and our support team will help.")])
 
@@ -331,6 +389,8 @@ MESSAGES = {
     "password_changed": password_changed,
     "invite": invite,
     "clinic_registered": clinic_registered,
+    "install_key": install_key,
+    "dental_server_connected": dental_server_connected,
     "clinic_switched_off": clinic_switched_off,
     "clinic_switched_on": clinic_switched_on,
     "funding_receipt": funding_receipt,

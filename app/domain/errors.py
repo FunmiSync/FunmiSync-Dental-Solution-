@@ -48,7 +48,13 @@ class CredentialsRejected(IntegrationError):
 
 
 class RequestRefused(IntegrationError, ValueError):
-    """The system answered and refused the request."""
+    """The system answered and refused the request, or the integration refused it before sending
+    (a request the system is known not to take). for_clinic: why, in words the clinic's team can
+    act on, when the integration knows; None: the core's general advice."""
+
+    def __init__(self, message: str = "", *, for_clinic: str | None = None):
+        super().__init__(message)
+        self.for_clinic = for_clinic
 
 
 class NotFound(RequestRefused):

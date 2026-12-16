@@ -50,6 +50,7 @@ from uuid import UUID
 from sqlalchemy import or_, select
 
 from app.config import settings
+from app.domain.dental_systems import INSTALLED_SYSTEMS, is_installed
 from app.domain.errors import CredentialsRejected, ProviderBusy, RequestRefused
 from app.infrastructure.pacer import bulk_work
 from app.integrations.crm.registry import crm_name
@@ -77,6 +78,9 @@ def changes_url(clinic: RegisteredClinics) -> str:
 
 def changes_status(clinic: RegisteredClinics) -> dict:
     """The settings page's view of it, in the clinic's words."""
+    if is_installed(practice_provider(clinic)):
+        from app.services import practice_polling  # its changes are read, not sent
+        return practice_polling.status(clinic)
     practice = clinic.connection(PRACTICE)
     system, crm = practice_system_name(clinic), crm_name(clinic.crm_type)
     computer = practice.computer_name if practice is not None else None
@@ -105,6 +109,12 @@ async def connect(db, clinic_id: UUID) -> Outcome | None:
     it is not time. Safe to repeat: what is already right is left as it is."""
     clinic = await db.get(RegisteredClinics, clinic_id, populate_existing=True)
     practice = clinic.connection(PRACTICE) if clinic is not None else None
+    if practice is not None and is_installed(practice.provider):
+        # Nothing to tell such a system: FumiSync reads its changes (practice_polling), from where
+        # they are owed, or from the switch-off when switched back on.
+        await db.commit()
+        from app.services import practice_polling
+        return await practice_polling.read_changes(db, clinic_id)
     if (clinic is None or clinic.is_disabled or practice is None or not practice.computer_name
             or practice.first_load_done_at is None or await shares_database(db, clinic)):
         return None
@@ -288,6 +298,9 @@ async def stop_switched_off(db, clinic_id: UUID) -> bool | None:
     is moved to another clinic's (shared_practice_changes.clinic_switched_off)."""
     clinic = await db.get(RegisteredClinics, clinic_id, populate_existing=True)
     practice = clinic.connection(PRACTICE) if clinic is not None else None
+    if practice is not None and is_installed(practice.provider):
+        await db.commit()
+        return None  # nothing sends: FumiSync stops reading a switched-off clinic (practice_polling)
     shared_dso = clinic.dso_id if clinic is not None and await shares_database(db, clinic) else None
     own = None
     if practice is not None and practice.changes_connected_at is not None and (
@@ -400,10 +413,12 @@ async def look_after_changes(db, *, now: datetime | None = None) -> dict:
     now = now or _now()
     deadline = time.monotonic() + SWEEP_BUDGET_SECONDS
     due = or_(ClinicIntegrations.changes_check_at.is_(None), ClinicIntegrations.changes_check_at <= now)
+    # Not the systems FumiSync reads rather than tells (practice_polling): nothing of theirs sends.
     practice_rows = (select(ClinicIntegrations.clinic_id)
                      .join(RegisteredClinics, RegisteredClinics.id == ClinicIntegrations.clinic_id)
                      .outerjoin(Dso, Dso.id == RegisteredClinics.dso_id)
-                     .where(ClinicIntegrations.kind == PRACTICE, due))
+                     .where(ClinicIntegrations.kind == PRACTICE, ClinicIntegrations.provider.not_in(INSTALLED_SYSTEMS),
+                            due))
     dso_sends = Dso.shares_practice_database.is_(True)
     to_stop = list(await db.scalars(practice_rows.where(
         ClinicIntegrations.changes_connected_at.is_not(None),

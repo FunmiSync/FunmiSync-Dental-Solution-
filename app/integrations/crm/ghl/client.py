@@ -75,6 +75,12 @@ class GHL():
         Asked while someone waits on the settings page: tried once, short timeout."""
         return await self._request("GET", f"/calendars/{calendar_id}", read_tries=1, timeout=5.0)
 
+    async def get_calendars(self):
+        """The location's calendars: GET /calendars/?locationId= answers {"calendars": [{"id",
+        "name", "isActive", ...}]}. Asked while someone waits on the settings page."""
+        return await self._request("GET", "/calendars/", params={"locationId": self.location_id}, read_tries=1,
+                                   timeout=5.0)
+
     async def search_contacts(self, *, last_name: str, phone: str):
         """Contacts with this last name and primary phone (E.164): POST /contacts/search answers
         {"contacts": [...], "total": n}. Both filters must match. One page of CONTACT_PAGE is

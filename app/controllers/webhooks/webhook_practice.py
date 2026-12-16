@@ -8,6 +8,10 @@ system the batch was taken; anything else and it sends the batch again.
 POST /webhook/practice/<dental system>/dso/<dso id>: the same, for a DSO whose clinics share one
 database (services.shared_practice_changes). Declared first: its address would otherwise be read
 as a clinic's with a word added.
+
+POST /webhook/practice/nexhealth: NexHealth's one address for every practice it reaches (Dentrix,
+Eaglesoft, Dentrix Enterprise): each message names its practice and is checked by its signature
+(services.installed_webhooks). Clinics never see this address: our team registers it with NexHealth.
 """
 import json
 from uuid import UUID
@@ -18,7 +22,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.database import get_db
 from app.integrations.practice.registry import practice_events_for
-from app.schemas.api import practice_webhook_response, shared_practice_webhook_response
+from app.schemas.api import installed_webhook_response, practice_webhook_response, shared_practice_webhook_response
+from app.services import installed_webhooks
 from app.services.practice_webhook_service import (
     accept_practice_changes, accept_shared_practice_changes, check_practice_sender, check_shared_practice_sender,
     get_practice_webhook_clinic, get_shared_practice_feed,
@@ -50,6 +55,13 @@ async def _events(request: Request, reader) -> list[dict]:
         raise RequestValidationError([{"type": "json_invalid", "loc": ("body", exc.pos), "msg": "JSON decode error",
                                        "input": {}, "ctx": {"error": exc.msg}}]) from exc
     return reader.read_events(headers=request.headers, body=payload)
+
+
+@router.post("/nexhealth", status_code=200, response_model=installed_webhook_response,
+             openapi_extra=_ANY_PRACTICE_BODY)
+async def installed_practice_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    outcome = await installed_webhooks.take(db, body=await request.body(), headers=request.headers)
+    return {"outcome": outcome}
 
 
 @router.post("/{emr_type}/dso/{dso_id}", status_code=200, response_model=shared_practice_webhook_response,

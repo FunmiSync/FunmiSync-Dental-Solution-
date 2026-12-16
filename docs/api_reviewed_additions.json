@@ -11772,5 +11772,2146 @@
         "type": "object"
       }
     }
+  },
+  "installed_dental_systems": {
+    "reviewed": "2026-12-16: Dentrix, Eaglesoft and Dentrix Enterprise, through a sync program on the clinic's server. New routes only (the install part of the clinic's settings); the registration form's dental-system keys and chair map become optional for those systems only (OpenDental still requires them), with an optional installer and IT contact; the settings page gains an optional install block; the bell one new kind (dental_server_connected). Then NexHealth's webhook (POST /webhook/practice/nexhealth: one address for every practice, each message checked by its signature), a sync log row's status 'pending' (a write the dental system makes later, not made yet), and the bell kind booking_not_written.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/settings/installed/chairs",
+        "options": {
+          "response_model": "installed_chairs_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/installed/chairs",
+        "options": {
+          "response_model": "installed_chairs_saved_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "installed_chairs_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/settings/installed/email-key",
+        "options": {
+          "response_model": "message_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/installed/it-contact",
+        "options": {
+          "status_code": 204
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "it_contact_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/settings/installed/new-key",
+        "options": {
+          "response_model": "message_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "install_ask_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/settings/installed/session",
+        "options": {
+          "response_model": "message_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "install_ask_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/webhook/practice/nexhealth",
+        "options": {
+          "status_code": 200,
+          "response_model": "installed_webhook_response"
+        },
+        "parameters": []
+      }
+    ],
+    "contract_schemas": {
+      "clinic_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "can_edit": {
+            "type": "bool",
+            "required": true
+          },
+          "dental_system": {
+            "type": "dental_system_settings_out",
+            "required": true
+          },
+          "crm": {
+            "type": "crm_settings_out",
+            "required": true
+          },
+          "chair_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": true
+          },
+          "first_load": {
+            "type": "first_load_out",
+            "required": true
+          },
+          "install": {
+            "type": "Optional[install_settings_out]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "cliniccreate": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "crm_type": {
+            "type": "str",
+            "required": true
+          },
+          "emr_type": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_number": {
+            "type": "int",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "od_developer_key": {
+            "type": "str",
+            "required": false,
+            "default": ""
+          },
+          "od_customer_key": {
+            "type": "str",
+            "required": false,
+            "default": ""
+          },
+          "crm_api_key": {
+            "type": "str",
+            "required": true
+          },
+          "location_id": {
+            "type": "str",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "str",
+            "required": true
+          },
+          "operatory_calendar_map": {
+            "type": "Dict[str, List[operatorymap]]",
+            "required": false,
+            "default": "Field(default_factory=dict)"
+          },
+          "computer_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "installer": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "it_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "it_email": {
+            "type": "Optional[EmailStr]",
+            "required": false,
+            "default": null
+          },
+          "it_phone": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "baa": {
+            "type": "Optional[baa_signature_in]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "install_ask_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "note": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "install_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "stage": {
+            "type": "Literal['install', 'booked', 'chairs', 'live']",
+            "required": true
+          },
+          "installer": {
+            "type": "Literal['clinic_it', 'fumisync']",
+            "required": true
+          },
+          "with_team": {
+            "type": "bool",
+            "required": true
+          },
+          "it": {
+            "type": "Optional[it_contact_out]",
+            "required": false,
+            "default": null
+          },
+          "install_key": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "install_key_end": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "download_url": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "registered_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "key_saved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "key_emailed_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "session_asked_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "session_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "linked_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "chairs_matched_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "loaded_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "last_read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "installed_chair_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "chair": {
+            "type": "int",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "installed_chair_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "int",
+            "required": true
+          },
+          "code": {
+            "type": "str",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "active": {
+            "type": "bool",
+            "required": true
+          },
+          "calendar_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "installed_chairs_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "chairs": {
+            "type": "List[installed_chair_in]",
+            "required": true
+          },
+          "dentists": {
+            "type": "Dict[str, int]",
+            "required": true
+          }
+        }
+      },
+      "installed_chairs_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "system": {
+            "type": "str",
+            "required": true
+          },
+          "crm": {
+            "type": "str",
+            "required": true
+          },
+          "chairs": {
+            "type": "List[installed_chair_out]",
+            "required": true
+          },
+          "dentists": {
+            "type": "List[installed_named_out]",
+            "required": true
+          },
+          "calendars": {
+            "type": "Optional[List[installed_named_out]]",
+            "required": false,
+            "default": null
+          },
+          "chosen_dentists": {
+            "type": "Dict[str, int]",
+            "required": true
+          }
+        }
+      },
+      "installed_chairs_saved_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "started": {
+            "type": "bool",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "installed_named_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "Union[int, str]",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "installed_webhook_response": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "outcome": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "it_contact_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "email": {
+            "type": "EmailStr",
+            "required": true
+          },
+          "phone": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "it_contact_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "email": {
+            "type": "str",
+            "required": true
+          },
+          "phone": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'clinic_switched_on', 'transfer_update', 'wallet_topped_up', 'top_up_expired', 'dental_server_connected', 'booking_not_written']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "sync_log_row_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "started_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "clinic_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "clinic_name": {
+            "type": "str",
+            "required": true
+          },
+          "clinic_timezone": {
+            "type": "str",
+            "required": true
+          },
+          "patient_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "record_label": {
+            "type": "str",
+            "required": true
+          },
+          "what_happened": {
+            "type": "str",
+            "required": true
+          },
+          "direction": {
+            "type": "Literal['crm_to_od', 'od_to_crm']",
+            "required": true
+          },
+          "direction_label": {
+            "type": "str",
+            "required": true
+          },
+          "status": {
+            "type": "Literal['queued', 'processing', 'retrying', 'pending', 'processed', 'failed']",
+            "required": true
+          },
+          "status_label": {
+            "type": "str",
+            "required": true
+          },
+          "reason": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "event_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "apt_num": {
+            "type": "Optional[int]",
+            "required": false,
+            "default": null
+          },
+          "operation": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "attempt_count": {
+            "type": "int",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/clinics/{clinic_id}/settings/installed/chairs": {
+        "get": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Chair Choices",
+          "description": "The chairs and dentists in the dental system now, the CRM's calendars, and what is chosen.",
+          "operationId": "chair_choices_clinics__clinic_id__settings_installed_chairs_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/installed_chairs_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "put": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Save Chairs",
+          "description": "Which calendar each chair books onto, and the dentist on each calendar's bookings. The\nfirst save starts the clinic's first load.",
+          "operationId": "save_chairs_clinics__clinic_id__settings_installed_chairs_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/installed_chairs_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/installed_chairs_saved_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/installed/email-key": {
+        "post": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Email Install Key",
+          "description": "Send the install key to the clinic's IT again.",
+          "operationId": "email_install_key_clinics__clinic_id__settings_installed_email_key_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/message_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/installed/it-contact": {
+        "put": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Change It Contact",
+          "description": "Who the install key is emailed to, and install sessions are booked with.",
+          "operationId": "change_it_contact_clinics__clinic_id__settings_installed_it_contact_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/it_contact_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "204": {
+              "description": "Successful Response"
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/installed/new-key": {
+        "post": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Ask For New Key",
+          "description": "The clinic moves to a new server: FumiSync's team sends a new install key.",
+          "operationId": "ask_for_new_key_clinics__clinic_id__settings_installed_new_key_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/install_ask_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/message_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/installed/session": {
+        "post": {
+          "tags": [
+            "Clinic Settings"
+          ],
+          "summary": "Ask For Session",
+          "description": "FumiSync's team installs the program with the clinic's IT on a session; asked again, the\nsession booked is moved.",
+          "operationId": "ask_for_session_clinics__clinic_id__settings_installed_session_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/install_ask_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/message_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/webhook/practice/nexhealth": {
+        "post": {
+          "tags": [
+            "Dental System Webhooks"
+          ],
+          "summary": "Installed Practice Webhook",
+          "operationId": "installed_practice_webhook_webhook_practice_nexhealth_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "The dental system's own webhook payload, read by its adapter."
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/installed_webhook_response"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "install_ask_in": {
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "type": "object",
+        "title": "install_ask_in",
+        "description": "What FumiSync's team should know: good times, who to call."
+      },
+      "install_settings_out": {
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "install",
+              "booked",
+              "chairs",
+              "live"
+            ],
+            "title": "Stage"
+          },
+          "installer": {
+            "type": "string",
+            "enum": [
+              "clinic_it",
+              "fumisync"
+            ],
+            "title": "Installer"
+          },
+          "with_team": {
+            "type": "boolean",
+            "title": "With Team"
+          },
+          "it": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/it_contact_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "install_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Install Key"
+          },
+          "install_key_end": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Install Key End"
+          },
+          "download_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Url"
+          },
+          "registered_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Registered At"
+          },
+          "key_saved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Saved At"
+          },
+          "key_emailed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key Emailed At"
+          },
+          "session_asked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Asked At"
+          },
+          "session_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session At"
+          },
+          "linked_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Linked At"
+          },
+          "chairs_matched_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chairs Matched At"
+          },
+          "loaded_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Loaded At"
+          },
+          "last_read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Read At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "stage",
+          "installer",
+          "with_team",
+          "registered_at"
+        ],
+        "title": "install_settings_out",
+        "description": "A dental system reached through a sync program on the clinic's server\n(services.installed_settings): how far its setup has come. Times are UTC."
+      },
+      "installed_chair_in": {
+        "properties": {
+          "chair": {
+            "type": "integer",
+            "title": "Chair"
+          },
+          "calendar_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chair"
+        ],
+        "title": "installed_chair_in"
+      },
+      "installed_chair_out": {
+        "properties": {
+          "id": {
+            "type": "integer",
+            "title": "Id"
+          },
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "calendar_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendar Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "code",
+          "name",
+          "active"
+        ],
+        "title": "installed_chair_out"
+      },
+      "installed_chairs_in": {
+        "properties": {
+          "chairs": {
+            "items": {
+              "$ref": "#/components/schemas/installed_chair_in"
+            },
+            "type": "array",
+            "title": "Chairs"
+          },
+          "dentists": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Dentists"
+          }
+        },
+        "type": "object",
+        "required": [
+          "chairs",
+          "dentists"
+        ],
+        "title": "installed_chairs_in"
+      },
+      "installed_chairs_out": {
+        "properties": {
+          "system": {
+            "type": "string",
+            "title": "System"
+          },
+          "crm": {
+            "type": "string",
+            "title": "Crm"
+          },
+          "chairs": {
+            "items": {
+              "$ref": "#/components/schemas/installed_chair_out"
+            },
+            "type": "array",
+            "title": "Chairs"
+          },
+          "dentists": {
+            "items": {
+              "$ref": "#/components/schemas/installed_named_out"
+            },
+            "type": "array",
+            "title": "Dentists"
+          },
+          "calendars": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/installed_named_out"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calendars"
+          },
+          "chosen_dentists": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Chosen Dentists"
+          }
+        },
+        "type": "object",
+        "required": [
+          "system",
+          "crm",
+          "chairs",
+          "dentists",
+          "chosen_dentists"
+        ],
+        "title": "installed_chairs_out"
+      },
+      "installed_chairs_saved_out": {
+        "properties": {
+          "started": {
+            "type": "boolean",
+            "title": "Started"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "started",
+          "message"
+        ],
+        "title": "installed_chairs_saved_out"
+      },
+      "installed_named_out": {
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name"
+        ],
+        "title": "installed_named_out"
+      },
+      "installed_webhook_response": {
+        "properties": {
+          "outcome": {
+            "type": "string",
+            "title": "Outcome"
+          }
+        },
+        "type": "object",
+        "required": [
+          "outcome"
+        ],
+        "title": "installed_webhook_response",
+        "description": "What NexHealth's webhook is told: what became of its message (taken, written, resend,\nignored, ...). Any 2xx tells it the message arrived."
+      },
+      "it_contact_in": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "email": {
+            "type": "string",
+            "format": "email",
+            "title": "Email"
+          },
+          "phone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "email"
+        ],
+        "title": "it_contact_in"
+      },
+      "it_contact_out": {
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "email": {
+            "type": "string",
+            "title": "Email"
+          },
+          "phone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Phone"
+          }
+        },
+        "type": "object",
+        "required": [
+          "email"
+        ],
+        "title": "it_contact_out"
+      },
+      "clinic_settings_out": {
+        "properties": {
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "dental_system": {
+            "$ref": "#/components/schemas/dental_system_settings_out"
+          },
+          "crm": {
+            "$ref": "#/components/schemas/crm_settings_out"
+          },
+          "chair_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Chair Map"
+          },
+          "first_load": {
+            "$ref": "#/components/schemas/first_load_out"
+          },
+          "install": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/install_settings_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "clinic_id",
+          "clinic_name",
+          "clinic_timezone",
+          "can_edit",
+          "dental_system",
+          "crm",
+          "chair_map",
+          "first_load"
+        ],
+        "title": "clinic_settings_out"
+      },
+      "cliniccreate": {
+        "properties": {
+          "crm_type": {
+            "type": "string",
+            "title": "Crm Type"
+          },
+          "emr_type": {
+            "type": "string",
+            "title": "Emr Type"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_number": {
+            "type": "integer",
+            "title": "Clinic Number"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "od_developer_key": {
+            "type": "string",
+            "title": "Od Developer Key",
+            "default": ""
+          },
+          "od_customer_key": {
+            "type": "string",
+            "title": "Od Customer Key",
+            "default": ""
+          },
+          "crm_api_key": {
+            "type": "string",
+            "title": "Crm Api Key"
+          },
+          "location_id": {
+            "type": "string",
+            "title": "Location Id"
+          },
+          "calendar_id": {
+            "type": "string",
+            "title": "Calendar Id"
+          },
+          "operatory_calendar_map": {
+            "additionalProperties": {
+              "items": {
+                "$ref": "#/components/schemas/operatorymap"
+              },
+              "type": "array"
+            },
+            "type": "object",
+            "title": "Operatory Calendar Map"
+          },
+          "computer_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Computer Name"
+          },
+          "installer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Installer"
+          },
+          "it_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "It Name"
+          },
+          "it_email": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "email"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "It Email"
+          },
+          "it_phone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "It Phone"
+          },
+          "baa": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/baa_signature_in"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "crm_type",
+          "emr_type",
+          "clinic_name",
+          "clinic_number",
+          "clinic_timezone",
+          "crm_api_key",
+          "location_id",
+          "calendar_id"
+        ],
+        "title": "cliniccreate"
+      },
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "clinic_switched_on",
+              "transfer_update",
+              "wallet_topped_up",
+              "top_up_expired",
+              "dental_server_connected",
+              "booking_not_written"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": older notices only (until 2026-12-10, when a transfer went through\nToroForge): to the DSO's team, about a transfer ToroForge did not confirm at once. A transfer\nis now done the moment it is saved, so no new ones are written; never resolved.\nkind \"wallet_topped_up\": money came into a wallet the reader can see: someone else topped it up\n(the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent\nit (\"Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet.\"). message says which wallet, how\nmuch and from whom.\nkind \"top_up_expired\": to whoever started a top-up, when nobody paid it within an hour: it was\nclosed and no money was taken (billing.top_up_confirmation). message says how much and which\nwallet; never resolved.\nkind \"dental_server_connected\": to the clinic's team, when FumiSync's team connected the server\nits dental system runs on (services.installed_settings): its chairs are to be matched to\ncalendars on the clinic's settings (link there). Never resolved.\nkind \"booking_not_written\": to the clinic's team, when its dental system (Dentrix and the\nothers, written by the program on the clinic's server) did not write a booking or change it had\naccepted, even once sent again (services.practice_writes). message says when the visit is and\nwhat to do; the sync log shows the patient (link there). Never resolved.\nAbout the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the\nDSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).\nEvery other notification has a clinic_id and clinic_name."
+      },
+      "sync_log_detail_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "patient_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patient Name"
+          },
+          "record_label": {
+            "type": "string",
+            "title": "Record Label"
+          },
+          "what_happened": {
+            "type": "string",
+            "title": "What Happened"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "crm_to_od",
+              "od_to_crm"
+            ],
+            "title": "Direction"
+          },
+          "direction_label": {
+            "type": "string",
+            "title": "Direction Label"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "processing",
+              "retrying",
+              "pending",
+              "processed",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "status_label": {
+            "type": "string",
+            "title": "Status Label"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "apt_num": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apt Num"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "attempt_count": {
+            "type": "integer",
+            "title": "Attempt Count"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          },
+          "appointment_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Appointment Id"
+          },
+          "inbound_event_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Inbound Event Id"
+          },
+          "pat_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pat Id"
+          },
+          "appointment_status": {
+            "type": "string",
+            "title": "Appointment Status"
+          },
+          "payload": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payload"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "started_at",
+          "clinic_id",
+          "clinic_name",
+          "clinic_timezone",
+          "record_label",
+          "what_happened",
+          "direction",
+          "direction_label",
+          "status",
+          "status_label",
+          "attempt_count",
+          "appointment_id",
+          "inbound_event_id",
+          "appointment_status"
+        ],
+        "title": "sync_log_detail_out"
+      },
+      "sync_log_row_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "started_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Started At"
+          },
+          "clinic_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "type": "string",
+            "title": "Clinic Name"
+          },
+          "clinic_timezone": {
+            "type": "string",
+            "title": "Clinic Timezone"
+          },
+          "patient_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patient Name"
+          },
+          "record_label": {
+            "type": "string",
+            "title": "Record Label"
+          },
+          "what_happened": {
+            "type": "string",
+            "title": "What Happened"
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "crm_to_od",
+              "od_to_crm"
+            ],
+            "title": "Direction"
+          },
+          "direction_label": {
+            "type": "string",
+            "title": "Direction Label"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "queued",
+              "processing",
+              "retrying",
+              "pending",
+              "processed",
+              "failed"
+            ],
+            "title": "Status"
+          },
+          "status_label": {
+            "type": "string",
+            "title": "Status Label"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "event_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Event Id"
+          },
+          "apt_num": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Apt Num"
+          },
+          "operation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Operation"
+          },
+          "attempt_count": {
+            "type": "integer",
+            "title": "Attempt Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "started_at",
+          "clinic_id",
+          "clinic_name",
+          "clinic_timezone",
+          "record_label",
+          "what_happened",
+          "direction",
+          "direction_label",
+          "status",
+          "status_label",
+          "attempt_count"
+        ],
+        "title": "sync_log_row_out"
+      }
+    }
   }
 }

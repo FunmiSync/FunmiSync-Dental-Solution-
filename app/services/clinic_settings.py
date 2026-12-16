@@ -51,6 +51,7 @@ from app.infrastructure.cache.toroforge_billing_cache import invalidate_billing_
 from app.infrastructure import line_queue
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
 from app.integrations.crm.registry import crm_adapter_for, crm_name
+from app.domain.dental_systems import is_installed
 from app.integrations.practice.registry import practice_keys, practice_provider, practice_system_for, practice_system_name
 from app.models.entities import ClinicIntegrations, RegisteredClinics, Users
 from app.security.encryption import encrypt_secret
@@ -114,7 +115,28 @@ async def settings_page(db, clinic: RegisteredClinics, *, can_edit: bool) -> dic
         },
         "chair_map": clinic.operatory_calendar_map or {},
         "first_load": await first_load.status(db, clinic),
+        "install": await _install(db, clinic),
     }
+
+
+async def _install(db, clinic: RegisteredClinics) -> dict | None:
+    """A dental system installed on the clinic's server: how far its setup has come."""
+    if not is_installed(practice_provider(clinic)):
+        return None
+    from app.services import installed_settings  # it uses this module's checks
+
+    try:
+        return await installed_settings.view(db, clinic)
+    except NotFound:  # registered before its install row could be saved: nothing to show
+        return None
+
+
+def _not_installed(clinic: RegisteredClinics, what: str) -> None:
+    """Keys, a computer and the plain chair map are for a system the clinic connects itself."""
+    if is_installed(practice_provider(clinic)):
+        system = practice_system_name(clinic)
+        raise InvalidRequest(f"{system} is connected through the sync program on the clinic's server, with no {what}. "
+                             f"The {system} part of this page shows each step.")
 
 
 async def _who(db, user_id: UUID | None) -> dict | None:
@@ -133,6 +155,7 @@ async def change_dental_keys(db, clinic: RegisteredClinics, *, developer_key: st
     """Check the keys with the dental system, then save them. A line waiting for new keys
     starts again."""
     _must_be_on(clinic)
+    _not_installed(clinic, "keys to enter")
     who, system = person(by), practice_system_name(clinic)
     keys = {"developer_key": developer_key, "customer_key": customer_key}
     await db.commit()  # end the read transaction: nothing waits on the dental system inside one
@@ -307,6 +330,7 @@ async def change_chair_map(db, clinic: RegisteredClinics, *, chair_map: dict, by
     """Which CRM calendar books which chairs, per appointment status. Changes held for a
     calendar that had no chair go through at their next retry."""
     _must_be_on(clinic)
+    _not_installed(clinic, "chair map to type: its chairs are matched under Chairs and dentists")
     if chair_map == (clinic.operatory_calendar_map or {}):
         return
     clinic.operatory_calendar_map = chair_map
@@ -324,6 +348,7 @@ async def change_computer_name(db, clinic: RegisteredClinics, *, computer_name: 
     to send them from it once the clinic's first load is finished; saving the same name again
     asks again. None removes it, and the system stops sending."""
     _must_be_on(clinic)
+    _not_installed(clinic, "computer to name")
     system = practice_system_name(clinic)
     if await practice_changes.shares_database(db, clinic):
         raise InvalidRequest(f"Your DSO's clinics share one {system} database: the DSO's owner sets the computer "

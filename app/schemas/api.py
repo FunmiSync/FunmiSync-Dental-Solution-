@@ -1,10 +1,11 @@
 from pydantic import BaseModel, EmailStr, ConfigDict, Field, model_validator
+from app.domain import dental_systems
 from datetime import date, time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import re
 from datetime import datetime
 from typing import Optional, Literal
-from typing import Literal, List, Dict,Any
+from typing import Literal, List, Dict, Any, Union
 from uuid import UUID
 
 
@@ -139,6 +140,12 @@ class webhook_response(BaseModel):
     message: str
     clinic: UUID
     crm_type: str
+
+
+class installed_webhook_response(BaseModel):
+    """What NexHealth's webhook is told: what became of its message (taken, written, resend,
+    ignored, ...). Any 2xx tells it the message arrived."""
+    outcome: str
 
 
 class practice_webhook_response(BaseModel):
@@ -340,15 +347,26 @@ class cliniccreate(BaseModel):
     clinic_name : str
     clinic_number : int 
     clinic_timezone : str 
-    od_developer_key : str 
-    od_customer_key : str 
+    # The dental system's keys, for a system the clinic connects with its own (OpenDental). None
+    # for one reached through a program on the clinic's server (app.domain.dental_systems).
+    od_developer_key : str = ""
+    od_customer_key : str = ""
     crm_api_key : str 
     location_id : str 
     calendar_id : str 
-    operatory_calendar_map : Dict[str, List[operatorymap]] = Field ()  
+    # Its chairs, mapped to CRM calendars. Not for a system reached through a program on the
+    # clinic's server: its chairs are matched once it is connected (FumiSync can list them then).
+    operatory_calendar_map : Dict[str, List[operatorymap]] = Field(default_factory=dict)
     # The computer that sends the dental system's changes (as dental_computer_in), if known now.
     # Not for a clinic of a DSO sharing one database: the DSO's computer sends them.
     computer_name: Optional[str] = None
+    # A system reached through a program on the clinic's server: who installs it (clinic_it or
+    # fumisync; for Dentrix Enterprise our install partner does, with the clinic's IT), and the IT contact
+    # FumiSync's team works with: required when anyone but the clinic's own IT installs it alone.
+    installer: Optional[str] = None
+    it_name: Optional[str] = None
+    it_email: Optional[EmailStr] = None
+    it_phone: Optional[str] = None
     # A standalone clinic's Business Associate Agreement, signed by whoever registers it. A DSO's
     # clinic is covered by its DSO's: ignored there.
     baa: Optional[baa_signature_in] = None
@@ -357,17 +375,46 @@ class cliniccreate(BaseModel):
     def valid_clinic(self):
         self.clinic_name = _username(self.clinic_name)
         self.computer_name = computer_name_value(self.computer_name)
-        for field in ("crm_type", "emr_type", "od_developer_key", "od_customer_key", "crm_api_key", "location_id",
-                      "calendar_id"):
+        installed = dental_systems.is_installed(self.emr_type)
+        required = ("crm_type", "emr_type", "crm_api_key", "location_id", "calendar_id")
+        for field in required + (() if installed else ("od_developer_key", "od_customer_key")):
             if not getattr(self, field).strip():
                 raise ValueError(f"{field} is required")
         try:
             ZoneInfo(self.clinic_timezone)
         except (ZoneInfoNotFoundError, ValueError) as exc:
             raise ValueError("clinic_timezone must be an IANA timezone") from exc
-        if self.clinic_number < 0 or not self.operatory_calendar_map:
+        if self.clinic_number < 0:
+            raise ValueError("Clinic number and operatory mapping are invalid")
+        if installed:
+            return self._installed()
+        if self.installer or self.it_name or self.it_email or self.it_phone:
+            raise ValueError("installer and the IT contact are only for a dental system installed on the clinic's server")
+        if not self.operatory_calendar_map:
             raise ValueError("Clinic number and operatory mapping are invalid")
         check_chair_map(self.operatory_calendar_map)
+        return self
+
+    def _installed(self):
+        """A dental system reached through a program on the clinic's server: no keys, computer or
+        chairs yet; who installs it, and the IT contact."""
+        if self.od_developer_key.strip() or self.od_customer_key.strip() or self.computer_name:
+            raise ValueError("This dental system connects through a program on the clinic's server: it takes no "
+                             "keys and no computer name")
+        self.od_developer_key = self.od_customer_key = ""
+        self.operatory_calendar_map = {}  # matched once it is connected
+        with_team = dental_systems.installed_with_team(self.emr_type)
+        installer = (self.installer or (dental_systems.CLINIC_IT if with_team else "")).strip().lower()
+        if installer not in dental_systems.INSTALLERS:
+            raise ValueError("installer must be clinic_it or fumisync")
+        if with_team and installer != dental_systems.CLINIC_IT:
+            raise ValueError("Dentrix Enterprise is installed by our install partner's team with the clinic's IT "
+                             "(installer clinic_it)")
+        self.installer = installer
+        self.it_name = (self.it_name or "").strip()[:120] or None
+        self.it_phone = (self.it_phone or "").strip()[:40] or None
+        if (with_team or installer == dental_systems.FUMISYNC_TEAM) and not (self.it_name and self.it_email):
+            raise ValueError("The IT contact's name and email are required: they are who the program is installed with")
         return self
 
 class clinicout(BaseModel):
@@ -492,7 +539,9 @@ class sync_log_row_out(BaseModel):
     what_happened:str
     direction:Literal["crm_to_od", "od_to_crm"]
     direction_label:str
-    status:Literal["queued", "processing", "retrying", "processed", "failed"]
+    # pending: a dental system that writes later (Dentrix and the others) took it; the clinic's
+    # server has not written it yet. It becomes processed (Synced) or failed.
+    status:Literal["queued", "processing", "retrying", "pending", "processed", "failed"]
     status_label:str
     reason:Optional[str] = None
     event_id: Optional[str] = None
@@ -847,12 +896,20 @@ class notification_out(BaseModel):
     kind "top_up_expired": to whoever started a top-up, when nobody paid it within an hour: it was
     closed and no money was taken (billing.top_up_confirmation). message says how much and which
     wallet; never resolved.
+    kind "dental_server_connected": to the clinic's team, when FumiSync's team connected the server
+    its dental system runs on (services.installed_settings): its chairs are to be matched to
+    calendars on the clinic's settings (link there). Never resolved.
+    kind "booking_not_written": to the clinic's team, when its dental system (Dentrix and the
+    others, written by the program on the clinic's server) did not write a booking or change it had
+    accepted, even once sent again (services.practice_writes). message says when the visit is and
+    what to do; the sync log shows the patient (link there). Never resolved.
     About the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the
     DSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).
     Every other notification has a clinic_id and clinic_name."""
     id: UUID
     kind: Literal["sync_alert", "clinic_switched_off", "clinic_switched_on", "transfer_update",
-                  "wallet_topped_up", "top_up_expired"] = "sync_alert"
+                  "wallet_topped_up", "top_up_expired", "dental_server_connected",
+                  "booking_not_written"] = "sync_alert"
     dso_id: Optional[UUID] = None
     clinic_id: Optional[UUID] = None
     clinic_name: Optional[str] = None
@@ -955,6 +1012,36 @@ class first_load_out(BaseModel):
     failed: Optional[int] = None        # how many stopped for good without reaching the CRM
 
 
+class it_contact_out(BaseModel):
+    name: Optional[str] = None
+    email: str
+    phone: Optional[str] = None
+
+
+class install_settings_out(BaseModel):
+    """A dental system reached through a sync program on the clinic's server
+    (services.installed_settings): how far its setup has come. Times are UTC."""
+    # install: its IT installs the program with the key. booked: it is installed on a session
+    # (session_at: booked for then; None: being booked). chairs: connected, the clinic matches its
+    # chairs. live: chairs matched; first_load says how the first load goes.
+    stage: Literal["install", "booked", "chairs", "live"]
+    installer: Literal["clinic_it", "fumisync"]
+    with_team: bool                       # our install partner installs it with the clinic's IT (Dentrix Enterprise)
+    it: Optional[it_contact_out] = None   # who the key is emailed to, and sessions are booked with
+    install_key: Optional[str] = None     # in full until the clinic is connected; then None
+    install_key_end: Optional[str] = None  # its last 4 characters, once FumiSync's team saved it
+    download_url: Optional[str] = None    # the installer; None: FumiSync's team sends it
+    registered_at: datetime
+    key_saved_at: Optional[datetime] = None
+    key_emailed_at: Optional[datetime] = None
+    session_asked_at: Optional[datetime] = None
+    session_at: Optional[datetime] = None
+    linked_at: Optional[datetime] = None
+    chairs_matched_at: Optional[datetime] = None
+    loaded_at: Optional[datetime] = None      # the first load finished: changes are read since
+    last_read_at: Optional[datetime] = None   # when the last read of its changes that worked began
+
+
 class clinic_settings_out(BaseModel):
     clinic_id: UUID
     clinic_name: str
@@ -964,6 +1051,91 @@ class clinic_settings_out(BaseModel):
     crm: crm_settings_out
     chair_map: Dict[str, List[operatorymap]]
     first_load: first_load_out
+    install: Optional[install_settings_out] = None  # only for a system installed on the clinic's server
+
+
+class it_contact_in(BaseModel):
+    name: str
+    email: EmailStr
+    phone: Optional[str] = None
+
+    @model_validator(mode="after")
+    def valid_contact(self):
+        self.name = self.name.strip()[:120]
+        if not self.name:
+            raise ValueError("name is required")
+        self.phone = (self.phone or "").strip()[:40] or None
+        return self
+
+
+class install_ask_in(BaseModel):
+    """What FumiSync's team should know: good times, who to call."""
+    note: Optional[str] = None
+
+    @model_validator(mode="after")
+    def valid_note(self):
+        self.note = (self.note or "").strip()[:500] or None
+        return self
+
+
+class installed_chair_out(BaseModel):
+    id: int
+    code: str                      # as the dental system names it, e.g. "OP1"
+    name: str                      # its display name, else its code
+    active: bool                   # False: switched off there (listed only while mapped)
+    calendar_id: Optional[str] = None  # the calendar it books onto now; None: books nothing
+
+
+class installed_named_out(BaseModel):
+    id: Union[int, str]
+    name: str
+
+
+class installed_chairs_out(BaseModel):
+    system: str
+    crm: str
+    chairs: List[installed_chair_out]
+    dentists: List[installed_named_out]
+    calendars: Optional[List[installed_named_out]] = None  # None: the CRM did not list them, ask for ids
+    chosen_dentists: Dict[str, int]  # {calendar id: dentist id}
+
+
+class installed_chair_in(BaseModel):
+    chair: int
+    calendar_id: Optional[str] = None  # None or "": the chair books nothing from the CRM
+
+
+class installed_chairs_in(BaseModel):
+    chairs: List[installed_chair_in]
+    dentists: Dict[str, int]       # {calendar id: dentist id}, for every calendar a chair books onto
+
+    @model_validator(mode="after")
+    def valid_choices(self):
+        seen = set()
+        for item in self.chairs:
+            if item.chair <= 0 or item.chair in seen:
+                raise ValueError("Each chair once, by its positive id")
+            seen.add(item.chair)
+            item.calendar_id = (item.calendar_id or "").strip() or None
+            if item.calendar_id and len(item.calendar_id) > 200:
+                raise ValueError("calendar_id is too long")
+        if not any(item.calendar_id for item in self.chairs):
+            raise ValueError("Choose a calendar for at least one chair")
+        cleaned = {}
+        for calendar, dentist in self.dentists.items():
+            if not calendar.strip() or dentist <= 0:
+                raise ValueError("Dentists are chosen by calendar id and positive dentist id")
+            cleaned[calendar.strip()] = dentist
+        self.dentists = cleaned
+        return self
+
+    def chosen(self) -> dict[int, str]:
+        return {item.chair: item.calendar_id for item in self.chairs if item.calendar_id}
+
+
+class installed_chairs_saved_out(BaseModel):
+    started: bool                  # the first load started: the page shows how it goes
+    message: str
 
 
 def _key(value: str, name: str) -> str:
