@@ -26,7 +26,10 @@ Then the dental system sends its changes (practice_changes.first_load_finished).
    retries in the line, and its alert stays open. So live changes may start while some of the
    first load still fails: the settings page tells the two apart (status, Codex review #7,
    2026-12-11). It says copied only once every one went through; until then how many are left,
-   how many failed so far, and in the end how many never could be.
+   how many failed so far, and in the end how many never could be. A row the dental system sent
+   that FumiSync cannot read is left out, as the webhook leaves it out: our team is told, and the
+   page never says every one was copied (review, 2026-12-16). Started again (clinic_switch_on),
+   only the new load's appointments are counted: the earlier one's failures are not this one's.
 
 No system is asked inside a database transaction. A job takes the test or the read for TAKEN_FOR:
 a second job leaves it alone, and should the worker die, the sweep takes it up once that passes.
@@ -115,7 +118,7 @@ async def start_again(db, clinic: RegisteredClinics) -> None:
         load = ClinicFirstLoad(clinic_id=clinic.id)
         db.add(load)
     load.stage, load.test_at, load.untested_since, load.problem = TESTING_KEYS, _now(), None, None
-    load.read_at = load.appointments = load.queued = None
+    load.read_at = load.appointments = load.queued = load.unreadable = None
 
 
 async def due(db) -> list[UUID]:
@@ -293,10 +296,18 @@ async def _queue(db, clinic: RegisteredClinics, events: list[dict], *, first_day
         db.add(inbound)
         queued += 1
     load.appointments, load.queued, load.test_at = len(events) - unreadable, queued, None
+    load.unreadable = unreadable
     await db.commit()
     logger.info("A new clinic's first load joined its line",
                 extra={"clinic_id": str(clinic.id), "from": first_day.isoformat(), "to": last_day.isoformat(),
                        "read": len(events), "queued": queued, "unreadable": unreadable})
+    if unreadable:
+        # Ours to look at: the dental system sent them, FumiSync could not read them.
+        system = practice_system_name(clinic)
+        await sync_alerts.raise_alert(
+            db, clinic, audience=sync_alerts.INTERNAL, code=FIRST_LOAD_UNREADABLE, subject="clinic",
+            message=f"The first load left out {unreadable} of {system}'s appointments FumiSync could not read "
+                    "(the worker's log says why). They were not copied to the CRM.")
     if last_log is not None:
         await logs.publish_change(last_log)  # once: the clinic's sync log page reloads
         await line_queue.wake_clinic(clinic.id)
@@ -391,12 +402,13 @@ async def status(db, clinic: RegisteredClinics) -> dict:
     if load.stage == KEYS_WRONG:
         return {"stage": KEYS_WRONG, "message": load.problem or "", "appointments": None, "left": None}
     if load.stage == LOADING and load.queued is not None:
-        counts = await _outcomes(db, clinic.id)
+        counts = await _outcomes(db, clinic.id, load)
         left = _count(counts, WAITING)
         return {"stage": LOADING, "message": f"Copying the clinic's appointments of the coming {FIRST_LOAD_DAYS} days "
                                              f"from {system} to {crm}: {left} of {load.queued} left."
-                                             + _failing_so_far(counts),
-                "appointments": load.queued, "left": left, "failed": _count(counts, NOT_COPIED)}
+                                             + _failing_so_far(counts) + _left_out(load, system),
+                "appointments": load.queued, "left": left, "failed": _count(counts, NOT_COPIED),
+                "unreadable": _unreadable(load)}
     if load.stage == LOADING:
         return {"stage": LOADING, "message": load.problem or f"Reading the clinic's appointments from {system}.",
                 "appointments": None, "left": None}
@@ -409,30 +421,51 @@ async def _after_live_changes_started(db, clinic: RegisteredClinics, load: Clini
     """The dental system sends its changes: whether every appointment of the first load reached the
     CRM is another matter. Copied only when every one went through (processed, or a newer change
     went through instead)."""
-    counts = await _outcomes(db, clinic.id)
+    counts = await _outcomes(db, clinic.id, load)
     total = load.queued if load is not None and load.queued is not None else sum(counts.values())
-    left, failed = _count(counts, WAITING), _count(counts, NOT_COPIED)
+    left, failed, unread = _count(counts, WAITING), _count(counts, NOT_COPIED), _unreadable(load)
     live = f" New changes in {system} already go to {crm}."
     if left:
         return {"stage": LOADING, "message": f"Copying the clinic's appointments of the coming {FIRST_LOAD_DAYS} days "
                                              f"from {system} to {crm}: {left} of {total} left."
-                                             + _failing_so_far(counts) + live,
-                "appointments": total, "left": left, "failed": failed}
-    if failed:
-        return {"stage": INCOMPLETE, "message": f"{total - failed} of the clinic's {total} appointments of the coming "
-                                                f"{FIRST_LOAD_DAYS} days were copied from {system} to {crm}; {failed} "
-                                                f"could not be. The sync log says which, and why." + live,
-                "appointments": total, "left": 0, "failed": failed}
+                                             + _failing_so_far(counts) + _left_out(load, system) + live,
+                "appointments": total, "left": left, "failed": failed, "unreadable": unread}
+    if failed or unread:
+        missing = ([f"{failed} could not be: the sync log says which, and why"] if failed else []) + (
+            [f"{unread} could not be read from {system}, so they were left out: FumiSync's team was told"]
+            if unread else [])
+        return {"stage": INCOMPLETE, "message": f"{total - failed} of the clinic's {total + unread} appointments of the "
+                                                f"coming {FIRST_LOAD_DAYS} days were copied from {system} to {crm}; "
+                                                + "; ".join(missing) + "." + live,
+                "appointments": total, "left": 0, "failed": failed, "unreadable": unread}
     return {"stage": DONE, "message": f"The clinic's appointments of the coming {FIRST_LOAD_DAYS} days were "
                                       f"copied from {system} to {crm}.",
-            "appointments": load.queued if load else None, "left": 0, "failed": 0}
+            "appointments": load.queued if load else None, "left": 0, "failed": 0, "unreadable": 0}
 
 
-async def _outcomes(db, clinic_id: UUID) -> dict[str, int]:
-    """How many of the clinic's first-load appointments are in each state of its line."""
-    rows = await db.execute(select(InboundEvent.processing_status, func.count()).where(
-        InboundEvent.clinic_id == clinic_id, InboundEvent.first_load.is_(True)).group_by(InboundEvent.processing_status))
+async def _outcomes(db, clinic_id: UUID, load: ClinicFirstLoad | None) -> dict[str, int]:
+    """How many of the clinic's first-load appointments are in each state of its line: this load's
+    only, each dated when it read them (clinic_line.practice_entry). A load started again counts
+    none of the earlier one's (review, 2026-12-16); one not read yet, none at all. A clinic
+    registered before clinic_first_loads existed: all of them."""
+    which = [InboundEvent.clinic_id == clinic_id, InboundEvent.first_load.is_(True)]
+    if load is not None:
+        if load.read_at is None:
+            return {}
+        which.append(InboundEvent.received_at >= load.read_at)
+    rows = await db.execute(select(InboundEvent.processing_status, func.count()).where(*which)
+                            .group_by(InboundEvent.processing_status))
     return {status: count for status, count in rows.all()}
+
+
+def _unreadable(load: ClinicFirstLoad | None) -> int:
+    return (load.unreadable or 0) if load is not None else 0
+
+
+def _left_out(load: ClinicFirstLoad | None, system: str) -> str:
+    unread = _unreadable(load)
+    return (f" {unread} could not be read from {system}, so they are left out: FumiSync's team was told."
+            if unread else "")
 
 
 def _count(counts: dict[str, int], statuses) -> int:

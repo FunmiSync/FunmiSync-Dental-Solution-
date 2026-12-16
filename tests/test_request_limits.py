@@ -1,6 +1,7 @@
 """Whose bucket a request counts in, and the CSRF check's answer to odd tokens (Codex review,
 2026-12-09)."""
 from collections import Counter
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -21,10 +22,20 @@ from app.security.csrf import verify_csrf
 CLINIC_A, CLINIC_B, DSO = str(uuid4()), str(uuid4()), str(uuid4())
 
 
-def request(path, *, method="POST", ip="203.0.113.7", token=None):
+def request(path, *, method="POST", ip="203.0.113.7", token=None, body=b""):
     headers = [(b"authorization", f"Bearer {token}".encode())] if token else []
+    sent = [{"type": "http.request", "body": body, "more_body": False}]
+
+    async def receive():
+        return sent.pop(0) if sent else {"type": "http.disconnect"}
     return Request({"type": "http", "method": method, "path": path, "root_path": "", "scheme": "https",
-                    "server": ("api.example", 443), "headers": headers, "query_string": b"", "client": (ip, 5000)})
+                    "server": ("api.example", 443), "headers": headers, "query_string": b"", "client": (ip, 5000)},
+                   receive)
+
+
+def nexhealth(subdomain="green-river", location=361482):
+    return json.dumps({"subdomain": subdomain, "event_name": "appointment_updated",
+                       "data": {"appointment": {"id": 1, "location_id": location}}}).encode()
 
 
 class BucketTests(unittest.TestCase):
@@ -92,6 +103,40 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.send(f"/webhook/practice/opendental/{CLINIC_B}"), 200)
         self.assertEqual(await self.send(f"/webhook/ghl/{CLINIC_A}"), 200)
         self.assertEqual(await self.send("/health/ready", method="GET"), 200)
+
+
+    async def test_nexhealths_one_address_counts_each_practice_on_its_own(self):
+        # Review, 2026-12-16: 100 practices' messages from NexHealth's one IP, then the 101st refused.
+        for n in range(RATE_LIMIT_MAX_REQUESTS + 20):
+            self.assertEqual(await self.send("/webhook/practice/nexhealth", body=nexhealth(f"practice-{n}")), 200)
+        for _ in range(RATE_LIMIT_MAX_REQUESTS):
+            await self.send("/webhook/practice/nexhealth", body=nexhealth())
+        self.assertEqual(await self.send("/webhook/practice/nexhealth", body=nexhealth()), 429)  # its own limit
+        self.assertEqual(await self.send("/webhook/practice/nexhealth", body=nexhealth(location=361483)), 200)
+        self.assertEqual(await self.send("/webhook/practice/nexhealth", body=nexhealth(), ip="198.51.100.9"), 200)
+
+    async def test_a_nexhealth_message_naming_no_practice_counts_in_one_bucket_and_never_crashes(self):
+        limiter = RateLimitMiddleware(AsyncMock())
+        for body in (b"", b"not json", b"[1]", json.dumps({"subdomain": "Bad Name!"}).encode(), b"[" * 100000,
+                     json.dumps({"subdomain": "a", "data": {"appointment": {"location_id": "9" * 5000}}}).encode()):
+            with self.subTest(body=body[:30]):
+                bucket = await limiter._identifier(request("/webhook/practice/nexhealth", body=body))
+                self.assertIn(bucket, ("webhook:practice:nexhealth:unread:ip:203.0.113.7",
+                                       "webhook:practice:nexhealth:a:ip:203.0.113.7"))
+
+    async def test_the_route_still_reads_the_body_the_limiter_read(self):
+        from fastapi import FastAPI, Request as FastRequest
+        import httpx
+        app = FastAPI()
+        app.add_middleware(RateLimitMiddleware)
+
+        @app.post("/webhook/practice/nexhealth")
+        async def hook(request: FastRequest):
+            return {"read": (await request.body()).decode()}
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://api.example") as client:
+            answer = await client.post("/webhook/practice/nexhealth", content=nexhealth())
+        self.assertEqual(answer.json()["read"], nexhealth().decode())
+        self.assertIn("rl:webhook:practice:nexhealth:green-river:361482:ip:127.0.0.1", self.counts)
 
 
 class CsrfTests(unittest.TestCase):

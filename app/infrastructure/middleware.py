@@ -1,4 +1,6 @@
+import json
 import logging
+import re
 from typing import Callable
 import uuid
 from uuid import UUID
@@ -15,13 +17,18 @@ log = logging.getLogger(__name__)
 RATE_LIMIT_MAX_REQUESTS = 100
 RATE_LIMIT_WINDOW_SECONDS = 60
 
+# NexHealth sends every practice's messages to one address; the practice is named in the body.
+NEXHEALTH_WEBHOOK = "/webhook/practice/nexhealth"
+NEXHEALTH_BODY_READ = 256 * 1024  # a message larger than this is not read for its practice
+_SUBDOMAIN = re.compile(r"[a-z0-9][a-z0-9-]{0,99}")
+
 class RateLimitMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request:Request, call_next: Callable,)-> Response: 
         request_id = str(uuid.uuid4())
         request.state.request_id = request_id
         
     
-        identifier = self._get_identifier(request)
+        identifier = await self._identifier(request)
         key = f"rl:{identifier}"
         try: 
             current_count = await increment_window(async_redis, key, RATE_LIMIT_WINDOW_SECONDS)
@@ -54,6 +61,19 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         response.headers["X-Request-ID"] = request_id
         return response 
     
+
+    async def _identifier(self, request: Request) -> str:
+        """NexHealth's one address carries every practice's messages: each practice (subdomain and
+        location, read from the body) has its own bucket, per sender IP like every feed, so a busy
+        practice never holds up another's (review, 2026-12-16: the 101st delivery of 100
+        practices was refused). The route reads the same body after."""
+        if request.method == "POST" and request.url.path.rstrip("/") == NEXHEALTH_WEBHOOK:
+            try:
+                feed = await nexhealth_feed(request)
+            except Exception:  # the body could not be read: counted, never a crash
+                feed = "practice:nexhealth:unread"
+            return f"webhook:{feed}:ip:{self._get_client_ip(request)}"
+        return self._get_identifier(request)
 
     def _get_identifier(self, request : Request) -> str :
         """Whose bucket a request counts in (Codex review, 2026-12-09). Health checks and each
@@ -109,6 +129,34 @@ def webhook_feed(method: str, path: str) -> str | None:
         return f"practice:{clinic_id}" if clinic_id else None
     clinic_id = _uuid(parts[2]) if len(parts) == 3 else None
     return f"crm:{clinic_id}" if clinic_id else None
+
+
+async def nexhealth_feed(request: Request) -> str:
+    """The practice a NexHealth message is for, as its bucket's name; one bucket for what names
+    none (or is too large to read for it)."""
+    unread = "practice:nexhealth:unread"
+    length = request.headers.get("content-length")
+    if length is not None and (not length.isdigit() or len(length) > 12 or int(length) > NEXHEALTH_BODY_READ):
+        return unread
+    body = await request.body()
+    if len(body) > NEXHEALTH_BODY_READ:
+        return unread
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return unread
+    if not isinstance(data, dict):
+        return unread
+    subdomain = data.get("subdomain")
+    payload = data.get("data")
+    appointment = payload.get("appointment") if isinstance(payload, dict) else None
+    location = appointment.get("location_id") if isinstance(appointment, dict) else None
+    if not isinstance(subdomain, str) or not _SUBDOMAIN.fullmatch(subdomain.strip().lower()):
+        return unread
+    location = str(location).strip() if isinstance(location, (int, str)) and not isinstance(location, bool) else ""
+    if not location.isdigit() or len(location) > 20:
+        return f"practice:nexhealth:{subdomain.strip().lower()}"
+    return f"practice:nexhealth:{subdomain.strip().lower()}:{int(location)}"
 
 
 def _uuid(text: str) -> str | None:

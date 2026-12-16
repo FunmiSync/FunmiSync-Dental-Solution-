@@ -26,6 +26,10 @@ from app.services.audit_logs import Actor, money, money_log, record_audit, recor
 
 
 NO_ID_REASON = "ToroForge did not return the payment's transaction ID"
+# Toronet's history of the project wallet, newest first: the client's first read (its default
+# count), then deeper reads while a full one does not hold the payment (review, 2026-12-16).
+FIRST_HISTORY_READ = 100
+DEEPER_HISTORY_READS = (1_000, 10_000)
 
 
 class StartWithoutId(ToroForgeError):
@@ -551,10 +555,25 @@ class ToroForgeFundingService:
 
     async def money_arrived(self, payment: PaymentTransaction, record: dict[str, Any]) -> dict[str, Any] | None:
         """Ask Toronet whether the money of a payment ToroForge calls paid is in the project wallet:
-        its line, or None. Raises when Toronet does not answer (nothing is decided on that)."""
-        rows = await self.payment_client.get_address_history(address=self.paid_to(payment),
-                                                             currency=payment.currency.strip().upper())
-        return self.toronet_line(rows, payment=payment, record=record)
+        its line, or None. Raises when Toronet does not answer (nothing is decided on that).
+
+        The project wallet takes every clinic's top-ups, and Toronet answers with its newest lines
+        only: a payment checked late may be past the first read (review, 2026-12-16: only the newest
+        100 were read). A full read without it is read again deeper; one shorter than asked is the
+        whole history, so the money is not there. Still full at the deepest read: raises, as
+        not found there is not "not there"."""
+        address, currency = self.paid_to(payment), payment.currency.strip().upper()
+        asked, deeper = FIRST_HISTORY_READ, iter(DEEPER_HISTORY_READS)
+        rows = await self.payment_client.get_address_history(address=address, currency=currency)
+        while True:
+            line = self.toronet_line(rows, payment=payment, record=record)
+            if line is not None or len(rows) < asked:
+                return line
+            asked = next(deeper, None)
+            if asked is None:
+                raise ToroForgeValidationError(
+                    "This payment is older than the part of Toronet's history FumiSync reads; a person must check it")
+            rows = await self.payment_client.get_address_history(address=address, currency=currency, count=asked)
 
 
     async def record_verified_funding_success(

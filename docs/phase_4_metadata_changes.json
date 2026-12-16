@@ -151,7 +151,7 @@
     ]
   },
   "clinic_first_loads": {
-    "ddl": "\nCREATE TABLE clinic_first_loads (\n\tclinic_id UUID NOT NULL, \n\tstage VARCHAR DEFAULT 'testing_keys' NOT NULL, \n\ttest_at TIMESTAMP WITH TIME ZONE, \n\tuntested_since TIMESTAMP WITH TIME ZONE, \n\tproblem TEXT, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tappointments INTEGER, \n\tqueued INTEGER, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tUNIQUE (clinic_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "ddl": "\nCREATE TABLE clinic_first_loads (\n\tclinic_id UUID NOT NULL, \n\tstage VARCHAR DEFAULT 'testing_keys' NOT NULL, \n\ttest_at TIMESTAMP WITH TIME ZONE, \n\tuntested_since TIMESTAMP WITH TIME ZONE, \n\tproblem TEXT, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tappointments INTEGER, \n\tqueued INTEGER, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tunreadable INTEGER, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tUNIQUE (clinic_id), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
     "indexes": [
       "CREATE UNIQUE INDEX ix_clinic_first_loads_id ON clinic_first_loads (id)"
     ]
@@ -221,11 +221,19 @@
     ]
   },
   "practice_writes": {
-    "ddl": "\nCREATE TABLE practice_writes (\n\tclinic_id UUID NOT NULL, \n\tsync_log_id UUID, \n\tappointment_id UUID, \n\tkind VARCHAR(10) NOT NULL, \n\tapt_num BIGINT NOT NULL, \n\tsent JSON NOT NULL, \n\tstarts_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tsent_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tstate VARCHAR(10) NOT NULL, \n\tresends INTEGER DEFAULT '0' NOT NULL, \n\treplaced BIGINT, \n\tanswer VARCHAR(60), \n\tsettled_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_practice_write_kind CHECK (kind IN ('create', 'change')), \n\tCONSTRAINT ck_practice_write_state CHECK (state IN ('pending', 'resend', 'written', 'failed')), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(sync_log_id) REFERENCES appointment_sync_logs (id) ON DELETE SET NULL, \n\tFOREIGN KEY(appointment_id) REFERENCES appointments (id) ON DELETE SET NULL\n)\n\n",
+    "ddl": "\nCREATE TABLE practice_writes (\n\tclinic_id UUID NOT NULL, \n\tsync_log_id UUID, \n\tappointment_id UUID, \n\tkind VARCHAR(10) NOT NULL, \n\tapt_num BIGINT NOT NULL, \n\tsent JSON NOT NULL, \n\tstarts_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tsent_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tstate VARCHAR(10) NOT NULL, \n\tresends INTEGER DEFAULT '0' NOT NULL, \n\treplaced BIGINT, \n\tanswer VARCHAR(60), \n\tsettled_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tanswered_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_practice_write_kind CHECK (kind IN ('create', 'change')), \n\tCONSTRAINT ck_practice_write_state CHECK (state IN ('pending', 'resend', 'written', 'failed')), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(sync_log_id) REFERENCES appointment_sync_logs (id) ON DELETE SET NULL, \n\tFOREIGN KEY(appointment_id) REFERENCES appointments (id) ON DELETE SET NULL\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_practice_writes_clinic_apt ON practice_writes (clinic_id, apt_num)",
       "CREATE INDEX ix_practice_writes_open ON practice_writes (state, sent_at) WHERE state IN ('pending', 'resend')",
       "CREATE UNIQUE INDEX ix_practice_writes_id ON practice_writes (id)"
+    ]
+  },
+  "practice_write_answers": {
+    "ddl": "\nCREATE TABLE practice_write_answers (\n\tclinic_id UUID NOT NULL, \n\tapt_num BIGINT NOT NULL, \n\tkind VARCHAR(10) NOT NULL, \n\tresult VARCHAR(20), \n\tshown JSON NOT NULL, \n\treceived_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\thappened_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_practice_write_answer_kind CHECK (kind IN ('create', 'change')), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_practice_write_answers_clinic_apt ON practice_write_answers (clinic_id, apt_num, kind)",
+      "CREATE INDEX ix_practice_write_answers_received ON practice_write_answers (received_at)",
+      "CREATE UNIQUE INDEX ix_practice_write_answers_id ON practice_write_answers (id)"
     ]
   }
 }

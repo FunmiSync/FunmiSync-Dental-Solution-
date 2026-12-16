@@ -75,6 +75,26 @@ class OutcomeTests(unittest.TestCase):
             dashboard.check_range(14)
 
 
+class RefilledTests(unittest.TestCase):
+    def visit(self, start, minutes, *, status=SCHEDULED, booked=None):
+        changed = (booked or NOW) - timedelta(days=1)
+        return dashboard.Visit(id=uuid4(), clinic_id=uuid4(), pat_id=uuid4(), status=status, broken_kind=None,
+                               booked_by=None, booked_at=booked or NOW, times_moved=0, new_patient=None, calendar_id="c",
+                               start=start, end=start + timedelta(minutes=minutes), changed_at=changed, created_at=changed)
+
+    def test_time_two_new_visits_share_is_counted_once(self):
+        freed = self.visit(wall(-1, 10), 60, status=BROKEN)
+        freed.changed_at = NOW - timedelta(days=2)
+        both_halves = [self.visit(wall(-1, 10), 30), self.visit(wall(-1, 10), 30)]  # one chair, two bookings
+        self.assertEqual(dashboard._refilled_minutes(freed, [freed, *both_halves]), 30)
+        overlapping = [self.visit(wall(-1, 10), 40), self.visit(wall(-1, 10, 20), 30)]  # 10:00-10:40, 10:20-10:50
+        self.assertEqual(dashboard._refilled_minutes(freed, [freed, *overlapping]), 50)
+        apart = [self.visit(wall(-1, 9, 30), 45), self.visit(wall(-1, 10, 45), 60)]  # 10:00-10:15 and 10:45-11:00
+        self.assertEqual(dashboard._refilled_minutes(freed, [freed, *apart]), 30)
+        booked_before = [self.visit(wall(-1, 10), 60, booked=NOW - timedelta(days=3))]  # there before it broke
+        self.assertEqual(dashboard._refilled_minutes(freed, [freed, *booked_before]), 0)
+
+
 class TrackingTests(unittest.TestCase):
     def test_a_move_is_counted_when_the_time_changes_only(self):
         row = SimpleNamespace(start_time="", times_moved=0)

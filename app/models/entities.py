@@ -417,6 +417,8 @@ class ClinicFirstLoad(Base, Autoid):
     appointments: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # read in its days
     queued: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # of those, joined the clinic's line
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    # Read in its days, but not in a shape FumiSync can read: left out, so not copied (f4a100000023).
+    unreadable: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
 
@@ -472,6 +474,9 @@ class PracticeWrite(Base, Autoid):
     state: pending (waiting for the system's word), resend (it said not written: sent once more
     by the sweep), written, failed. resends: how many times it was sent again (at most
     practice_writes.RESENDS). replaced: the id of the booking this one was sent again in place of.
+    sent_at: when it was (last) sent, from the moment sending began. answered_at: when the newest
+    word it took happened, as the system dates it (f4a100000023): a word dated before it was sent
+    is about an earlier write, and one not after this is a repeat (review, 2026-12-16).
     """
     __tablename__ = "practice_writes"
     clinic_id: Mapped[uuid.UUID] = mapped_column(
@@ -491,6 +496,7 @@ class PracticeWrite(Base, Autoid):
     answer: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
     settled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    answered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         CheckConstraint("kind IN ('create', 'change')", name="ck_practice_write_kind"),
@@ -498,6 +504,33 @@ class PracticeWrite(Base, Autoid):
         Index("ix_practice_writes_clinic_apt", "clinic_id", "apt_num"),
         Index("ix_practice_writes_open", "state", "sent_at",
               postgresql_where=text("state IN ('pending', 'resend')")),
+    )
+
+
+class PracticeWriteAnswer(Base, Autoid):
+    """What the dental system said of a write before FumiSync had saved it (f4a100000023; review,
+    2026-12-16): the clinic's server can write a booking before FumiSync has noted it Pending, and
+    its word would be lost. Kept an hour (practice_writes.KEEP), until the write it answers takes it.
+
+    kind: create or change, as PracticeWrite. result: complete, failed, timed_out or incomplete;
+    None for an appointment_updated that only shows the appointment. shown: the appointment as the
+    word showed it, only what it is read by (start_time, end_time, operatory_id, cancelled), no
+    patient details. happened_at: when it happened, as the system dates it (None: not said).
+    """
+    __tablename__ = "practice_write_answers"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    apt_num: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    kind: Mapped[str] = mapped_column(String(10), nullable=False)
+    result: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    shown: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    happened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('create', 'change')", name="ck_practice_write_answer_kind"),
+        Index("ix_practice_write_answers_clinic_apt", "clinic_id", "apt_num", "kind"),
+        Index("ix_practice_write_answers_received", "received_at"),
     )
 
 class Patients(Base, Autoid):

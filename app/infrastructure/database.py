@@ -151,6 +151,9 @@ REQUIRED_SCHEMA = (
     "SELECT dentists FROM clinic_integrations LIMIT 0",  # f4a100000022
     "SELECT clinic_id, installer, it_name, it_email, it_phone, install_key, key_saved_at, key_emailed_at, "
     "session_asked_at, session_at, linked_at FROM practice_installs LIMIT 0",  # f4a100000022
+    "SELECT clinic_id, apt_num, kind, result, shown, received_at, happened_at FROM practice_write_answers LIMIT 0",
+    "SELECT answered_at FROM practice_writes LIMIT 0",  # f4a100000023
+    "SELECT unreadable FROM clinic_first_loads LIMIT 0",  # f4a100000023
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or

@@ -30,6 +30,10 @@ carries instead (cancel_by_link, owner 2026-12-12).
 
 A link paid after it expired or was cancelled is still credited: such a top-up is asked about once
 every LATE_CHECK_EVERY for LATE_FOR more, and added should the payment show up ("arrived late").
+
+Each sweep asks first about the pending top-ups asked about least recently, those never asked before
+any (review, 2026-12-16): oldest first, the few that stay unsettled for long (paid, their money not
+on Toronet) were asked before a new one every time, and a sweep cut short never reached the new one.
 """
 import hmac
 import logging
@@ -58,6 +62,7 @@ FIRST_CHECK_AFTER = timedelta(minutes=10)
 EXPIRE_AFTER = timedelta(hours=1)  # the owner's choice, 2026-12-10
 LATE_FOR = timedelta(days=7)
 LATE_CHECK_EVERY = timedelta(hours=1)
+EPOCH = datetime.min.replace(tzinfo=timezone.utc)
 
 # The payment's and the ledger's failure reason; the wallet's activity says "Expired" or "Cancelled".
 EXPIRED = "No payment reached ToroForge within an hour; no money was taken"
@@ -82,6 +87,28 @@ def _closed_unpaid(payment: PaymentTransaction) -> bool:
             and (payment.details or {}).get("stage") in (EXPIRED_STAGE, CANCELLED_STAGE))
 
 
+def _last_looked(payment: PaymentTransaction) -> datetime:
+    """When the sweep last asked about a pending top-up (EPOCH: never)."""
+    looked = (payment.details or {}).get("looked_at")
+    try:
+        return as_utc(datetime.fromisoformat(looked)) if looked else EPOCH
+    except (TypeError, ValueError):
+        return EPOCH
+
+
+async def _looked(db: AsyncSession, payment: PaymentTransaction, now: datetime) -> bool:
+    """A pending top-up is being asked about now: noted under its lock, so the payer's own check is
+    never overwritten. False: it was settled meanwhile."""
+    payment = await db.scalar(select(PaymentTransaction).where(PaymentTransaction.id == payment.id)
+                              .with_for_update().execution_options(populate_existing=True))
+    if payment is None or payment.status != PaymentTransactionStatus.PENDING:
+        await db.commit()
+        return False
+    payment.details = {**(payment.details or {}), "looked_at": now.isoformat()}
+    await db.commit()
+    return True
+
+
 def _last_asked(payment: PaymentTransaction) -> datetime:
     asked = (payment.details or {}).get("checked_at")
     try:
@@ -91,15 +118,17 @@ def _last_asked(payment: PaymentTransaction) -> datetime:
 
 
 async def due(db: AsyncSession, *, now: datetime | None = None) -> list[UUID]:
-    """Top-ups to ask ToroForge about now: pending ones whose checkout link came back, and ones
-    closed unpaid (expired or cancelled) still watched for a late payment whose hourly look is due."""
+    """Top-ups to ask ToroForge about now: pending ones whose checkout link came back, least
+    recently asked first, and ones closed unpaid (expired or cancelled) still watched for a late
+    payment whose hourly look is due."""
     now = now or _now()
-    pending = (await db.scalars(select(PaymentTransaction.id).where(
+    pending = list((await db.scalars(select(PaymentTransaction).where(
         PaymentTransaction.purpose == "wallet_funding",
         PaymentTransaction.status == PaymentTransactionStatus.PENDING,
         PaymentTransaction.external_payment_id.is_not(None),
         PaymentTransaction.created_at <= now - FIRST_CHECK_AFTER,
-    ).order_by(PaymentTransaction.created_at))).all()
+    ).order_by(PaymentTransaction.created_at))).all())
+    pending.sort(key=_last_looked)  # stable: those never asked stay oldest first
     watched = (await db.scalars(select(PaymentTransaction).where(
         PaymentTransaction.purpose == "wallet_funding",
         PaymentTransaction.status == PaymentTransactionStatus.CANCELED,
@@ -108,7 +137,7 @@ async def due(db: AsyncSession, *, now: datetime | None = None) -> list[UUID]:
     ).order_by(PaymentTransaction.created_at))).all()
     late = [payment.id for payment in watched
             if _closed_unpaid(payment) and _last_asked(payment) <= now - LATE_CHECK_EVERY]
-    return [*pending, *late]
+    return [*(payment.id for payment in pending), *late]
 
 
 async def any_due(db: AsyncSession) -> bool:
@@ -140,6 +169,8 @@ async def check(db: AsyncSession, payment_id: UUID, payments, *, now: datetime |
     late = _closed_unpaid(payment)
     if payment.status != PaymentTransactionStatus.PENDING and not late:
         return SETTLED  # the payer's own check, or another sweep, settled it meanwhile
+    if not late and not await _looked(db, payment, now):
+        return SETTLED
     log_ctx = {"payment_transaction_id": str(payment.id), "external_payment_id": payment.external_payment_id}
     wallet = await db.get(Wallet, payment.wallet_id) if payment.wallet_id else None
     if wallet is None:

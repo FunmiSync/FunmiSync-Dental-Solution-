@@ -173,7 +173,7 @@ class NexHealthPractice:
     def __init__(self, client: NexHealthApi, *, tz, dentists: Mapping[int, int]):
         self.client = client
         self.tz = tz
-        self.dentists = dict(dentists)
+        self.chair_dentists = dict(dentists)  # not self.dentists: that is the method below
 
     @classmethod
     def for_clinic(cls, clinic, keys, *, allow_switched_off: bool = False) -> "NexHealthPractice":
@@ -374,7 +374,7 @@ class NexHealthPractice:
     # -------------------------------------------------- helpers
 
     def _dentist(self, chair: int) -> int:
-        dentist = self.dentists.get(chair)
+        dentist = self.chair_dentists.get(chair)
         if dentist is None:
             raise RequestRefused(f"No dentist is chosen for the CRM calendar of chair {chair}",
                                  for_clinic=f"No dentist is chosen for the CRM calendar that books chair {chair}, and "
@@ -384,13 +384,13 @@ class NexHealthPractice:
 
     def _any_dentist(self) -> int:
         """The dentist a new patient is taken in with: the one most chairs book with."""
-        if not self.dentists:
+        if not self.chair_dentists:
             raise RequestRefused("No dentist is chosen for the clinic's CRM calendars",
                                  for_clinic=f"No dentist is chosen for the clinic's CRM calendars, and {self.name} "
                                             "takes every new patient in with one. Choose one under Chairs and "
                                             "dentists on the clinic's settings page: the booking is tried again.")
         counts: dict[int, int] = {}
-        for dentist in self.dentists.values():
+        for dentist in self.chair_dentists.values():
             counts[dentist] = counts.get(dentist, 0) + 1
         return max(sorted(counts), key=lambda dentist: counts[dentist])
 
