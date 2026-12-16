@@ -451,10 +451,19 @@ class OpenDentalWebhookTests(unittest.TestCase):
                                                  body={"PatNum": 1}), [])
         self.assertEqual(self.events.read_events(headers={"Event-Type": "WatchTable: Patient"}, body=[{"PatNum": 1}]), [])
 
-    def test_a_row_that_cannot_be_read_is_left_out_not_refused(self):
+    def test_every_row_of_a_watched_table_reaches_the_intake_read_or_not(self):
+        # The intake holds the ones it cannot read for our team (services.quarantine): none is dropped here.
         rows = [od_row(apt_num=1), {"AptNum": 2, "AptDateTime": "soon"}, "not a row", od_row(apt_num=3, pattern="")]
         events = self.events.read_events(headers={}, body=rows)
-        self.assertEqual([event["row"]["AptNum"] for event in events], [1])
+        self.assertEqual([event["row"] for event in events], rows)
+        readable = []
+        for event in events:
+            try:
+                readable.append(self.events.to_change(event).appointment_id)
+            except UnexpectedAnswer:
+                pass
+        self.assertEqual(readable, [1])
+        self.assertEqual(self.events.read_events(headers={}, body=None), [])
 
 
 class OpenDentalPatientAndBreakTests(unittest.IsolatedAsyncioTestCase):

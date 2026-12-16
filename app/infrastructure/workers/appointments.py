@@ -21,7 +21,7 @@ from app.infrastructure.providers.toroforge.config import get_toroforge_config
 from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
 from app.infrastructure.queue import async_redis
 from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, practice_polling, \
-    practice_writes, signup
+    practice_writes, quarantine, signup
 from app.services import reconciliation_service as reconciliation
 from app.services.billing import project_wallet, top_up_confirmation
 
@@ -56,6 +56,7 @@ async def sweep() -> dict:
     await _look_after_dental_changes()
     await _read_installed_changes()
     await _resend_unwritten()
+    await _look_after_held_rows()
     await _ring_first_loads()
     await _ring_stuck_actions()
     await _forget_old_account_rows()
@@ -163,6 +164,19 @@ async def _resend_unwritten() -> None:
             logger.info("Unwritten dental-system writes looked after", extra=done)
     except Exception:
         logger.exception("Could not send again what the dental systems did not write")
+
+
+async def _look_after_held_rows() -> None:
+    """Rows a dental system sent that FumiSync could not read, held for our team: replays settled
+    once their changes went through, our team told before one is removed, and removed once kept
+    as long as allowed (quarantine.sweep). Its trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            done = await quarantine.sweep(db)
+        if any(done.values()):
+            logger.info("Held dental-system rows looked after", extra=done)
+    except Exception:
+        logger.exception("Could not look after the held dental-system rows")
 
 
 def stop_practice_changes_job(clinic_id: UUID):

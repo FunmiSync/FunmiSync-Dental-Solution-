@@ -235,5 +235,15 @@
       "CREATE INDEX ix_practice_write_answers_received ON practice_write_answers (received_at)",
       "CREATE UNIQUE INDEX ix_practice_write_answers_id ON practice_write_answers (id)"
     ]
+  },
+  "quarantined_rows": {
+    "ddl": "\nCREATE TABLE quarantined_rows (\n\tclinic_id UUID, \n\tdso_id UUID, \n\tsource VARCHAR(12) NOT NULL, \n\tprovider VARCHAR(30) NOT NULL, \n\tfingerprint VARCHAR(64) NOT NULL, \n\tpayload TEXT, \n\treason VARCHAR(300) NOT NULL, \n\tstate VARCHAR(12) DEFAULT 'held' NOT NULL, \n\tcopies INTEGER DEFAULT '1' NOT NULL, \n\tattempts INTEGER DEFAULT '0' NOT NULL, \n\tevent_ids JSON, \n\tfirst_load_read_at TIMESTAMP WITH TIME ZONE, \n\treceived_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tlast_seen_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\texpires_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tescalated_at TIMESTAMP WITH TIME ZONE, \n\treplayed_at TIMESTAMP WITH TIME ZONE, \n\tsettled_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_quarantined_row_state CHECK (state IN ('held', 'replaying', 'recovered', 'expired', 'dropped')), \n\tCONSTRAINT ck_quarantined_row_source CHECK (source IN ('changes', 'message', 'first_load')), \n\tCONSTRAINT ck_quarantined_row_whose CHECK (clinic_id IS NOT NULL OR dso_id IS NOT NULL OR source = 'message'), \n\tCONSTRAINT ck_quarantined_row_settled CHECK (state IN ('held', 'replaying') OR payload IS NULL), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_quarantined_rows_clinic ON quarantined_rows (clinic_id)",
+      "CREATE INDEX ix_quarantined_rows_dso ON quarantined_rows (dso_id)",
+      "CREATE INDEX ix_quarantined_rows_state_expires ON quarantined_rows (state, expires_at)",
+      "CREATE UNIQUE INDEX ix_quarantined_rows_id ON quarantined_rows (id)",
+      "CREATE UNIQUE INDEX uq_quarantined_rows_open_fingerprint ON quarantined_rows (fingerprint) WHERE state IN ('held', 'replaying')"
+    ]
   }
 }

@@ -340,7 +340,8 @@ class ModelMetadataTests(unittest.TestCase):
         # + DsoPracticeFeed
         # + ClinicFirstLoad (f4a100000013) - WalletCreationRequest (f4a100000019: a wallet is made in one step)
         # + agreement_acceptances (f4a100000021), practice_installs and practice_writes (f4a100000022)
-        self.assertEqual(len(Base.registry.mappers), 32)  # + practice_write_answers (f4a100000023)
+        # + practice_write_answers (f4a100000023)
+        self.assertEqual(len(Base.registry.mappers), 33)  # + quarantined_rows (f4a100000024)
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -385,7 +386,9 @@ class ModelMetadataTests(unittest.TestCase):
                                         # each booking or change a server-installed system writes later (f4a100000022)
                                         "practice_writes",
                                         # the system's word on a write that came before it was saved (f4a100000023)
-                                        "practice_write_answers"})
+                                        "practice_write_answers",
+                                        # rows a dental system sent that FumiSync could not read (f4a100000024)
+                                        "quarantined_rows"})
         # user_notifications also carries the bell's notices about a clinic (f4a100000012).
         # wallets: a name, FumiSync's own unique address, and no ToroForge wallet (f4a100000019).
         expected.pop("wallet_creation_requests")  # a wallet is made in one step (f4a100000019)

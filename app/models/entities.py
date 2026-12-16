@@ -533,6 +533,63 @@ class PracticeWriteAnswer(Base, Autoid):
         Index("ix_practice_write_answers_received", "received_at"),
     )
 
+
+class QuarantinedRow(Base, Autoid):
+    """A row a dental system sent that FumiSync could not read, held for our team instead of dropped
+    (f4a100000024; owner, 2026-12-16): from Open Dental's webhook, NexHealth's, or a first load.
+    Saved before the delivery is answered, so it is never lost; replayed through the same intake once
+    the reader is fixed (services.quarantine, tools.quarantine).
+
+    Whose: clinic_id, or dso_id for a row of a DSO's shared database whose clinic could not be read,
+    or neither for a NexHealth message that does not say which practice it is for. source: changes
+    (a webhook's or a read's change), message (a whole NexHealth message), first_load.
+    payload: the row, encrypted; removed (NULL) once it is settled. reason: why it could not be read,
+    in FumiSync's words only, never the row's values. fingerprint: whose it is and what it says,
+    hashed: a copy sent again adds to copies instead of a second row.
+    state: held (waiting for our team), replaying (sent through the intake; its changes are in the
+    line, event_ids), recovered (they went through), expired (kept as long as allowed:
+    settings.quarantine_keep_days), dropped (our team, or a first load started again).
+    """
+    __tablename__ = "quarantined_rows"
+    clinic_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=True)
+    dso_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("Dsos.id", ondelete="CASCADE"), nullable=True)
+    source: Mapped[str] = mapped_column(String(12), nullable=False)
+    provider: Mapped[str] = mapped_column(String(30), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    reason: Mapped[str] = mapped_column(String(300), nullable=False)
+    state: Mapped[str] = mapped_column(String(12), nullable=False, default="held", server_default="held")
+    copies: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    event_ids: Mapped[Optional[list[str]]] = mapped_column(JSON, nullable=True)
+    # A first load's row: which load read it. One started again reads every appointment anew.
+    first_load_read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    escalated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    replayed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    settled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("state IN ('held', 'replaying', 'recovered', 'expired', 'dropped')",
+                        name="ck_quarantined_row_state"),
+        CheckConstraint("source IN ('changes', 'message', 'first_load')", name="ck_quarantined_row_source"),
+        # Only a NexHealth message may name no practice of ours.
+        CheckConstraint("clinic_id IS NOT NULL OR dso_id IS NOT NULL OR source = 'message'",
+                        name="ck_quarantined_row_whose"),
+        # Settled: nothing of the row is kept.
+        CheckConstraint("state IN ('held', 'replaying') OR payload IS NULL", name="ck_quarantined_row_settled"),
+        Index("uq_quarantined_rows_open_fingerprint", "fingerprint", unique=True,
+              postgresql_where=text("state IN ('held', 'replaying')")),
+        Index("ix_quarantined_rows_state_expires", "state", "expires_at"),
+        Index("ix_quarantined_rows_clinic", "clinic_id"),
+        Index("ix_quarantined_rows_dso", "dso_id"),
+    )
+
+
 class Patients(Base, Autoid):
     __tablename__ = "patients"
     FName = Column(String, nullable=True)

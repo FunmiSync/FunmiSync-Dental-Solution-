@@ -66,6 +66,9 @@ class Settings(BaseSettings):
     # turned away and no practice is subscribed; the 30-minute read still brings the changes.
     nexhealth_webhook_endpoint_id: str = Field(default="")
     nexhealth_webhook_secret: str = Field(default="")
+    # How long a row a dental system sent that FumiSync could not read is kept for our team, at
+    # most (services.quarantine; owner, 2026-12-16: 14 days). Our team is told before it goes.
+    quarantine_keep_days: int = Field(default=14, ge=1, le=90)
     # Where a clinic's IT downloads the sync program, linked from the settings page and the install
     # key email. Empty: no link is shown; FumiSync's team sends it with the key.
     sync_program_download_url: str = Field(default="")

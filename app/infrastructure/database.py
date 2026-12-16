@@ -152,6 +152,9 @@ REQUIRED_SCHEMA = (
     "SELECT clinic_id, installer, it_name, it_email, it_phone, install_key, key_saved_at, key_emailed_at, "
     "session_asked_at, session_at, linked_at FROM practice_installs LIMIT 0",  # f4a100000022
     "SELECT clinic_id, apt_num, kind, result, shown, received_at, happened_at FROM practice_write_answers LIMIT 0",
+    "SELECT id, clinic_id, dso_id, source, provider, fingerprint, payload, reason, state, copies, attempts, event_ids, "
+    "first_load_read_at, received_at, last_seen_at, expires_at, escalated_at, replayed_at, settled_at "
+    "FROM quarantined_rows LIMIT 0",  # f4a100000024
     "SELECT answered_at FROM practice_writes LIMIT 0",  # f4a100000023
     "SELECT unreadable FROM clinic_first_loads LIMIT 0",  # f4a100000023
 )

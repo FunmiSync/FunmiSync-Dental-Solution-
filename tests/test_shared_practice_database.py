@@ -33,12 +33,12 @@ from app.infrastructure.workers import appointments as worker
 from app.integrations.practice.opendental.client import OpenDentalUnavailableError
 from app.models.entities import (
     Appointments, AppointmentSyncLog, Audit_logs, ClinicFirstLoad, DsoPracticeFeed, InboundEvent, OutboundEmail, Patients,
-    PracticeSendingCleanup,
-    RegisteredClinics, RoleType, UserNotification,
+    PracticeSendingCleanup, QuarantinedRow,
+    RegisteredClinics, RoleType, SyncAlert, UserNotification,
 )
 from app.schemas.api import cliniccreate, dso_dental_system_in, registerdso
 from app.security.encryption import decode_json_secret, encrypt_secret, hash_lookup
-from app.services import practice_changes, registration, shared_practice_changes as shared
+from app.services import practice_changes, quarantine, registration, shared_practice_changes as shared
 from app.services import dso_clinic_page_service as dso_pages
 from app.services.dso_clinic_page_service import disable_dso_clinic
 from app.services.errors import InvalidRequest, PermissionDenied
@@ -597,6 +597,47 @@ class SharedWebhookTests(SharedTestCase):
         response = await self.post([od_row(701, clinic=2), od_row(702, clinic=1)])
         self.assertEqual((response.status_code, response.json()["queued"], response.json()["ignored"]), (200, 1, 1))
         self.assertEqual(await self.taken(self.marina), [])
+
+    async def test_a_row_that_names_no_clinic_it_can_read_is_held_as_the_dsos(self):
+        # Partial batch on the shared database: the readable row goes to its clinic, the others are
+        # held for our team as the DSO's (services.quarantine), never dropped.
+        response = await self.post([od_row(701, clinic=1), "not a row", {"AptNum": 9, "ClinicNum": 2}])
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual({k: response.json()[k] for k in ("received", "queued", "ignored")},
+                         {"received": 3, "queued": 1, "ignored": 0})
+        self.assertNotIn("held", response.json())  # the public answer is unchanged
+        rows = (await self.db.scalars(select(QuarantinedRow))).all()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({(row.dso_id, row.clinic_id, row.provider, row.source) for row in rows},
+                         {(self.dso.id, None, "opendental", "changes")})
+        alert = await self.db.scalar(select(SyncAlert).where(SyncAlert.code == quarantine.QUARANTINED))
+        self.assertEqual((alert.audience, alert.clinic_id, alert.subject_key),
+                         ("internal", (await self.feed()).sender_clinic_id, f"dso:{self.dso.id}"))
+        row_id = rows[0].id
+        self.assertEqual(await quarantine.replay(self.db, row_id, quarantine.Whose(self.harbour.id), by="Funmi"),
+                         "not held")  # a clinic's command never reaches the DSO's rows
+        self.assertEqual(await quarantine.replay(self.db, row_id, quarantine.Whose(dso_id=self.dso.id), by="Funmi"),
+                         "still unreadable")
+
+    async def test_a_held_row_of_the_shared_database_replayed_goes_to_the_clinic_it_names(self):
+        from app.domain.errors import UnexpectedAnswer
+        from app.integrations.practice.opendental.events import OpenDentalEvents
+        real = OpenDentalEvents.to_change
+
+        def refusing(reader, event):
+            if event.get("row", {}).get("AptNum") == 702:
+                raise UnexpectedAnswer("OpenDental sent an appointment without a readable AptDateTime")
+            return real(reader, event)
+        with patch.object(OpenDentalEvents, "to_change", refusing):
+            response = await self.post([od_row(702, clinic=2)])
+        self.assertEqual(response.json()["queued"], 0)
+        [row] = (await self.db.scalars(select(QuarantinedRow))).all()
+        row_id = row.id
+        outcome = await quarantine.replay(self.db, row_id, quarantine.Whose(dso_id=self.dso.id), by="Funmi")
+        self.assertEqual(outcome, "replaying")
+        [event] = await self.taken(self.marina)
+        self.assertIsNotNone(event.replayed_at)
+        self.assertEqual(await self.taken(self.harbour), [])
 
     async def test_only_the_senders_key_is_taken(self):
         self.assertEqual((await self.post([od_row()], key="marina-key")).status_code, 403)
