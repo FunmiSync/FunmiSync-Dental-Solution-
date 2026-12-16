@@ -243,7 +243,7 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_login_counter_uses_atomic_expiring_increment(self):
         redis = SimpleNamespace(eval=AsyncMock(side_effect=[1, 2, 5]))
-        with patch("auth.login_helper.async_redis", redis):
+        with patch("auth.login_helper.ops_redis", redis):
             for _ in range(3):
                 await login_helper.increment_attempts_with_key("test-key")
         from app.infrastructure.rate_counter import COUNTER_SCRIPT
@@ -267,7 +267,7 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
         counters = {}
         async def incr(key):
             counters[key] = counters.get(key, 0) + 1
-        with patch("app.infrastructure.cache.versioned.async_redis", SimpleNamespace(incr=incr)):
+        with patch("app.infrastructure.cache.versioned.cache_redis", SimpleNamespace(incr=incr)):
             await sync_log_cache.invalidate_hot_sync_log_cache(dso_id=did, clinic_id=cid)
         self.assertEqual(counters, {f"cache_version:sync_logs:clinic:{cid}": 1, f"cache_version:sync_logs:dso:{did}": 1})
 
@@ -276,11 +276,11 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
         fake.get = AsyncMock(side_effect=RedisConnectionError("offline"))
         fake.delete = AsyncMock(side_effect=RedisConnectionError("offline"))
         fake.incr = AsyncMock(side_effect=RedisConnectionError("offline"))
-        with patch("caches.operatory_cache.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+        with patch("caches.operatory_cache.cache_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             self.assertIsNone(await operatory_cache.get_operatory_day_appointments_cached(clinic_id=uuid4(), operatory=1,
                               date_start="2026-10-17", date_end="2026-10-17"))
         # Billing pages are versioned (Codex review #5): invalidating bumps each scope on its own.
-        with patch("app.infrastructure.cache.versioned.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+        with patch("app.infrastructure.cache.versioned.cache_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             await toroforge_billing_cache.invalidate_billing_scope(clinic_id=uuid4(), dso_id=uuid4())
         self.assertEqual(fake.incr.await_count, 2)
 
@@ -321,7 +321,7 @@ class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
         fake = MagicMock()
         fake.get = AsyncMock(return_value="{broken")
         from app.infrastructure.cache import versioned
-        with patch("app.infrastructure.cache.versioned.async_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+        with patch("app.infrastructure.cache.versioned.cache_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             self.assertIsNone(await versioned._get("test"))
 
 
@@ -335,7 +335,7 @@ class ApiBehaviorTests(unittest.TestCase):
         app.dependency_overrides[get_db] = lambda: self.db
         app.dependency_overrides[oauth2.get_current_user] = lambda: self.user
         redis = SimpleNamespace(eval=AsyncMock(return_value=1))
-        self.rate_patch = patch("core.middleware.async_redis", redis)
+        self.rate_patch = patch("core.middleware.ops_redis", redis)
         self.rate_patch.start()
         # No lifespan context: tests must not run the real startup database probe.
         self.client = TestClient(app)

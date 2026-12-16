@@ -88,7 +88,7 @@ class CacheTestCase(unittest.IsolatedAsyncioTestCase):
         self.redis = FakeAsyncRedis(decode_responses=True)
         self.clock = Clock()
         for target, value in ((versioned, self.redis), (refreshing, self.redis)):
-            patcher = patch.object(target, "async_redis", value)
+            patcher = patch.object(target, "cache_redis", value)
             patcher.start()
             self.addCleanup(patcher.stop)
         for name, value in (("_clock", self.clock), ("POLL_EVERY", 0.01), ("LOCK_SECONDS", 0.3),
@@ -290,7 +290,7 @@ class RedisDownTests(CacheTestCase):
     def setUp(self):
         super().setUp()
         for target in (versioned, refreshing):
-            patcher = patch.object(target, "async_redis", RedisDown())
+            patcher = patch.object(target, "cache_redis", RedisDown())
             patcher.start()
             self.addCleanup(patcher.stop)
         refreshing.forget_memory()

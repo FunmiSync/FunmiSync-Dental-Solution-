@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.infrastructure.cache.sync_log_cache import invalidate_hot_sync_log_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import cache_redis
 from app.models.entities import RegisteredClinics
 
 logger = logging.getLogger(__name__)
@@ -48,8 +48,8 @@ async def publish_sync_log_changed(
     try:
         await invalidate_hot_sync_log_cache(dso_id=clinic.dso_id, clinic_id=clinic_id)
         if clinic.dso_id:
-            await async_redis.publish(dso_sync_logs_channel(clinic.dso_id), payload)
-        await async_redis.publish(clinic_sync_logs_channel(clinic_id), payload)
+            await cache_redis.publish(dso_sync_logs_channel(clinic.dso_id), payload)
+        await cache_redis.publish(clinic_sync_logs_channel(clinic_id), payload)
     except (RedisError, OSError):
         logger.exception(
             "Failed to publish sync log change event",

@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import cache_redis
 
 OPERATORY_APPOINTMENTS_TTL_SECONDS = 30
 
@@ -31,7 +31,7 @@ async def get_operatory_day_appointments_cached(
         date_end: str
 ) -> list[dict] | None:
     key = operatory_day_cache_key(clinic_id=clinic_id, operatory=operatory, date_start=date_start, date_end=date_end)
-    return decode_cached_text(await async_redis.get(key))
+    return decode_cached_text(await cache_redis.get(key))
 
 
 @optional_cache
@@ -44,7 +44,7 @@ async def set_operatory_day_appointments_cached(
         appointments: list[dict],
 ) -> None:
     key = operatory_day_cache_key(clinic_id=clinic_id, operatory=operatory, date_start=date_start, date_end=date_end)
-    await async_redis.setex(key, OPERATORY_APPOINTMENTS_TTL_SECONDS, encode_cache_payload(appointments))
+    await cache_redis.setex(key, OPERATORY_APPOINTMENTS_TTL_SECONDS, encode_cache_payload(appointments))
 
 
 @optional_cache
@@ -56,4 +56,4 @@ async def invalidate_operatory_day_cache(
     date_end: str,
 ) -> None:
     key = operatory_day_cache_key(clinic_id=clinic_id, operatory=operatory, date_start=date_start, date_end=date_end)
-    await async_redis.delete(key)
+    await cache_redis.delete(key)

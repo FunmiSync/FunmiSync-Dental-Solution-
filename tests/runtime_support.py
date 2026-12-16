@@ -25,7 +25,7 @@ def configure_test_environment():
         "ACCESS_TOKEN_EXPIRE_MINUTES": "30", "REFRESH_TOKEN_EXPIRE_DAYS": "7",
         "ENCRYPTION_KEY": base64.urlsafe_b64encode(b"0" * 32).decode(),
         "HASH_KEY": "test-only-lookup-key", "INVITE_TTL_HOURS": "72",
-        "REDIS_URL": "redis://127.0.0.1:1/0", "BACKEND_BASE_URL": "https://backend.invalid",
+        "REDIS_URL": "redis://127.0.0.1:1/0", "REDIS_CACHE_URL": "", "BACKEND_BASE_URL": "https://backend.invalid",
         "GOOGLE_CLIENT_ID": "test-client", "TOROFORGE_NETWORK": "testnet",
         "TOROFORGE_BASE_URL": "https://provider.invalid", "TOROFORGE_PAYMENT_URL": "https://payment.invalid",
         "TOROFORGE_CONNECTW_URL": "https://kyc.invalid", "TOROFORGE_DEPLOYER_URL": "https://deploy.invalid",

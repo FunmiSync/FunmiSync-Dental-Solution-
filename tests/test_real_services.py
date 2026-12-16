@@ -6,9 +6,12 @@
   connection for one transaction only). The SQLite tests exercise only its in-process stand-in.
 - The OpenDental pace (app/infrastructure/pacer.py) on a real Redis: its rules, and two separate
   processes taking turns, including two clinics of a DSO sharing one database with their own keys.
+- The cache server (REDIS_CACHE_URL, owner 2026-12-17) set up as on Render: full, it drops cached
+  pages and never the cache version numbers.
 
 Skipped unless the services are given; docker-compose.test.yml starts them and says how:
-FUMISYNC_TEST_POSTGRES_URL, FUMISYNC_TEST_POOLER_URL, FUMISYNC_TEST_REDIS_URL. Each "process" in
+FUMISYNC_TEST_POSTGRES_URL, FUMISYNC_TEST_POOLER_URL, FUMISYNC_TEST_REDIS_URL,
+FUMISYNC_TEST_CACHE_REDIS_URL. Each "process" in
 the lock tests is an engine of its own (its own pool), as the API and each worker have, with the
 app's own connection settings (ASYNC_CONNECT_ARGS; no SSL on a local container).
 """
@@ -39,6 +42,7 @@ from test_pacer import EVERY, SLACK, PaceRules
 POSTGRES = os.environ.get("FUMISYNC_TEST_POSTGRES_URL")
 POOLER = os.environ.get("FUMISYNC_TEST_POOLER_URL")
 REDIS = os.environ.get("FUMISYNC_TEST_REDIS_URL")
+CACHE_REDIS = os.environ.get("FUMISYNC_TEST_CACHE_REDIS_URL")
 ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -652,3 +656,47 @@ class AgreementsMigrationTests(NoticeMigrationTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ------------------------------------------------------------------ the cache server, full
+
+@unittest.skipUnless(CACHE_REDIS, "needs FUMISYNC_TEST_CACHE_REDIS_URL (docker-compose.test.yml)")
+class FullCacheServerTests(unittest.IsolatedAsyncioTestCase):
+    """The cache server as on Render (volatile-lru; docker-compose.test.yml keeps it at 4 MB). Full,
+    it must drop cached pages, never a version number (app/infrastructure/cache/versioned.py): a
+    number dropped starts again at 0, and a page cached under an old number would be served as
+    current. Version numbers have no lifetime, which is what keeps them out of volatile-lru's reach."""
+
+    async def asyncSetUp(self):
+        from redis.asyncio import Redis
+        from app.infrastructure.cache import versioned
+        self.versioned = versioned
+        self.redis = Redis.from_url(CACHE_REDIS, decode_responses=True)
+        await self.redis.flushdb()
+        patcher = patch.object(versioned, "cache_redis", self.redis)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def asyncTearDown(self):
+        await self.redis.flushdb()
+        await self.redis.aclose()
+
+    async def test_full_it_drops_pages_and_keeps_every_version_number(self):
+        self.assertEqual((await self.redis.config_get("maxmemory-policy"))["maxmemory-policy"], "volatile-lru")
+        scopes = [f"clinic:{number}" for number in range(50)]
+        for _ in range(3):
+            await self.versioned.invalidate(*scopes)
+        evicted_before = (await self.redis.info("stats"))["evicted_keys"]
+        page = {"rows": "x" * 40_000}
+
+        async def build():
+            return page
+        pages = 300  # about four times what the server holds
+        for number in range(pages):
+            self.assertEqual(await self.versioned.cached(scopes[number % 50], f"page:{number}", 600, build), page)
+
+        self.assertGreater((await self.redis.info("stats"))["evicted_keys"], evicted_before)  # it was full
+        self.assertLess(len(await self.redis.keys("page:*")), pages)
+        for scope in scopes:
+            self.assertEqual(await self.versioned.version_of(scope), "3", scope)
+

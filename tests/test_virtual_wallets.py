@@ -351,7 +351,7 @@ class DailyCheckTests(unittest.IsolatedAsyncioTestCase):
         session = AsyncMock()
         self.client = SimpleNamespace(aclose=AsyncMock())
         toroforge = MagicMock(return_value=self.client, toroforge_breaker=None)
-        for active in (patch.object(appointments, "async_redis", self.redis),
+        for active in (patch.object(appointments, "ops_redis", self.redis),
                        patch.object(appointments.project_wallet, "compare", self.compare),
                        patch.object(appointments, "worker_session", lambda: session),
                        patch.object(appointments, "ToroForgeClient", toroforge),
@@ -399,7 +399,7 @@ class RouteTests(TransferTestCase):
         app.dependency_overrides[get_db] = lambda: self.db
         app.dependency_overrides[oauth2.get_current_user] = lambda: self.signed_in
         self.addCleanup(app.dependency_overrides.clear)
-        limiter = patch("app.infrastructure.middleware.async_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
+        limiter = patch("app.infrastructure.middleware.ops_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
         limiter.start()
         self.addCleanup(limiter.stop)
         self.app = ASGITransport(app=app)  # the tests' guard stops httpx reaching anything else

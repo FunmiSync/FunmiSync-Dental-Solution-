@@ -103,7 +103,7 @@ class EventLoopTests(unittest.TestCase):
 
         async def job():
             return http_client.shared_client()
-        with patch.object(worker.async_redis.connection_pool, "disconnect", AsyncMock()):
+        with patch.object(worker, "disconnect_app_redis", AsyncMock()):
             client = asyncio.run(worker._run_job(job()))
         self.assertTrue(client.is_closed)
 

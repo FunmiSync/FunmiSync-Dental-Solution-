@@ -86,7 +86,7 @@ class LimitTests(unittest.IsolatedAsyncioTestCase):
             self.counts[key] += 1
             return self.counts[key]
         for active in (patch.object(middleware, "increment_window", count),
-                       patch.object(middleware, "async_redis", AsyncMock(ttl=AsyncMock(return_value=30)))):
+                       patch.object(middleware, "ops_redis", AsyncMock(ttl=AsyncMock(return_value=30)))):
             active.start()
             self.addCleanup(active.stop)
         self.limiter = RateLimitMiddleware(AsyncMock())

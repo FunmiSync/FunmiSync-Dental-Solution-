@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable
 from uuid import uuid4
 
 from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import cache_redis
 
 logger = logging.getLogger(__name__)
 
@@ -109,34 +109,34 @@ async def _wait_for(entry: str, lock: str) -> dict | None:
 
 @optional_cache
 async def _version(scope: str) -> str:
-    return await async_redis.get(_version_key(scope)) or "0"
+    return await cache_redis.get(_version_key(scope)) or "0"
 
 
 @optional_cache
 async def _bump(scope: str) -> None:
     # Version keys never expire: there is one per clinic and DSO, and if one could expire
     # its numbers would start again at 0, the number of entries that may still be cached.
-    await async_redis.incr(_version_key(scope))
+    await cache_redis.incr(_version_key(scope))
 
 
 @optional_cache
 async def _get(entry: str) -> dict | None:
-    return decode_cached_text(await async_redis.get(entry))
+    return decode_cached_text(await cache_redis.get(entry))
 
 
 @optional_cache
 async def _put(entry: str, value: dict, ttl_seconds: int) -> None:
-    await async_redis.setex(entry, ttl_seconds, encode_cache_payload(value))
+    await cache_redis.setex(entry, ttl_seconds, encode_cache_payload(value))
 
 
 @optional_cache
 async def _claim(lock: str, token: str) -> bool:
-    return bool(await async_redis.set(lock, token, nx=True, ex=BUILD_LOCK_SECONDS))
+    return bool(await cache_redis.set(lock, token, nx=True, ex=BUILD_LOCK_SECONDS))
 
 
 @optional_cache
 async def _lock_held(lock: str) -> bool:
-    return bool(await async_redis.exists(lock))
+    return bool(await cache_redis.exists(lock))
 
 
 # Delete the lock only if it still holds our token, as one step on the Redis server. Read
@@ -152,4 +152,4 @@ return 0
 
 @optional_cache
 async def _release(lock: str, token: str) -> None:
-    await async_redis.eval(RELEASE_IF_OURS, 1, lock, token)
+    await cache_redis.eval(RELEASE_IF_OURS, 1, lock, token)

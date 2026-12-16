@@ -624,7 +624,7 @@ class RouteTestCase(TopUpTestCase):
         app.dependency_overrides[get_db] = lambda: self.db
         app.dependency_overrides[get_toroforge_funding_service] = lambda: SimpleNamespace(payment_client=self.payments)
         self.addCleanup(app.dependency_overrides.clear)
-        limiter = patch("app.infrastructure.middleware.async_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
+        limiter = patch("app.infrastructure.middleware.ops_redis", SimpleNamespace(eval=AsyncMock(return_value=1)))
         limiter.start()
         self.addCleanup(limiter.stop)
         # Straight to the app: the tests' guard stops httpx.AsyncClient.send reaching any provider.

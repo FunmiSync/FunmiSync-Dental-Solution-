@@ -1,11 +1,12 @@
-# Throwaway PostgreSQL, a transaction pooler in front of it, and Redis, for the tests that need the
-# real things (tests/test_real_services.py). Local only: nothing here is Supabase or Render, and
-# the password is for this container alone.
+# Throwaway PostgreSQL, a transaction pooler in front of it, and the two Redis servers (ops and
+# cache, as on Render), for the tests that need the real things (tests/test_real_services.py).
+# Local only: nothing here is Supabase or Render, and the password is for this container alone.
 #
 #   docker compose -f docker-compose.test.yml up -d --wait
 #   FUMISYNC_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:55432/fumisync_test \
 #   FUMISYNC_TEST_POOLER_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:56432/fumisync_test \
 #   FUMISYNC_TEST_REDIS_URL=redis://127.0.0.1:56379/0 \
+#   FUMISYNC_TEST_CACHE_REDIS_URL=redis://127.0.0.1:56380/0 \
 #   .venv/bin/python -m unittest discover -s tests -p test_real_services.py
 #   docker compose -f docker-compose.test.yml down
 name: fumisync-test
@@ -37,9 +38,22 @@ services:
       postgres:
         condition: service_healthy
 
+  # The ops server (REDIS_URL), as on Render: it evicts nothing.
   redis:
     image: redis:7-alpine
+    command: ["redis-server", "--maxmemory-policy", "noeviction"]
     ports: ["127.0.0.1:56379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      retries: 30
+
+  # The cache server (REDIS_CACHE_URL), as on Render: full, it drops the entries that have a
+  # lifetime (volatile-lru). Kept small, so a test can fill it.
+  redis-cache:
+    image: redis:7-alpine
+    command: ["redis-server", "--maxmemory", "4mb", "--maxmemory-policy", "volatile-lru", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:56380:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 1s

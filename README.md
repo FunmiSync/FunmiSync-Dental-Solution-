@@ -1419,7 +1419,9 @@ The current database connector uses `sslmode=require`, so a managed PostgreSQL i
 The backend needs these services before a reviewer can run the full wallet flow:
 
 - PostgreSQL with SSL enabled. The app builds a database URL from `DATABASE_USERNAME`, `DATABASE_PASSWORD`, `DATABASE_HOSTNAME`, `DATABASE_PORTNAME`, and `DATABASE_NAME`.
-- Redis. `REDIS_URL` is used by the rate-limit middleware and RQ-ready queue setup.
+- Redis. `REDIS_URL` holds the job queues, pacing, rate limits and sign-in attempts. `REDIS_CACHE_URL`
+  (optional) is a second server for page caches and live screen updates; empty, they share `REDIS_URL`.
+  See [Two Redis servers](#two-redis-servers).
 - ToroForge/Toronet credentials and provider URLs. Top-ups (starting one, confirming its payment) and the daily project-wallet check call ToroForge. Opening a wallet and transfers do not.
 - Google OAuth client ID only if Google sign-in is being used. Email/password registration and login can be reviewed without using Google OAuth directly.
 
@@ -1521,7 +1523,7 @@ Core groups:
 
 - Database: `DATABASE_USERNAME`, `DATABASE_PASSWORD`, `DATABASE_HOSTNAME`, `DATABASE_PORTNAME`, `DATABASE_NAME`
 - Auth/security: `SECRET_KEY`, `ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES`, `REFRESH_TOKEN_EXPIRE_DAYS`, `INVITE_TTL_HOURS`, `ENCRYPTION_KEY`, `HASH_KEY`
-- Infrastructure: `REDIS_URL`, `BACKEND_BASE_URL`
+- Infrastructure: `REDIS_URL`, `REDIS_CACHE_URL` (optional), `BACKEND_BASE_URL`
 - Email (needed for email sign-up): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `EMAIL_FROM`, `EMAIL_REPLY_TO`, `ALERT_EMAILS_ENABLED`, `FRONTEND_BASE_URL`
 - OpenDental pace (optional): `OPENDENTAL_PACE_SECONDS`
 - Google auth: `GOOGLE_CLIENT_ID`
@@ -1544,7 +1546,8 @@ Required values:
 | `INVITE_TTL_HOURS` | Yes | Team invite expiration window |
 | `ENCRYPTION_KEY` | Yes | Fernet key for encrypted stored secrets |
 | `HASH_KEY` | Yes | Separate HMAC/hash secret |
-| `REDIS_URL` | Yes | Redis URL for rate limiting and queue infrastructure |
+| `REDIS_URL` | Yes | The ops Redis: job queues, pacing, rate limits, sign-in attempts. Set its server to `noeviction` |
+| `REDIS_CACHE_URL` | No | The cache Redis: page caches, live screen updates. Set its server to `volatile-lru`. Empty: `REDIS_URL` |
 | `BACKEND_BASE_URL` | Yes | Public or local backend URL used by generated links |
 | `GOOGLE_CLIENT_ID` | Yes | Google OAuth client ID when Google auth is enabled |
 | `TOROFORGE_NETWORK` | Yes | ToroForge/Toronet network name, for example `testnet` |
@@ -2182,7 +2185,8 @@ A few things only the real services can prove: the lock that lets one process at
 dental system's sending (a PostgreSQL advisory lock, checked directly and through a transaction
 pooler, as production reaches Supabase), the OpenDental pace in a real Redis, across two
 processes, migrations `f4a100000012`, `f4a100000017` and `f4a100000018` run by Alembic (in a
-schema of their own, dropped after), and the two worker processes on a real Redis. `tests/test_real_services.py` runs them against throwaway local containers (never
+schema of their own, dropped after), the two worker processes on a real Redis, and a full cache
+Redis dropping pages but never the cache version numbers. `tests/test_real_services.py` runs them against throwaway local containers (never
 Supabase or Render), and is skipped without them:
 
 ```bash
@@ -2190,6 +2194,7 @@ docker compose -f docker-compose.test.yml up -d --wait
 FUMISYNC_TEST_POSTGRES_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:55432/fumisync_test \
 FUMISYNC_TEST_POOLER_URL=postgresql+asyncpg://postgres:fumisync-test@127.0.0.1:56432/fumisync_test \
 FUMISYNC_TEST_REDIS_URL=redis://127.0.0.1:56379/0 \
+FUMISYNC_TEST_CACHE_REDIS_URL=redis://127.0.0.1:56380/0 \
 .venv/bin/python -m unittest discover -s tests -p test_real_services.py
 docker compose -f docker-compose.test.yml down
 ```
@@ -2200,11 +2205,36 @@ Recommended production shape:
 
 - FastAPI app deployed behind HTTPS.
 - Managed PostgreSQL with SSL enabled.
-- Managed Redis.
+- Managed Redis: two servers, see below.
 - Environment secrets stored outside Git.
 - CORS restricted to trusted frontend origins.
 - Alembic migrations run before application startup.
 - Separate staging and production ToroForge/Toronet credentials.
+
+### Two Redis servers
+
+What must not be lost and what can be built again live on separate Redis servers
+(`app/infrastructure/queue.py`), so a full cache can never push out a job:
+
+| | Ops (`REDIS_URL`) | Cache (`REDIS_CACHE_URL`) |
+| --- | --- | --- |
+| Holds | Job queues (clinic lines, emails), dental systems' pace, rate limits, sign-in attempts, the marks that decide when work runs again | Page caches, the dental systems' sign-in token, live sync-log screen updates |
+| Maxmemory policy | `noeviction`: full, it refuses a write instead of dropping a job | `volatile-lru`: full, it drops cached entries, which all have a lifetime |
+| Down | Not ready (`/health/ready` answers 503) | Still ready: pages come from the database, live updates pause |
+
+Not `allkeys-lru` for the cache: the cache version numbers (`cache/versioned.py`) have no lifetime on
+purpose, and `allkeys-lru` drops them when full (on a full test server, 48 of 50). A number dropped
+starts again at 0, and a page cached under an old number is served as current.
+
+Setting `REDIS_CACHE_URL` moves the caches. Set it on the worker first, and on the API once the
+worker has restarted. The worker only marks pages out of date (it builds none, apart from a chair's
+day kept 30 seconds), so when the API moves, the new server holds no page built before a change.
+The other way round, the API would cache pages on the new server while the worker marked changes on
+the old one, and a past day's sync-log page could be shown out of date for up to 24 hours. Between
+the two restarts, screens miss live updates (the worker sends them, the API listens for them); that
+ends when the API restarts. Empty, everything stays on `REDIS_URL`; going back within a day of the
+split, pages cached on `REDIS_URL` before it may show until they expire (24 hours at most).
+`/health/ready` reports both servers (`redis`, `cache_redis`).
 
 ## License
 
@@ -2216,6 +2246,6 @@ The master learning guide is [FumiSync_Junior_Developer_Guide.docx](docs/FumiSyn
 
 **Migration preparation is not deployment.** These workflows now require revision `f4a100000001`. The migration and `tools/backfill_private_data.py` have been prepared but have not been executed against a database. Review the guide's rollout steps and obtain approval for the actual target before running them. Preserve original encryption/HMAC keys.
 
-`GET /health/ready` checks the expected schema plus PostgreSQL/Redis. Configure `CORS_ORIGINS` as explicit JSON origins. Existing API shapes remain checked, while validation, name-prefix searching and uncertain-operation behavior are intentionally stricter.
+`GET /health/ready` checks the expected schema plus PostgreSQL/Redis (the ops server; the cache server is reported only). Configure `CORS_ORIGINS` as explicit JSON origins. Existing API shapes remain checked, while validation, name-prefix searching and uncertain-operation behavior are intentionally stricter.
 
 Deposit verification makes two independent ToroForge checks: the payment lookup by transaction ID (`getfiattransactions_txid`; `result` must be boolean `true` with an exact transaction ID, destination, currency and amount match), and the wallet's real Toronet balance (`getaddrbalance`), which must already include the deposit. The balance is compared under a row lock, so one arrival cannot credit two deposits. DSO-to-clinic transfers follow the same ToroForge contract: a reply with `result: true` and a `TX_ID` means the money moved, so balances post immediately. Both rules follow the provider behavior confirmed by the project owner; live integration remains untested.

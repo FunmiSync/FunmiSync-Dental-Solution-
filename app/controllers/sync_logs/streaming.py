@@ -12,7 +12,7 @@ from fastapi.responses import StreamingResponse
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.infrastructure.queue import async_redis
+from app.infrastructure.queue import cache_redis
 from app.infrastructure.streams import close_pubsub
 from app.security.oauth2 import get_stream_token_from_request
 from app.services.sync_log_events import SYNC_LOGS_CHANGED
@@ -45,7 +45,7 @@ def sync_log_event_response(request: Request, *, channel: str, revalidate: Calla
 
 
 async def _sync_log_events(request: Request, *, channel: str, revalidate: Callable[[], Awaitable[None]]) -> AsyncIterator[str]:
-    pubsub = async_redis.pubsub()
+    pubsub = cache_redis.pubsub()
     try:
         await pubsub.subscribe(channel)
         yield 'event: connected\ndata: {"type":"connected"}\n\n'
