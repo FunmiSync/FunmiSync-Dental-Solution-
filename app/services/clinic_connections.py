@@ -23,6 +23,12 @@ CRM = "crm"
 # on, so a connection without it is not complete.
 CREDENTIAL_NAMES = {
     "opendental": ("developer_key", "customer_key"),
+    # Reached through NexHealth with FumiSync's own key: the clinic's are where NexHealth keeps it,
+    # its institution (subdomain) and location, saved by FumiSync's team once the program on the
+    # clinic's server is installed (tools.installed_systems).
+    "dentrix": ("subdomain", "location_id"),
+    "eaglesoft": ("subdomain", "location_id"),
+    "dentrix_enterprise": ("subdomain", "location_id"),
     "ghl": ("api_key", "calendar_id"),
 }
 
@@ -60,13 +66,16 @@ def new_webhook_secret() -> str:
     return secrets.token_urlsafe(32)
 
 
-def new_connections(*, crm_type: str, emr_type: str, developer_key: str, customer_key: str, crm_api_key: str,
-                    location_id: str, calendar_id: str, by: UUID | None) -> list[ClinicIntegrations]:
+def new_connections(*, crm_type: str, emr_type: str, developer_key: str | None, customer_key: str | None,
+                    crm_api_key: str, location_id: str, calendar_id: str, by: UUID | None) -> list[ClinicIntegrations]:
     """A new clinic's two connections, to the dental system and the CRM it chose, with its
-    first webhook secret."""
+    first webhook secret. A dental system reached through a program on the clinic's server has no
+    keys yet (developer_key and customer_key None): FumiSync's team saves where it is found once
+    it is installed."""
+    practice_keys = ({"developer_key": developer_key, "customer_key": customer_key}
+                     if developer_key is not None or customer_key is not None else {})
     return [
-        ClinicIntegrations(kind=PRACTICE, provider=emr_type.strip().lower(),
-                           credentials=encrypted({"developer_key": developer_key, "customer_key": customer_key}),
+        ClinicIntegrations(kind=PRACTICE, provider=emr_type.strip().lower(), credentials=encrypted(practice_keys),
                            keys_changed_by=by),
         ClinicIntegrations(kind=CRM, provider=crm_type.strip().lower(),
                            credentials=encrypted({"api_key": crm_api_key, "calendar_id": calendar_id}),

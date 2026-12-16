@@ -448,6 +448,9 @@ class ApiBehaviorTests(unittest.TestCase):
         agreements = additions["agreements"]  # reviewed 2026-12-15: Terms, Privacy and each business's BAA
         expected["paths"].update(agreements["openapi_paths"])
         expected["components"]["schemas"].update(agreements["openapi_schemas"])
+        installed = additions["installed_dental_systems"]  # reviewed 2026-12-16: systems installed on the clinic's server
+        expected["paths"].update(installed["openapi_paths"])
+        expected["components"]["schemas"].update(installed["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_disabled_webhook_does_not_enqueue(self):

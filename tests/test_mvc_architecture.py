@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 64  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15)
+    assert len(app.openapi()["paths"]) == 70  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15) + an installed dental system's 5 settings paths (2026-12-16) + NexHealth's webhook (2026-12-16)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -190,7 +190,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + POST cancel a top-up with its link's key, no login (2026-12-12)
         # + GET a clinic's and a DSO's Overview numbers (2026-12-15)
         # + POST accept the Terms of Service, Privacy Policy and a business's BAA (2026-12-15)
-        self.assertEqual(len(captured["routes"]), 71)
+        # + 6 routes of a dental system installed on the clinic's server, on its settings (2026-12-16)
+        self.assertEqual(len(captured["routes"]), 78)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
         # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
         # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
@@ -208,7 +209,10 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + the 8 agreements shapes: agreement_in, baa_signature_in, baa_for_business_in,
         #   accept_agreements_request, agreement_ref_out, agreement_accepted_out, my_agreements_out,
         #   business_baa_out (2026-12-15)
-        self.assertEqual(len(captured["schemas"]), 106)
+        # + the 10 shapes of a dental system installed on the clinic's server: install_settings_out,
+        #   it_contact_in/_out, install_ask_in, installed_chair_in/_out, installed_chairs_in/_out,
+        #   installed_chairs_saved_out, installed_named_out (2026-12-16)
+        self.assertEqual(len(captured["schemas"]), 117)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -249,7 +253,9 @@ class LayerRuleTests(unittest.TestCase):
         # An `async def` that never awaits runs on the shared event loop, so its database and
         # cache calls freeze every other request. Write plain `def`: FastAPI runs those routes
         # in a thread pool, and callers no longer `await` something that cannot pause.
-        allowed = {("app/controllers/errors.py", "service_error_handler")}  # builds a response, no I/O
+        allowed = {("app/controllers/errors.py", "service_error_handler"),  # builds a response, no I/O
+                   # PracticeSystem's add_comm_log, awaited by the core: NexHealth has no log to write to
+                   ("app/integrations/practice/nexhealth/adapter.py", "add_comm_log")}
         for path in (ROOT / "app").rglob("*.py"):
             relative = str(path.relative_to(ROOT))
             tree = ast.parse(path.read_text())
@@ -333,7 +339,7 @@ class ModelMetadataTests(unittest.TestCase):
         # + SyncAlert, UserNotification, AlertEmail, ClinicIntegrations, PendingSignup, EmailCode, OutboundEmail
         # + DsoPracticeFeed
         # + ClinicFirstLoad (f4a100000013) - WalletCreationRequest (f4a100000019: a wallet is made in one step)
-        self.assertEqual(len(Base.registry.mappers), 29)  # + agreement_acceptances (f4a100000021)
+        self.assertEqual(len(Base.registry.mappers), 31)  # + agreement_acceptances (f4a100000021), practice_installs and practice_writes (f4a100000022)
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -371,7 +377,12 @@ class ModelMetadataTests(unittest.TestCase):
                                         # FumiSync's fee on a wallet top-up (f4a100000015)
                                         "payment_transactions",
                                         # who accepted which version of FumiSync's agreements (f4a100000021)
-                                        "agreement_acceptances"})
+                                        "agreement_acceptances",
+                                        # dental ids as BIGINT, each calendar's dentist, and the install of a
+                                        # program on the clinic's server (f4a100000022)
+                                        "patients", "appointment_sync_logs", "practice_installs",
+                                        # each booking or change a server-installed system writes later (f4a100000022)
+                                        "practice_writes"})
         # user_notifications also carries the bell's notices about a clinic (f4a100000012).
         # wallets: a name, FumiSync's own unique address, and no ToroForge wallet (f4a100000019).
         expected.pop("wallet_creation_requests")  # a wallet is made in one step (f4a100000019)

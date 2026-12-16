@@ -52,6 +52,23 @@ class Settings(BaseSettings):
     # process: OpenDental takes one a second per customer key (0.5 with its Enterprise plan).
     # 0 sends at once (the tests only).
     opendental_pace_seconds: float = Field(default=1.0, ge=0)
+    # NexHealth's Synchronizer API: how FumiSync reaches Dentrix, Eaglesoft and Dentrix Enterprise
+    # (integrations.practice.nexhealth). One key for FumiSync, not one per clinic: the sandbox key
+    # while testing, the production key only where real clinics run (owner, 2026-12-16). Sandbox
+    # and production share the base URL; the key alone decides which one is reached. Empty: those
+    # systems cannot be reached, and their clinics wait.
+    nexhealth_api_key: str = Field(default="")
+    nexhealth_base_url: str = Field(default="https://nexhealth.info")
+    # NexHealth's webhooks (owner, 2026-12-16: the clinics' changes and our bookings' results come
+    # by webhook; a read every 30 minutes catches what one missed). The endpoint is made once
+    # (tools.installed_systems webhook-endpoint), which shows its id and secret once: the id to
+    # subscribe each practice, the secret to check every message's signature. Empty: messages are
+    # turned away and no practice is subscribed; the 30-minute read still brings the changes.
+    nexhealth_webhook_endpoint_id: str = Field(default="")
+    nexhealth_webhook_secret: str = Field(default="")
+    # Where a clinic's IT downloads the sync program, linked from the settings page and the install
+    # key email. Empty: no link is shown; FumiSync's team sends it with the key.
+    sync_program_download_url: str = Field(default="")
     # FumiSync's fee on a wallet top-up, paid by the customer on top of the amount (owner,
     # 2026-12-09; services.billing.funding_fees). Both 0, so no fee, until switched on.
     funding_card_fee_rate: Decimal = Field(default=Decimal("0"), ge=0, le=1)  # 0.003 is 0.3%

@@ -20,7 +20,8 @@ from app.infrastructure.providers.toroforge.client import ToroForgeClient
 from app.infrastructure.providers.toroforge.config import get_toroforge_config
 from app.infrastructure.providers.toroforge.payment_client import ToroForgePaymentClient
 from app.infrastructure.queue import async_redis
-from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, signup
+from app.services import account_emails, alert_emails, clinic_line, first_load, practice_changes, practice_polling, \
+    practice_writes, signup
 from app.services import reconciliation_service as reconciliation
 from app.services.billing import project_wallet, top_up_confirmation
 
@@ -53,6 +54,8 @@ async def sweep() -> dict:
     if emails_due:
         await line_queue.ring_alert_emails()
     await _look_after_dental_changes()
+    await _read_installed_changes()
+    await _resend_unwritten()
     await _ring_first_loads()
     await _ring_stuck_actions()
     await _forget_old_account_rows()
@@ -135,6 +138,31 @@ async def _look_after_dental_changes() -> None:
             logger.info("Dental-system changes looked after", extra=done)
     except Exception:
         logger.exception("Could not look after the dental systems' changes")
+
+
+async def _read_installed_changes() -> None:
+    """The changes of the dental systems FumiSync reads rather than being sent them (Dentrix,
+    Eaglesoft, Dentrix Enterprise: practice_polling). Its trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            done = await practice_polling.read_due(db)
+        if done["due"]:
+            logger.info("Installed dental systems' changes read", extra=done)
+    except Exception:
+        logger.exception("Could not read the installed dental systems' changes")
+
+
+async def _resend_unwritten() -> None:
+    """Bookings and changes a dental system said it did not write (Dentrix, Eaglesoft, Dentrix
+    Enterprise): sent once more, or reported (practice_writes.resend_due). Its trouble never stops
+    the sweep."""
+    try:
+        async with worker_session() as db:
+            done = await practice_writes.resend_due(db)
+        if done["clinics"]:
+            logger.info("Unwritten dental-system writes looked after", extra=done)
+    except Exception:
+        logger.exception("Could not send again what the dental systems did not write")
 
 
 def stop_practice_changes_job(clinic_id: UUID):

@@ -9,6 +9,10 @@ the systems listed here.
 """
 from collections.abc import Mapping
 
+from app.domain import dental_systems
+
+from app.integrations.practice.nexhealth.adapter import INSTALLED_SYSTEMS
+from app.integrations.practice.nexhealth.events import NexHealthEvents
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from app.integrations.practice.opendental.events import OpenDentalEvents
 from app.integrations.practice.ports import PracticeEvents, PracticeFeed, PracticeSystem
@@ -17,9 +21,13 @@ from app.services.clinic_connections import CREDENTIAL_NAMES, OLD_CLINICS_DENTAL
 
 # Each dental system's adapter, by the provider name a clinic registers with. The adapter's
 # class gives its name as staff know it (name) and builds it for a clinic (for_clinic).
-_SYSTEMS = {"opendental": OpenDentalPractice}
-# Each dental system's webhook reader, by the same name (/webhook/practice/<name>/<clinic id>).
-_EVENTS: dict[str, PracticeEvents] = {events.name: events for events in (OpenDentalEvents(),)}
+_SYSTEMS = {"opendental": OpenDentalPractice, **{system.provider: system for system in INSTALLED_SYSTEMS}}
+# Each dental system's change reader, by the same name: its webhook's (/webhook/practice/<name>/<clinic
+# id>), or what FumiSync reads of it (services.practice_polling).
+_EVENTS: dict[str, PracticeEvents] = {
+    events.name: events
+    for events in (OpenDentalEvents(), *(NexHealthEvents(system.provider) for system in INSTALLED_SYSTEMS))}
+assert {system.provider for system in INSTALLED_SYSTEMS} == dental_systems.INSTALLED_SYSTEMS
 
 
 def practice_provider(clinic: RegisteredClinics) -> str:
@@ -74,6 +82,12 @@ def system_name(provider: str) -> str:
     """How a dental system is named to staff, by its provider name (practice_system_name's)."""
     system = _SYSTEMS.get(provider)
     return system.name if system is not None else provider
+
+
+def installed_system(clinic: RegisteredClinics) -> bool:
+    """The clinic's dental system is reached through a program on its server, linked by FumiSync's
+    team: the clinic types no keys, and FumiSync reads its changes (practice_polling)."""
+    return dental_systems.is_installed(practice_provider(clinic))
 
 
 def sends_changes(provider: str) -> bool:

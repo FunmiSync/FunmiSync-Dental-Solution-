@@ -148,6 +148,9 @@ REQUIRED_SCHEMA = (
     "SELECT changes_resend_from FROM clinic_integrations LIMIT 0",  # f4a100000016
     "SELECT started_by_user_id, provider_fee_minor FROM payment_transactions LIMIT 0",  # f4a100000017
     "SELECT booked_by, booked_at, times_moved, new_patient FROM appointments LIMIT 0",  # f4a100000020
+    "SELECT dentists FROM clinic_integrations LIMIT 0",  # f4a100000022
+    "SELECT clinic_id, installer, it_name, it_email, it_phone, install_key, key_saved_at, key_emailed_at, "
+    "session_asked_at, session_at, linked_at FROM practice_installs LIMIT 0",  # f4a100000022
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or

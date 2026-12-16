@@ -15,7 +15,8 @@ from dataclasses import dataclass
 import logging 
 import asyncio
 from typing import Literal
-from app.domain.appointment_status import BOOKED_IN_CRM, BROKEN, CANCELLED
+from app.domain.appointment_status import BOOKED_IN_CRM, BROKEN, CANCELLED, SCHEDULED
+from app.domain.dental_systems import is_installed
 from app.domain.errors import CredentialsRejected, IncompleteAnswer, ProviderBusy, RequestRefused, UnexpectedAnswer
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
 from app.integrations.practice.ports import ChairBooking, NewAppointment, PracticeSystem
@@ -84,6 +85,14 @@ class InternalSyncError(Exception):
     pass
 
 
+def keys_rejected_message(system: str, *, installed: bool) -> str:
+    """What the clinic is told when its dental system refuses FumiSync's keys."""
+    if installed:  # no keys of its own: FumiSync's team linked the program on its server
+        return (f"{system} does not let FumiSync reach the clinic right now. Contact FumiSync: our team checks the "
+                "link to the program on the clinic's server.")
+    return f"{system} rejected the clinic's API keys. Update the clinic's {system} keys."
+
+
 async def call_practice(practice: PracticeSystem, clinic: RegisteredClinics, call, *, operation: str):
     """Await one call to the dental system and turn its failures into the core's outcomes.
 
@@ -98,12 +107,13 @@ async def call_practice(practice: PracticeSystem, clinic: RegisteredClinics, cal
     except ProviderBusy:
         raise  # no outage: the clinic's line waits as long as the system asked (clinic_line)
     except RequestRefused as exc:
-        raise ClinicProblem(PRACTICE_REFUSED, f"{name} refused the request. Check the clinic's chair "
-                            "mapping and the appointment details in the CRM.") from exc
+        raise ClinicProblem(PRACTICE_REFUSED, getattr(exc, "for_clinic", None) or (
+            f"{name} refused the request. Check the clinic's chair mapping and the appointment details in the "
+            "CRM.")) from exc
     except CredentialsRejected as exc:
         logger.warning("Dental system rejected the clinic's keys", extra={**log_ctx, "reason": str(exc)})
-        raise ClinicProblem(PRACTICE_CREDENTIALS, f"{name} rejected the clinic's API keys. "
-                            f"Update the clinic's {name} keys.") from exc
+        raise ClinicProblem(PRACTICE_CREDENTIALS, keys_rejected_message(
+            name, installed=is_installed(getattr(practice, "provider", None)))) from exc
     except UnexpectedAnswer as exc:
         # Our team's to look at (the clinic cannot fix it); never read as "nothing there".
         logger.error("Dental system answer could not be read", extra={**log_ctx, "reason": str(exc)})
@@ -125,12 +135,18 @@ async def call_practice(practice: PracticeSystem, clinic: RegisteredClinics, cal
     return result
 
 
-BookingAction = Literal["created", "updated", "unchanged", "create", "update", "superseded"]
+BookingAction = Literal["created", "updated", "unchanged", "create", "update", "superseded", "skipped"]
 
 @dataclass
 class AppointmentBookingResult:
-    apt_num: int | None  # None only when "superseded" reaches a row without the system's number
+    apt_num: int | None  # None only when "superseded" or "skipped" reaches a row without the system's number
     action: BookingAction
+    # What was written, when it was ("created" or "updated"): the chair, and the start and end on
+    # the clinic's wall clock. A system that writes later checks its answer against them
+    # (practice_writes).
+    chair: int | None = None
+    start: datetime | None = None
+    end: datetime | None = None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -252,6 +268,17 @@ class AppointmentService():
                 await self._adopt_staff_booking(req, reserve, start_text=start_text, end_text=end_text)
         existing_aptnum = reserve.AptNum if (reserve and reserve.AptNum ) else None
         note = _note_to_send(reserve, req)
+
+        if reserve and not existing_aptnum and req.status != SCHEDULED and not getattr(
+                self.practice, "books_any_status", True):
+            # A system that books only appointments that are on (Dentrix and the others, through
+            # NexHealth): one the CRM already shows as cancelled, missed or done is not booked there
+            # (my default, 2026-12-16). Its row keeps the CRM's state, so a later change that puts it
+            # back on books it then.
+            self._take_change(reserve, req, start_text=start_text, end_text=end_text)
+            record_applied_event(reserve, received_at)
+            await self.db.commit()
+            return AppointmentBookingResult(apt_num=None, action="skipped")
 
         if reserve and existing_aptnum:
             change = bool(
@@ -521,7 +548,8 @@ class AppointmentService():
                 await self.update_appointment(req, apt_num=apt_num, chair=chair, start_dt=start_dt, end_dt=end_dt,
                                               note=note)
                 await self._forget_chair_day(chair, day)
-                return AppointmentBookingResult(apt_num=int(apt_num), action="updated")
+                return AppointmentBookingResult(apt_num=int(apt_num), action="updated", chair=chair, start=start_dt,
+                                                end=end_dt)
 
             logger.info(f"Creating appointment in chair {chair}")
             created = await self.create_appointment(req, chair=chair, start_dt=start_dt, end_dt=end_dt)
@@ -529,7 +557,8 @@ class AppointmentService():
             if created_aptnum is None:
                 return None
             await self._forget_chair_day(chair, day)
-            return AppointmentBookingResult(apt_num=int(created_aptnum), action="created")
+            return AppointmentBookingResult(apt_num=int(created_aptnum), action="created", chair=chair, start=start_dt,
+                                            end=end_dt)
         return None
 
     async def _forget_chair_day(self, chair: int, day: date) -> None:

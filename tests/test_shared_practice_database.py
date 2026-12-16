@@ -814,7 +814,10 @@ class RegistrationTests(SharedTestCase):
 
     async def test_a_clinic_of_a_sharing_dso_is_on_its_system_with_its_number_and_no_computer(self):
         await registration._fits_shared_database(self.db, dso_id=self.dso.id, payload=self.clinic_form())
-        for wrong in (dict(emr_type="dentrix"), dict(clinic_number=0), dict(computer_name="FRONTDESK")):
+        # Dentrix takes no keys (it is installed on the clinic's server): a valid Dentrix form.
+        for wrong in (dict(emr_type="dentrix", od_developer_key="", od_customer_key="", installer="clinic_it"),
+                      dict(clinic_number=0),
+                      dict(computer_name="FRONTDESK")):
             with self.subTest(wrong), self.assertRaises(InvalidRequest):
                 await registration._fits_shared_database(self.db, dso_id=self.dso.id, payload=self.clinic_form(**wrong))
 

@@ -1677,6 +1677,59 @@ class NoteTests(ClinicLineTestCase):
         self.assertEqual(self.od.creates[0]["Note"], "From the older field")
 
 
+class OnlyScheduledPractice(OpenDentalPractice):
+    """A dental system that books only appointments that are on (Dentrix and the others, through
+    NexHealth): the core is told so by books_any_status."""
+    name = "Dentrix"
+    books_any_status = False
+
+
+class OnlyScheduledSystemTests(ClinicLineTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        only = patch.object(line, "practice_system_for", lambda clinic: OnlyScheduledPractice(self.od))
+        only.start()
+        self.addCleanup(only.stop)
+        # As the installed systems' settings save it: the same chairs for every status.
+        rows = [{"calendar_id": "calendar", "operatories": [1, 2]}]
+        self.clinic.operatory_calendar_map = {"Scheduled": rows, "Broken": rows, "Complete": rows}
+        await self.db.commit()
+
+    async def status_event(self, status, *, appointment="john", start="09:00"):
+        event = await self.event("John", "Ade", start, appointment=appointment)
+        event.payload = encrypt_json_secret({**decode_json_secret(event.payload), "status": status})
+        await self.db.commit()
+        return event
+
+    async def test_a_new_appointment_the_crm_shows_cancelled_is_not_booked_and_not_billed(self):
+        event = await self.status_event("Broken")
+        await self.run_line()
+        self.assertEqual(self.od.creates, [])
+        self.assertEqual((await self.reload(event)).processing_status, "processed")
+        log = await self.sync_log(event)
+        self.assertEqual(log.operation, "skipped")
+        self.assertFalse(log.is_billable)
+        self.assertIn("Not booked in Dentrix: it takes only appointments that are on, and the CRM shows this one as "
+                      "broken", log.reason)
+
+    async def test_put_back_on_later_it_is_booked_then(self):
+        await self.status_event("Broken")
+        await self.run_line()
+        scheduled = await self.status_event("Scheduled")
+        await self.run_line()
+        self.assertEqual(len(self.od.creates), 1)
+        self.assertEqual((await self.reload(scheduled)).processing_status, "processed")
+
+    async def test_one_already_booked_is_still_cancelled(self):
+        await self.status_event("Scheduled")
+        await self.run_line()
+        cancelled = await self.status_event("Broken")
+        await self.run_line()
+        [(apt_num, update)] = self.od.updates
+        self.assertEqual(apt_num, self.od.creates[0]["AptNum"])
+        self.assertNotEqual((await self.sync_log(cancelled)).operation, "skipped")
+
+
 class TimedOutBookingTests(ClinicLineTestCase):
     async def journal(self):
         return (await self.db.scalars(select(ExternalOperation).where(

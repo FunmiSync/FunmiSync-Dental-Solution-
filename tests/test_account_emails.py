@@ -74,6 +74,10 @@ SAMPLES = {
                    link="https://app.fumisync.test/accept-invite?token=abc&email=ade%40gmail.com"),
     "clinic_registered": dict(name="Ezra Cole", clinic="Harbour Dental", practice_system="Open Dental",
                               crm="GoHighLevel", link="https://app.fumisync.test/clinic/1/settings"),
+    "install_key": dict(it_name="Sam Patel", sender="Ezra Cole", clinic="Harbour Dental", practice_system="Dentrix",
+                        key="7F3K-Q9LM-2WXR-8HDP", download_url="https://downloads.fumisync.test/sync-program.exe"),
+    "dental_server_connected": dict(name="Ezra Cole", clinic="Harbour Dental", practice_system="Dentrix",
+                                    crm="GoHighLevel", link="https://app.fumisync.test/clinic/1/settings"),
     "clinic_switched_off": dict(name="Tola Adeyemi", who="Ade Bello", who_email="ade@clinic.com",
                                 clinic="Harbour Dental", when="9 December 2026 at 14:05 (Africa/Lagos)",
                                 sending="FumiSync is moving the sending to Marina Dental's keys.",
@@ -119,6 +123,33 @@ class MessageTests(unittest.TestCase):
         self.assertNotIn("\n", email.subject)
         message = build_message(to="a@b.example", subject=email.subject, body=email.text, html=email.html)
         self.assertIsNone(message["Bcc"])
+
+    def test_an_installed_systems_registration_email_asks_for_the_install_not_a_computer(self):
+        email = messages.render("clinic_registered", {**SAMPLES["clinic_registered"], "practice_system": "Dentrix",
+                                                      "installed": True})
+        self.assertIn("Have the sync program installed on the server where Dentrix runs", email.text)
+        self.assertIn("match its chairs to your GoHighLevel calendars", email.text)
+        self.assertNotIn("API service", email.text)
+        self.assertIn("API service", messages.render("clinic_registered", SAMPLES["clinic_registered"]).text)
+
+    def test_the_install_key_email_gives_the_key_the_steps_and_the_programs_windows_name(self):
+        email = messages.render("install_key", SAMPLES["install_key"])
+        self.assertEqual(email.subject, "Install key for Harbour Dental's Dentrix server")
+        self.assertIn("Hi Sam Patel, Ezra Cole at Harbour Dental asked FumiSync to send you this.", email.text)
+        self.assertIn("7F3K-Q9LM-2WXR-8HDP", email.text)
+        self.assertIn("font-size:34px", email.html)  # the key, large
+        self.assertIn("“NexHealth Synchronizer”", email.text)  # the one place the partner is named
+        self.assertIn("https://downloads.fumisync.test/sync-program.exe", email.text)
+        sent_by_us = messages.render("install_key", {**SAMPLES["install_key"], "sender": None, "download_url": None})
+        self.assertIn("Hi Sam Patel, Harbour Dental is connecting its dental system to FumiSync and named you as its IT "
+                      "contact.", sent_by_us.text)
+        self.assertNotIn("Download", sent_by_us.text)
+
+    def test_the_server_connected_email_asks_to_match_the_chairs(self):
+        email = messages.render("dental_server_connected", SAMPLES["dental_server_connected"])
+        self.assertEqual(email.subject, "Harbour Dental's Dentrix server is connected")
+        self.assertIn("pick the GoHighLevel calendar each Dentrix chair books onto", email.text)
+        self.assertIn("https://app.fumisync.test/clinic/1/settings", email.text)
 
     def test_the_switched_off_email_carries_the_sending_line_only_when_there_is_one(self):
         line = SAMPLES["clinic_switched_off"]["sending"]

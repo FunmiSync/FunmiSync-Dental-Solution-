@@ -54,6 +54,37 @@ class AppointmentSyncLogService:
             data.direction.value, data.payload], sort_keys=True, default=str)
         return hash_lookup(raw_key)
 
+    async def mark_write_pending(self, sync_log: AppointmentSyncLog, *, reason: str | None = None) -> AppointmentSyncLog:
+        """Accepted by a dental system that writes it later (practice_writes): Pending until the
+        system says it wrote it. The log keeps its success; only how it reads changes."""
+        sync_log.write_state = "pending"
+        if reason is not None:
+            sync_log.reason = reason
+        await self.db.commit()
+        await self.publish_change(sync_log)
+        return sync_log
+
+    async def mark_written(self, sync_log: AppointmentSyncLog, *, reason: str) -> AppointmentSyncLog:
+        sync_log.write_state = "written"
+        sync_log.reason = reason
+        await self.db.commit()
+        await self.publish_change(sync_log)
+        return sync_log
+
+    async def mark_not_written(self, sync_log: AppointmentSyncLog, *, reason: str) -> AppointmentSyncLog:
+        """The dental system said it did not write what it had accepted. A failure, though the log
+        recorded a success when it was accepted: so not through mark_failure, which keeps one."""
+        sync_log.sync_status = SyncStatus.FAILED
+        sync_log.write_state = None
+        sync_log.reason = reason
+        sync_log.failure_source = SyncFailureSource.OPEN_DENTAL  # the dental system's side
+        sync_log.counts_toward_usage = False
+        sync_log.is_billable = False
+        sync_log.completed_at = datetime.now(timezone.utc)
+        await self.db.commit()
+        await self.publish_change(sync_log)
+        return sync_log
+
     async def publish_change(self, sync_log: AppointmentSyncLog) -> None:
         clinic_id = sync_log.clinic_id
         if clinic_id is None:

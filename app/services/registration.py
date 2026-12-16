@@ -14,13 +14,16 @@ from app.infrastructure.cache.dso_clinic_page_cache import invalidate_dso_clinic
 from app.config import settings
 from app.infrastructure import line_queue
 from app.integrations.crm.registry import crm_adapter_for, crm_name
-from app.integrations.practice.registry import practice_system_name, sends_changes, system_name
-from app.models.entities import Dso, DsoPracticeFeed, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users
+from app.domain.dental_systems import is_installed
+from app.integrations.practice.registry import practice_provider, practice_system_name, sends_changes, system_name
+from app.models.entities import (
+    Dso, DsoPracticeFeed, PracticeInstall, RegisteredClinics, RoleAssignment, RoleType, ScopeType, Users,
+)
 from app.domain.agreements import CLINIC_BUSINESS, DSO_BUSINESS
 from app.schemas.api import agreement_in, baa_signature_in, chair_map_value, cliniccreate, full_name_value
 from app.security.oauth2 import hashpassword
 from app.services.audit_logs import Actor, person_by_id, record_event
-from app.services import account_emails, crm_clock, first_load, signup
+from app.services import account_emails, crm_clock, first_load, installed_settings, signup
 from app.services.agreements import NOT_SEEN, Business, Seen, Signer, add_baa, add_personal
 from app.services.clinic_connections import PRACTICE, new_connections
 from app.services.clinic_time import same_clock
@@ -167,7 +170,7 @@ async def register_standalone_clinic(db: AsyncSession, *, payload: cliniccreate,
         admin_user_id=owner_id,
         same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": owner_id, "request_id": request_id, "clinic_name": payload.clinic_name},
-        baa=payload.baa, seen=seen,
+        baa=payload.baa, seen=seen, install=_new_install(payload),
     )
     logger.info("Standalone clinic created",
                 extra={"user_id": owner_id, "clinic_name": clinic.clinic_name, "owner_id": owner_id})
@@ -192,6 +195,7 @@ async def register_dso_clinic(db: AsyncSession, *, dso: Dso, payload: cliniccrea
         admin_user_id=actor_user_id,
         same_clinic=same_clinic, duplicate=duplicate,
         log_extra={"user_id": actor_user_id, "request_id": request_id, "clinic_name": payload.clinic_name, "dso_id": dso.id},
+        install=_new_install(payload),
     )
     await invalidate_dso_clinic_list_cache(dso_id=dso.id)
     await invalidate_dashboards(dso_id=dso.id)  # a new row on the group's Overview
@@ -253,6 +257,15 @@ async def check_timezone_matches_crm(payload: cliniccreate, *, request_id: str |
             f"Choose {crm_timezone}, or correct the location's timezone in {crm} first.")
 
 
+def _new_install(payload: cliniccreate) -> PracticeInstall | None:
+    """A dental system reached through a program on the clinic's server: how its install starts,
+    saved with the clinic. None for the others."""
+    if not is_installed(payload.emr_type):
+        return None
+    return PracticeInstall(installer=payload.installer, it_name=payload.it_name,
+                           it_email=str(payload.it_email) if payload.it_email else None, it_phone=payload.it_phone)
+
+
 def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
                 dso_id: UUID | None = None) -> RegisteredClinics:
     # Provider credentials and the webhook secret are stored encrypted only, on the clinic's
@@ -268,9 +281,11 @@ def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
         owner_id=owner_id,
         dso_id=dso_id,
         integrations=new_connections(
-            crm_type=payload.crm_type, emr_type=payload.emr_type, developer_key=payload.od_developer_key,
-            customer_key=payload.od_customer_key, crm_api_key=payload.crm_api_key,
-            location_id=payload.location_id, calendar_id=payload.calendar_id, by=registered_by),
+            crm_type=payload.crm_type, emr_type=payload.emr_type,
+            developer_key=None if is_installed(payload.emr_type) else payload.od_developer_key,
+            customer_key=None if is_installed(payload.emr_type) else payload.od_customer_key,
+            crm_api_key=payload.crm_api_key, location_id=payload.location_id, calendar_id=payload.calendar_id,
+            by=registered_by),
     )
     clinic.connection(PRACTICE).computer_name = payload.computer_name
     return clinic
@@ -278,7 +293,8 @@ def _new_clinic(payload: cliniccreate, *, owner_id: UUID, registered_by: UUID,
 
 async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *, admin_user_id: UUID,
                                   same_clinic, duplicate: str, log_extra: dict,
-                                  baa: baa_signature_in | None = None, seen: Seen = NOT_SEEN) -> RegisteredClinics:
+                                  baa: baa_signature_in | None = None, seen: Seen = NOT_SEEN,
+                                  install: PracticeInstall | None = None) -> RegisteredClinics:
     """Insert the clinic and its admin role together. same_clinic: the query the caller checked
     before inserting. If another request saved that clinic in between, the database's unique
     rule refuses this insert; the answer is then the caller's usual duplicate message. baa: a
@@ -306,7 +322,13 @@ async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *
         await _email_clinic_registered(db, clinic, admin)
         # Its start, saved with it: the worker tests its keys first, then copies its coming
         # appointments (services.first_load). Registration never waits on either system for it.
-        first_load.start(db, clinic)
+        # A dental system installed on the clinic's server starts once its chairs are matched
+        # (installed_settings): until FumiSync's team links it, there is nothing to test.
+        if install is None:
+            first_load.start(db, clinic)
+        else:
+            install.clinic_id = clinic.id
+            db.add(install)
         await db.commit()
         await db.refresh(clinic)
     except IntegrityError as exc:
@@ -321,7 +343,10 @@ async def _save_clinic_with_admin(db: AsyncSession, clinic: RegisteredClinics, *
         logger.exception("Database error while creating clinic", extra=log_extra)
         raise OperationFailed("Unable to create clinic at this time") from exc
     await line_queue.ring_account_emails()
-    await line_queue.ring_first_load(clinic.id)
+    if install is None:
+        await line_queue.ring_first_load(clinic.id)
+    else:  # our team gets its server an install key (never fails the registration)
+        await installed_settings.new_install(db, clinic, install)
     return clinic
 
 
@@ -331,6 +356,7 @@ async def _email_clinic_registered(db: AsyncSession, clinic: RegisteredClinics, 
     owner = await person_by_id(db, clinic.owner_id) if clinic.owner_id != admin.user_id else admin
     recipients = {person.email: person for person in (admin, owner) if person.email}
     details = {"clinic": clinic.clinic_name, "practice_system": practice_system_name(clinic),
-               "crm": crm_name(clinic.crm_type), "link": f"{settings.frontend_base_url}/clinic/{clinic.id}/settings"}
+               "crm": crm_name(clinic.crm_type), "link": f"{settings.frontend_base_url}/clinic/{clinic.id}/settings",
+               "installed": is_installed(practice_provider(clinic))}
     for email, person in recipients.items():
         await account_emails.queue(db, to=email, kind="clinic_registered", data={"name": person.name, **details})
