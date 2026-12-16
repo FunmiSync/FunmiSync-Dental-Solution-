@@ -183,6 +183,30 @@ class MessageTests(WebhookTestCase):
         self.accept.assert_not_awaited()
 
 
+class AddressTests(unittest.TestCase):
+    """Which route each webhook address reaches in the app as it runs. The CRMs'
+    /webhook/{crm_type}/{clinic_id} once took NexHealth's address (2026-12-16, seen live: 422)."""
+
+    def reached(self, path):
+        from sqlalchemy.orm import configure_mappers
+        from starlette.routing import Match
+        configure_mappers()
+        from main import app
+        scope = {"type": "http", "method": "POST", "path": path, "root_path": ""}
+        for route in app.router.routes:
+            match, _ = route.matches(scope)
+            if match == Match.FULL:
+                return route.endpoint.__name__
+        return None
+
+    def test_each_webhook_address_reaches_its_own_route(self):
+        clinic = "3f2a6c1e-8b4d-4c2a-9e1f-0a7b5c3d2e10"
+        self.assertEqual(self.reached("/webhook/practice/nexhealth"), "installed_practice_webhook")
+        self.assertEqual(self.reached(f"/webhook/practice/opendental/{clinic}"), "practice_webhook")
+        self.assertEqual(self.reached(f"/webhook/practice/opendental/dso/{clinic}"), "shared_practice_webhook")
+        self.assertEqual(self.reached(f"/webhook/ghl/{clinic}"), "webhooks")  # the CRM's
+
+
 class BookingTests(WebhookTestCase):
     async def test_a_booking_reads_pending_until_the_server_writes_it(self):
         await self.sent()

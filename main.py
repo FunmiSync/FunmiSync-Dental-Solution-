@@ -60,8 +60,11 @@ app.add_middleware(
 
 )
 app.add_middleware(RateLimitMiddleware)
-app.include_router(webhook_crm.router)
+# The dental systems' webhooks before the CRMs': the CRM route /webhook/{crm_type}/{clinic_id}
+# would otherwise take /webhook/practice/nexhealth as a CRM named "practice" (no CRM is), and
+# refuse "nexhealth" as a clinic id.
 app.include_router(webhook_practice.router)
+app.include_router(webhook_crm.router)
 app.include_router(webhook_config.router)
 app.include_router(login.router)
 app.include_router(logout.router)
