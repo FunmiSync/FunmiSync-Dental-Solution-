@@ -318,6 +318,60 @@ class PaidTests(TopUpTestCase):
         self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
 
 
+class DeepHistoryTests(TopUpTestCase):
+    """Review, 2026-12-16: only Toronet's newest 100 lines of the project wallet were read, and it
+    takes every clinic's top-ups: a payment checked late was past them."""
+
+    def history(self, *, found_at: int | None):
+        """The project wallet's history, newest first, its line found_at lines down (None: never)."""
+        others = [line(EV_Hash="0x" + f"{n:064x}") for n in range(1, 20_001)]
+
+        async def read(*, address, currency, count=100):
+            rows = list(others)
+            if found_at is not None:
+                rows.insert(found_at, line())
+            return rows[:count]
+        return AsyncMock(side_effect=read)
+
+    async def test_a_payment_past_the_newest_lines_is_found_deeper(self):
+        payment_id = await self.start(self.treasury, self.bisi)
+        payments = self.toroforge()
+        payments.get_address_history = self.history(found_at=450)
+        self.assertEqual(await self.settle(payments), {"added": 1})
+        self.assertEqual([call.kwargs.get("count") for call in payments.get_address_history.await_args_list],
+                         [None, 1000])  # the newest 100 (the client's default), then 1000
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.SUCCEEDED)
+
+    async def test_a_history_read_to_its_end_without_it_is_not_there(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.5)
+        payments = self.toroforge(history=[line(EV_Hash="0x" + "11" * 32)] * 40)  # shorter than asked: all of it
+        self.assertEqual(await self.settle(payments), {"waiting": 1})
+        payments.get_address_history.assert_awaited_once()
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+    async def test_older_than_the_deepest_read_decides_nothing(self):
+        payment_id = await self.start(self.treasury, self.bisi, hours_ago=3)
+        payments = self.toroforge()
+        payments.get_address_history = self.history(found_at=None)
+        with self.assertLogs("app.services.billing.top_up_confirmation", "WARNING"):
+            self.assertEqual(await self.settle(payments), {"error": 1})  # asked again, never expired
+        self.assertEqual([call.kwargs.get("count") for call in payments.get_address_history.await_args_list],
+                         [None, 1000, 10000])
+        self.assertEqual((await self.payment(payment_id)).status, PaymentTransactionStatus.PENDING)
+
+
+class FairTurnTests(TopUpTestCase):
+    async def test_the_least_recently_asked_go_first_never_asked_first_of_all(self):
+        # Review, 2026-12-16: oldest first, the ones that never settle were always asked first.
+        stuck = await self.start(self.treasury, self.bisi, hours_ago=5)
+        (await self.payment(stuck)).external_payment_id = "TX0"  # the fake gives each start TX1
+        await self.db.commit()
+        with self.assertLogs("app.services.billing.top_up_confirmation", "ERROR"):
+            await self.settle(self.toroforge())  # left for a person: asked, and still pending
+        new = await self.start(self.treasury, self.bisi, hours_ago=0.5)
+        self.assertEqual(await top_ups.due(self.db), [new, stuck])
+        self.assertIn("looked_at", (await self.payment(stuck)).details)
+
 class ExpiryTests(TopUpTestCase):
     async def test_unpaid_for_less_than_an_hour_it_waits(self):
         payment_id = await self.start(self.treasury, self.bisi, hours_ago=0.75)

@@ -227,17 +227,26 @@ def outcome(visit: Visit, *, now_wall: datetime, tz_name: str | None) -> str:
 
 
 def _refilled_minutes(visit: Visit, same_calendar_day: list[Visit]) -> int:
-    """How much of a freed visit's time another visit took, booked after it broke."""
-    taken = 0
+    """How much of a freed visit's time other visits took, booked after it broke. A minute two of
+    them share is counted once (review, 2026-12-16: two overlapping visits in the freed hour
+    counted its shared half hour twice)."""
+    spans = []
     for other in same_calendar_day:
         if other.id == visit.id or other.status == BROKEN:
             continue
         booked = other.booked_at or other.created_at
         if booked is None or booked < visit.changed_at:
             continue
-        overlap = (min(other.end, visit.end) - max(other.start, visit.start)).total_seconds() // 60
-        taken += max(0, int(overlap))
-    return min(taken, visit.minutes)
+        start, end = max(other.start, visit.start), min(other.end, visit.end)
+        if start < end:
+            spans.append((start, end))
+    taken, reached = timedelta(0), visit.start
+    for start, end in sorted(spans):  # by start: each adds only what lies past the ones before
+        start = max(start, reached)
+        if end > start:
+            taken += end - start
+            reached = end
+    return min(int(taken.total_seconds() // 60), visit.minutes)
 
 
 def _band(hour: int) -> int:

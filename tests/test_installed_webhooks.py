@@ -10,6 +10,8 @@ until the clinic's server writes it, then Synced).
    once more, our records following the new booking; not written again: Failed, with a bell.
 5. A change sent is written once the appointment shows it; one not written is sent again.
 6. Our team's tool links the clinic's location and subscribes its practice, once per event.
+7. The system's word that comes before FumiSync saved its write is kept for it, never lost
+   (review, 2026-12-16), and let go after an hour.
 """
 import base64
 import hashlib
@@ -28,13 +30,17 @@ configure_test_environment()
 
 from sqlalchemy import select
 
-from app.integrations.practice.nexhealth.client import NexHealthNotFoundError
+from app.integrations.practice.nexhealth.client import NexHealthNotFoundError, NexHealthUnavailableError
+from app.integrations.practice.ports import ChairBooking
 from app.integrations.practice.nexhealth.webhooks import read_message, signed_by_nexhealth
 from app.models.entities import (
-    Appointments, AppointmentSyncLog, Patients, PracticeWrite, SyncDirection, SyncStatus, UserNotification,
+    Appointments, AppointmentSyncLog, ExternalOperation, Patients, PracticeWrite, PracticeWriteAnswer, SyncDirection,
+    SyncStatus, UserNotification,
 )
 from app.security.encryption import encrypt_secret, hash_lookup
-from app.services import installed_webhooks, practice_writes, sync_log_service
+from app.services import installed_webhooks, practice_writes, reconciliation_service, sync_log_service
+from app.services.external_operations import stored_request
+from app.services.reconciliation_checks import HAPPENED, created_appointment_finding
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService
 from app.services.errors import PermissionDenied
 from test_clinic_team import setUpModule, tearDownModule  # noqa: F401  (the module's guards)
@@ -62,9 +68,23 @@ def _signed(payload: dict, *, secret: str = SECRET, compact: bool = False) -> tu
     return body, {"timestamp": timestamp, "signature": signature}
 
 
-def _message(event_name: str, appointment: dict, *, subdomain: str = LINK["subdomain"]) -> dict:
+_last_event = [datetime.min.replace(tzinfo=timezone.utc)]
+
+
+def _event_time() -> datetime:
+    """When NexHealth dates a message sent now: later than the one before, as it would be."""
+    _last_event[0] = max(_now(), _last_event[0] + timedelta(milliseconds=1))
+    return _last_event[0]
+
+
+def _stamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _message(event_name: str, appointment: dict, *, subdomain: str = LINK["subdomain"],
+             happened: datetime | None = None) -> dict:
     return {"institution_id": 1, "subdomain": subdomain, "webhook_subscription_id": 2, "resource_type": "Appointment",
-            "event_name": event_name, "event_time": "2026-12-16T10:00:00.000Z",
+            "event_name": event_name, "event_time": _stamp(happened or _event_time()),
             "data": {"appointment": {"location_id": LOCATION, **appointment}}}
 
 
@@ -75,6 +95,7 @@ class FakeClient:
         self.rows = {}
         self.updates = []
         self.created = []
+        self.lose_answer = None  # "after": NexHealth books it, its answer is lost; "before": lost before
 
     async def appointment(self, appointment_id):
         if appointment_id not in self.rows:
@@ -86,7 +107,11 @@ class FakeClient:
         return {"id": appointment_id, **appt}
 
     async def create_appointment(self, appt):
+        if self.lose_answer == "before":
+            raise NexHealthUnavailableError("Dentrix could not be reached")
         self.created.append(appt)
+        if self.lose_answer == "after":
+            raise NexHealthUnavailableError("Dentrix could not be reached")
         return {"id": NEW, **appt}
 
 
@@ -122,14 +147,17 @@ class WebhookTestCase(InstalledTestCase):
             active.start()
             self.addCleanup(active.stop)
 
-    async def sent(self, action="created", status="Scheduled", start=None) -> PracticeWrite:
+    async def sent(self, action="created", status="Scheduled", start=None, sent_from=None) -> PracticeWrite:
         start = start or self.visit
         return await practice_writes.expect(self.db, self.harbour, self.sync_log, action=action, apt_num=OLD, chair=328984,
                                             start=start, end=start + timedelta(minutes=30), status=status,
-                                            logs=AppointmentSyncLogService(self.db))
+                                            sent_from=sent_from or _now(), logs=AppointmentSyncLogService(self.db))
 
-    async def take(self, event_name, appointment):
-        body, headers = _signed(_message(event_name, appointment))
+    async def kept(self):
+        return (await self.db.scalars(select(PracticeWriteAnswer))).all()
+
+    async def take(self, event_name, appointment, *, happened=None):
+        body, headers = _signed(_message(event_name, appointment, happened=happened))
         return await installed_webhooks.take(self.db, body=body, headers=headers)
 
     async def shown(self):
@@ -161,6 +189,12 @@ class MessageTests(WebhookTestCase):
                          (LINK["subdomain"], LOCATION, "appointment_updated", None))
         self.assertEqual(read_message(_signed(_message("appointment_insertion.timed_out", {"id": OLD}))[0]).result,
                          "timed_out")
+
+    def test_a_signature_of_any_characters_is_refused_not_a_crash(self):
+        body, headers = _signed(_message("appointment_updated", {"id": OLD}))
+        for odd in ("é" * 64, "\u2603", "", "  "):
+            self.assertFalse(signed_by_nexhealth(body, secret=SECRET, timestamp=headers["timestamp"], signature=odd))
+        self.assertFalse(signed_by_nexhealth(b"[" * 100000, secret=SECRET, **headers))  # too deep to read
 
     async def test_a_message_not_signed_with_our_secret_is_refused(self):
         body, headers = _signed(_message("appointment_updated", {"id": OLD}), secret="another")
@@ -261,6 +295,47 @@ class BookingTests(WebhookTestCase):
         self.assertIn("would not take this booking, even when it was sent again", self.sync_log.reason)
         self.assertEqual(len(await self.bells()), 2)
 
+    async def resent_with_lost_answer(self, when):
+        write = await self.sent()
+        await self.take("appointment_insertion.failed", self.row())
+        self.client.rows[OLD] = self.row()
+        self.client.lose_answer = when
+        self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 0)
+        self.client.lose_answer = None
+        for _ in range(2):  # before the dental system is read for it, nothing more is sent
+            self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 0)
+        operation = await self.db.scalar(select(ExternalOperation).where(ExternalOperation.resource_id == write.id))
+        self.assertEqual((operation.action, operation.state), ("appointment_create", "uncertain"))
+        return write, operation
+
+    async def test_a_booking_sent_again_whose_answer_was_lost_is_never_booked_twice(self):
+        # Review, 2026-12-16: NexHealth booked the one sent again, but its answer never came back;
+        # it was sent once more, and the patient was booked twice.
+        write, operation = await self.resent_with_lost_answer("after")
+        self.assertEqual(len(self.client.created), 1)
+        # The stuck-operations check reads the chair's day, and finds the booking there.
+        visit = ChairBooking(NEW, 548955094, self.visit, self.visit + timedelta(minutes=30))
+        finding = created_appointment_finding([visit], stored_request(operation), timedelta(minutes=20))
+        self.assertEqual(finding.outcome, HAPPENED)
+        await reconciliation_service.resolve(self.db, operation.id, happened=True, resolved_by="automatic check",
+                                             note=finding.evidence, fields=finding.fields)
+        self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 1)
+        self.assertEqual(len(self.client.created), 1)  # its id came from the journal, not a new booking
+        await self.db.refresh(write)
+        await self.db.refresh(self.appointment)
+        self.assertEqual((write.state, write.apt_num, write.resends, self.appointment.AptNum), ("pending", NEW, 1, NEW))
+        await self.db.refresh(operation)
+        self.assertEqual(operation.state, "applied")
+
+    async def test_a_booking_sent_again_found_not_made_is_sent_again(self):
+        write, operation = await self.resent_with_lost_answer("before")
+        self.assertEqual(self.client.created, [])
+        await reconciliation_service.resolve(self.db, operation.id, happened=False, resolved_by="automatic check")
+        self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 1)
+        self.assertEqual(len(self.client.created), 1)
+        await self.db.refresh(write)
+        self.assertEqual((write.state, write.apt_num, write.resends), ("pending", NEW, 1))
+
     async def test_not_written_but_in_the_dental_system_after_all_is_synced_and_not_sent_again(self):
         await self.sent()
         await self.take("appointment_insertion.failed", self.row())
@@ -293,6 +368,97 @@ class BookingTests(WebhookTestCase):
         self.assertEqual(self.client.created, [])
 
 
+class WhichWriteTests(WebhookTestCase):
+    """Review, 2026-12-16: NexHealth's words name the appointment, not the write. A late word on an
+    older change, or the same failure sent again, settled the newer one."""
+
+    def shows(self, start):
+        at = start.replace(tzinfo=timezone.utc)
+        return self.row(start_time=_iso(at), end_time=_iso(at + timedelta(minutes=30)))
+
+    async def test_a_late_word_on_an_older_change_never_settles_the_newer(self):
+        earlier, later = self.visit + timedelta(hours=1), self.visit + timedelta(hours=3)
+        await self.sent(action="updated", start=earlier, sent_from=_now() - timedelta(minutes=10))
+        await self.sent(action="updated", start=later, sent_from=_now() - timedelta(minutes=1))
+        five_minutes_ago = _now() - timedelta(minutes=5)  # before the newer change was sent
+        for word in ("appointment_updated.timed_out", "appointment_updated.failed"):
+            self.assertEqual(await self.take(word, self.shows(earlier), happened=five_minutes_ago), "earlier")
+        await self.take("appointment_updated", self.shows(earlier), happened=five_minutes_ago)
+        self.assertEqual(await self.take("appointment_updated.complete", self.shows(earlier)), "waiting")  # not what it sent
+        self.assertEqual(await self.shown(), ("pending", "Pending"))
+        self.assertEqual(await self.bells(), [])
+        await self.take("appointment_updated", self.shows(later))  # its own word
+        self.assertEqual(await self.shown(), ("processed", "Synced"))
+
+    async def test_the_same_failure_sent_again_after_the_change_was_resent_is_not_a_second_one(self):
+        moved = self.visit + timedelta(hours=2)
+        await self.sent(action="updated", start=moved)
+        failed_at = _event_time()
+        self.assertEqual(await self.take("appointment_updated.failed", self.shows(moved), happened=failed_at), "resend")
+        self.client.rows[OLD] = self.shows(moved)
+        self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 1)
+        # NexHealth never had our 2xx for the failure, so it sends it again: the same word.
+        self.assertEqual(await self.take("appointment_updated.failed", self.shows(moved), happened=failed_at), "earlier")
+        self.assertEqual(await self.shown(), ("pending", "Pending"))
+        self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 0)  # nothing to resend
+        self.assertEqual(await self.bells(), [])
+        await self.take("appointment_updated", self.shows(moved))  # the change sent again is written
+        self.assertEqual(await self.shown(), ("processed", "Synced"))
+
+
+class SweepTroubleTests(WebhookTestCase):
+    """Review, 2026-12-16: a rollback expired the rows the sweep had loaded, and reading the next
+    one raised, so the clinic's other writes and the clinics after it were never reached."""
+
+    async def test_one_write_in_trouble_never_stops_the_next(self):
+        await self.sent()
+        await self.take("appointment_insertion.failed", self.row())
+        second = PracticeWrite(id=uuid4(), clinic_id=self.harbour.id, kind="create", apt_num=OLD + 1,
+                               sent={"start": "x", "end": "y", "chair": 328984, "cancelled": False},
+                               starts_at=_now() + timedelta(days=2), sent_at=_now(), state="resend", resends=0)
+        self.db.add(second)
+        await self.db.commit()
+        self.client.rows[OLD + 1] = self.row(id=OLD + 1, foreign_id="5522")  # in the dental system after all
+
+        async def read(appointment_id):
+            if appointment_id == OLD:
+                await self.db.scalar(select(PracticeWrite.id).limit(1))  # inside a transaction
+                raise RuntimeError("connection dropped")
+            return self.client.rows[appointment_id]
+
+        self.client.appointment = read
+        with self.assertLogs("app.services.practice_writes", "ERROR"):
+            self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 1)
+        await self.db.refresh(second)
+        self.assertEqual(second.state, "written")
+
+    async def test_one_clinic_in_trouble_never_stops_the_others(self):
+        await self.sent()
+        await self.take("appointment_insertion.failed", self.row())
+        self.db.add(PracticeWrite(id=uuid4(), clinic_id=self.lagoon.id, kind="create", apt_num=OLD + 2,
+                                  sent={"start": "x", "end": "y", "chair": None, "cancelled": False},
+                                  starts_at=_now() + timedelta(days=2), sent_at=_now(), state="resend", resends=0))
+        await self.db.commit()
+        reached = []
+
+        async def resend(db, clinic_id):
+            reached.append(clinic_id)
+            if len(reached) == 1:
+                raise RuntimeError("connection dropped")
+            return 1
+
+        @asynccontextmanager
+        async def held(db, clinic_id):  # the clinic's lock (PostgreSQL's) is free
+            yield
+
+        with patch.object(practice_writes, "resend_for_clinic", resend), \
+                patch.object(practice_writes, "clinic_sync_lock", held), \
+                self.assertLogs("app.services.practice_writes", "ERROR"):
+            done = await practice_writes.resend_due(self.db)
+        self.assertEqual(set(reached), {self.harbour.id, self.lagoon.id})
+        self.assertEqual(done["settled"], 1)
+
+
 class ChangeTests(WebhookTestCase):
     async def test_a_change_is_written_once_the_appointment_shows_it(self):
         moved = self.visit + timedelta(hours=2)
@@ -300,10 +466,20 @@ class ChangeTests(WebhookTestCase):
         # The front desk changed something else meanwhile: ours still waits, and theirs goes on.
         self.assertEqual(await self.take("appointment_updated", self.row()), "taken")
         self.assertEqual(await self.shown(), ("pending", "Pending"))
-        self.assertEqual(await self.take("appointment_updated",
-                                         self.row(start_time=_iso(moved.replace(tzinfo=timezone.utc)))), "taken")
+        at = moved.replace(tzinfo=timezone.utc)
+        self.assertEqual(await self.take("appointment_updated", self.row(
+            start_time=_iso(at), end_time=_iso(at + timedelta(minutes=30)))), "taken")
         self.assertEqual(await self.shown(), ("processed", "Synced"))
         self.assertEqual(self.accept.await_count, 2)  # both went on to the intake, which drops our own
+
+    async def test_a_change_showing_another_chair_or_length_is_not_written(self):
+        moved = self.visit + timedelta(hours=2)
+        await self.sent(action="updated", start=moved)
+        at = moved.replace(tzinfo=timezone.utc)
+        for wrong in ({"operatory_id": 328985, "end_time": _iso(at + timedelta(minutes=30))},
+                      {"end_time": _iso(at + timedelta(hours=2))}):
+            await self.take("appointment_updated", self.row(start_time=_iso(at), **wrong))
+            self.assertEqual(await self.shown(), ("pending", "Pending"))
 
     async def test_a_cancel_not_written_is_sent_again(self):
         write = await self.sent(action="updated", status="Broken")
@@ -320,6 +496,93 @@ class ChangeTests(WebhookTestCase):
         newer = await self.sent(action="updated", start=self.visit + timedelta(hours=2))
         await self.db.refresh(older)
         self.assertEqual((older.state, newer.state), ("written", "pending"))
+
+
+class EarlyWordTests(WebhookTestCase):
+    """Review, 2026-12-16: the clinic's server wrote it before FumiSync had noted it Pending."""
+
+    async def test_a_booking_written_before_it_was_saved_is_synced_once_saved(self):
+        self.assertEqual(await self.take("appointment_insertion.complete", self.row(foreign_id="5521")), "kept")
+        [word] = await self.kept()
+        self.assertEqual(set(word.shown), set(practice_writes.ANSWER_KEYS))  # no patient details kept
+        write = await self.sent()
+        self.assertEqual(write.state, "written")
+        self.assertEqual(await self.shown(), ("processed", "Synced"))
+        self.assertEqual(await self.kept(), [])  # taken
+
+    async def test_words_kept_are_taken_in_the_order_they_came(self):
+        await self.take("appointment_insertion.failed", self.row())
+        await self.take("appointment_insertion.complete", self.row(foreign_id="5521"))  # run again by support
+        write = await self.sent()
+        self.assertEqual((write.state, write.answer), ("written", "appointment_insertion.complete"))
+
+    async def test_a_change_written_before_it_was_saved_is_synced_once_saved(self):
+        moved = self.visit + timedelta(hours=2)
+        at = moved.replace(tzinfo=timezone.utc)
+        shows = self.row(start_time=_iso(at), end_time=_iso(at + timedelta(minutes=30)))
+        before = _now()
+        self.assertEqual(await self.take("appointment_updated", shows), "taken")  # it goes on to the intake too
+        write = await self.sent(action="updated", start=moved, sent_from=before)
+        self.assertEqual(write.state, "written")
+        self.assertEqual(await self.shown(), ("processed", "Synced"))
+
+    async def test_a_change_takes_only_what_came_since_it_was_sent(self):
+        moved = self.visit + timedelta(hours=2)
+        at = moved.replace(tzinfo=timezone.utc)
+        await self.take("appointment_updated", self.row(start_time=_iso(at), end_time=_iso(at + timedelta(minutes=30))))
+        write = await self.sent(action="updated", start=moved, sent_from=_now())  # sent after that word came
+        self.assertEqual(write.state, "pending")
+        self.assertEqual(await self.shown(), ("pending", "Pending"))
+
+    async def test_a_front_desk_change_to_an_appointment_never_ours_is_not_kept(self):
+        await self.take("appointment_updated", self.row(id=OLD + 7))
+        self.assertEqual(await self.kept(), [])
+
+    async def test_a_word_that_crossed_the_save_is_taken_by_the_word_itself(self):
+        # The word looked for its write a moment before it was saved; the write looked for kept
+        # words a moment before the word was kept. The word takes itself once kept.
+        write = await self.sent()
+        real = practice_writes._open_write
+        calls = []
+
+        async def not_yet_then_real(*args):
+            calls.append(args)
+            return None if len(calls) == 1 else await real(*args)
+
+        with patch.object(practice_writes, "_open_write", not_yet_then_real):
+            self.assertEqual(await self.take("appointment_insertion.complete", self.row(foreign_id="5521")), "written")
+        await self.db.refresh(write)
+        self.assertEqual(write.state, "written")
+        self.assertEqual(await self.kept(), [])
+
+    async def test_a_change_written_while_it_was_being_sent_again_is_synced(self):
+        moved = self.visit + timedelta(hours=2)
+        at = moved.replace(tzinfo=timezone.utc)
+        await self.sent(action="updated", start=moved)
+        self.assertEqual(await self.take("appointment_updated.failed", self.row()), "resend")
+        self.client.rows[OLD] = self.row()
+        shows = self.row(start_time=_iso(at), end_time=_iso(at + timedelta(minutes=30)))
+        words = []
+        sending = self.client.update_appointment
+
+        async def written_at_once(appointment_id, appt):  # the server writes it before the sweep notes it
+            answer = await sending(appointment_id, appt)
+            words.append(await self.take("appointment_updated", shows))
+            return answer
+
+        self.client.update_appointment = written_at_once
+        self.assertEqual(await practice_writes.resend_for_clinic(self.db, self.harbour.id), 1)
+        self.assertEqual(words, ["taken"])
+        self.assertEqual(await self.shown(), ("processed", "Synced"))
+        self.assertEqual(await self.kept(), [])
+
+    async def test_a_word_no_write_took_is_let_go_after_an_hour(self):
+        await self.take("appointment_insertion.complete", self.row(id=OLD + 9))
+        [word] = await self.kept()
+        word.received_at = _now() - practice_writes.KEEP - timedelta(minutes=1)
+        await self.db.commit()
+        await practice_writes.resend_due(self.db)
+        self.assertEqual(await self.kept(), [])
 
 
 class SubscribeTests(WebhookTestCase):

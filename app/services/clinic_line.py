@@ -476,6 +476,7 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
         pat_Num=pat_num, clinic_timezone=clinic.clinic_timezone, pat_id=pat_id, broken_kind=change.broken_kind,
         new_patient=patients.added_patient,
     )
+    sent_from = _now()  # the dental system's word on this booking comes after this (practice_writes)
     booking = await appointments.book(request, sync_log_service=logs, sync_log=sync_log, received_at=event.received_at)
     if booking is None:
         raise ValueError("The booking returned no result")
@@ -502,18 +503,18 @@ async def _apply_event(db, logs: AppointmentSyncLogService, clinic: RegisteredCl
         log, reason=f"Created in {practice.name} successfully", operation=booking.action,
         appointment_id=appointment_id, pat_id=pat_id, apt_num=booking.apt_num))
     if practice_writes.writes_later(practice):
-        await _expect_write(db, logs, clinic, sync_log, booking, status=request.status)
+        await _expect_write(db, logs, clinic, sync_log, booking, status=request.status, sent_from=sent_from)
     return "processed"
 
 
 async def _expect_write(db, logs: AppointmentSyncLogService, clinic: RegisteredClinics,
-                        sync_log: AppointmentSyncLog | None, booking, *, status: str) -> None:
+                        sync_log: AppointmentSyncLog | None, booking, *, status: str, sent_from: datetime) -> None:
     """A system that writes later (practice_writes): the log reads Pending until it says it wrote
     it. Its own trouble never undoes the booking, which the system has: the log then reads Synced."""
     try:
         await practice_writes.expect(db, clinic, sync_log, action=booking.action, apt_num=booking.apt_num,
                                      chair=booking.chair, start=booking.start, end=booking.end, status=status,
-                                     logs=logs)
+                                     sent_from=sent_from, logs=logs)
     except Exception:
         await db.rollback()
         logger.exception("Could not note a write the dental system makes later",

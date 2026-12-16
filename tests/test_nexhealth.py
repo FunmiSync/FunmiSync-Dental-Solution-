@@ -101,6 +101,16 @@ class NexHealthAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.practice.name, "Dentrix")
         self.assertFalse(self.practice.books_any_status)
 
+    async def test_the_dentists_are_read_though_each_chair_books_with_one(self):
+        # The chair -> dentist map once took the dentists() method's name: listing the dentists
+        # for the settings page failed with "'dict' object is not callable" (review, 2026-12-16).
+        self.client.providers = AsyncMock(return_value=[
+            {"id": SALK, "name": "Jonas Salk"}, {"id": EINSTEIN, "display_name": "Albert Einstein"},
+            {"id": 3, "name": "Gone", "inactive": True}])
+        dentists = await self.practice.dentists()
+        self.assertEqual([(d.provider_id, d.name) for d in dentists], [(EINSTEIN, "Albert Einstein"), (SALK, "Jonas Salk")])
+        self.assertEqual(self.practice.chair_dentists, {OP1: SALK, OP2: EINSTEIN})
+
     async def test_a_chairs_day_holds_appointments_and_blocks_but_not_cancelled_ones(self):
         self.client.appointments.return_value = [
             row(1), row(2, unavailable=True), row(3, cancelled=True), row(4, patient_missed=True),

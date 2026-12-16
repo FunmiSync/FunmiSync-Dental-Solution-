@@ -65,12 +65,14 @@ async def take(db, *, body: bytes, headers: Mapping[str, str]) -> str:
         return "ignored"
 
     if message.event == INSERTION and message.result:
-        return await practice_writes.booking_answered(db, clinic, result=message.result, row=row)
+        return await practice_writes.booking_answered(db, clinic, result=message.result, row=row,
+                                                      at=message.event_time)
     if message.event not in CHANGED:
         await db.commit()
         return "ignored"
     if message.event == "appointment_updated":
-        settled = await practice_writes.change_answered(db, clinic, result=message.result, row=row)
+        settled = await practice_writes.change_answered(db, clinic, result=message.result, row=row,
+                                                        at=message.event_time)
         if message.result:
             return settled  # a change FumiSync sent that was not written: nothing changed there
     clinic = await db.get(RegisteredClinics, clinic.id, populate_existing=True)

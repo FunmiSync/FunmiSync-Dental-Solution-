@@ -607,6 +607,46 @@ class SettingsPageTests(FirstLoadTestCase):
         self.assertEqual((status["stage"], status["left"], status["failed"]), ("done", 0, 0))
         self.assertIn("were copied", status["message"])
 
+    async def test_rows_it_cannot_read_are_never_said_to_be_copied(self):
+        # Review, 2026-12-16: left out and logged, while the page said every one was copied.
+        self.book(701, 1)
+        self.od.chairs[1].append({"AptNum": 704, "Op": 1, "AptDateTime": f"{day(1)} 10:00:00"})  # unreadable
+        await self.start()
+        self.assertEqual((await self.load()).unreadable, 1)
+        alert = (await self.open_alerts())[first_load.FIRST_LOAD_UNREADABLE]
+        self.assertEqual(alert.audience, "internal")  # ours: the dental system sent it, we could not read it
+        self.assertIn("left out 1 of OpenDental's appointments", alert.message)
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertIn("1 could not be read from OpenDental", status["message"])
+
+        await self.run_line()
+        self.assertEqual(await self.start(), "done")  # live changes start all the same
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertEqual((status["stage"], status["failed"], status["unreadable"]), ("incomplete", 0, 1))
+        self.assertIn("1 of the clinic's 2 appointments", status["message"])
+        self.assertIn("1 could not be read from OpenDental, so they were left out", status["message"])
+        self.assertNotIn("were copied from OpenDental to GoHighLevel.", status["message"])
+
+    async def test_a_load_started_again_counts_only_its_own_appointments(self):
+        # Review, 2026-12-16: the earlier load's failures were counted as the new one's.
+        self.book(701, 1)
+        await self.start()
+        [old] = await self.first_load_events()
+        old.processing_status = "dead"
+        await self.db.commit()
+        await self.run_line()
+        await self.start()
+
+        clinic = await self.fresh_clinic()
+        clinic.connection("practice").first_load_done_at = None  # switched back on after 30 days
+        await first_load.start_again(self.db, clinic)
+        await self.db.commit()
+        self.book(702, 2)
+        await self.start()
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertEqual((status["appointments"], status["left"], status["failed"]), (2, 2, 0))
+        self.assertNotIn("could not be", status["message"])
+
     async def test_a_wrong_key_shows_which(self):
         self.od.keys_rejected = True
         await self.start()

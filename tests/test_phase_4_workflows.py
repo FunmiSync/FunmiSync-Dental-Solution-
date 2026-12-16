@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000022"])
+        self.assertEqual(script.get_heads(),["f4a100000023"])
+        self.assertEqual(script.get_revision("f4a100000023").down_revision,"f4a100000022")
         self.assertEqual(script.get_revision("f4a100000022").down_revision,"f4a100000021")
         self.assertEqual(script.get_revision("f4a100000021").down_revision,"f4a100000020")
         self.assertEqual(script.get_revision("f4a100000020").down_revision,"f4a100000019")
@@ -789,9 +790,11 @@ class MigrationPreparationTests(unittest.TestCase):
         uniques=lambda t:{tuple(col.name for col in c.columns) for c in t.constraints if isinstance(c,sa.UniqueConstraint)}
         created={call.args[0]:sa.Table(call.args[0],sa.MetaData(),*call.args[1:]) for call in fake.create_table.call_args_list}
         self.assertEqual(set(created),{"practice_installs","practice_writes"})
+        later={"answered_at"}  # practice_writes.answered_at: added by f4a100000023
         for model in (PracticeInstall.__table__,PracticeWrite.__table__):
             table=created[model.name]
-            self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in model.columns})
+            self.assertEqual({c.name:described(c) for c in table.columns},
+                             {c.name:described(c) for c in model.columns if c.name not in later})
             self.assertEqual(checks(table),checks(model))
             self.assertEqual(uniques(table),uniques(model))
         self.assertEqual(uniques(created["practice_installs"]),{("clinic_id",),("subdomain","location_id")})  # one install per clinic, one clinic per location
@@ -813,6 +816,38 @@ class MigrationPreparationTests(unittest.TestCase):
         self.assertEqual({c.args for c in down.drop_column.call_args_list},
                          {("clinic_integrations","dentists"),("appointment_sync_logs","write_state")})
         self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},set(declared))
+    def test_early_word_migration_adds_what_the_model_declares(self):
+        # f4a100000023: the system's word on a write that came before FumiSync saved it, kept for
+        # it; and how many rows a first load could not read (review, 2026-12-16).
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ClinicFirstLoad, PracticeWrite, PracticeWriteAnswer
+        spec=importlib.util.spec_from_file_location("early_words","alembic/versions/f4a100000023_practice_write_answers.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect();model=PracticeWriteAnswer.__table__
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    bool(column.foreign_keys))
+        [call]=fake.create_table.call_args_list
+        table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
+        self.assertEqual(table.name,model.name)
+        self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in model.columns})
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        self.assertEqual(checks(table),checks(model))
+        indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False)) for c in fake.create_index.call_args_list}
+        self.assertEqual(indexes,{i.name:(model.name,tuple(col.name for col in i.columns),bool(i.unique)) for i in model.indexes})
+        added={(c.args[0],c.args[1].name):described(c.args[1]) for c in fake.add_column.call_args_list}
+        self.assertEqual(added,{("clinic_first_loads","unreadable"):described(ClinicFirstLoad.__table__.c.unreadable),
+                                ("practice_writes","answered_at"):described(PracticeWrite.__table__.c.answered_at)})
+        self.assertFalse(fake.alter_column.called)  # nothing else changes
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["practice_write_answers"])
+        self.assertEqual([c.args for c in down.drop_column.call_args_list],
+                         [("clinic_first_loads","unreadable"),("practice_writes","answered_at")])
     def test_agreements_migration_adds_what_the_model_declares(self):
         # f4a100000021: who accepted which version of FumiSync's agreements (owner, 2026-12-15).
         import importlib.util
@@ -869,8 +904,9 @@ class MigrationPreparationTests(unittest.TestCase):
         table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
         model=ClinicFirstLoad.__table__
         self.assertEqual(table.name,model.name)
-        self.assertEqual({c.name:described(c) for c in table.columns if c.name!="id"},
-                         {c.name:described(c) for c in model.columns if c.name!="id"})
+        later={"id","unreadable"}  # unreadable: added by f4a100000023
+        self.assertEqual({c.name:described(c) for c in table.columns if c.name not in later},
+                         {c.name:described(c) for c in model.columns if c.name not in later})
         self.assertEqual({tuple(c.name for c in u.columns) for u in table.constraints if isinstance(u,sa.UniqueConstraint)},
                          {tuple(c.name for c in u.columns) for u in model.constraints if isinstance(u,sa.UniqueConstraint)}
                          |{(c.name,) for c in model.columns if c.unique and c.name!="id"})  # id: its own unique index
