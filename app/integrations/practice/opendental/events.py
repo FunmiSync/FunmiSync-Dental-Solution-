@@ -8,7 +8,6 @@ A clinic's OpenDental sends what its subscriptions watch (https://www.opendental
   "new" or "changed" label. A row comes once per change, including changes we made ourselves.
 """
 import hmac
-import logging
 from collections.abc import Mapping
 from typing import Any
 
@@ -17,8 +16,6 @@ from app.domain.errors import UnexpectedAnswer
 from app.domain.ids import exact_id
 from app.integrations.practice.opendental.adapter import WATCHED_TABLES, _booking, _local_time
 from app.integrations.practice.ports import PracticeAppointment, PracticeChange
-
-logger = logging.getLogger(__name__)
 
 APPOINTMENT, APPOINTMENT_DELETED = WATCHED_TABLES  # the tables FumiSync's subscriptions watch
 
@@ -39,20 +36,13 @@ class OpenDentalEvents:
         return bool(sent and expected) and hmac.compare_digest(sent.encode(), expected.encode())
 
     def read_events(self, *, headers: Mapping[str, str], body: Any) -> list[dict]:
+        """Every row of a table FumiSync watches, read or not: one it cannot read is held for our
+        team by the intake (services.quarantine), never dropped here (owner, 2026-12-16)."""
         table = _watched_table(headers)
         if table not in (APPOINTMENT, APPOINTMENT_DELETED):
             return []  # a table FumiSync does not watch
-        rows = body if isinstance(body, list) else [body] if isinstance(body, dict) else []
-        events = []
-        for row in rows:
-            event = {"table": table, "row": row}
-            try:
-                self.to_change(event)
-            except (UnexpectedAnswer, TypeError, ValueError) as exc:
-                logger.warning("OpenDental sent a row FumiSync cannot read; it is left out", extra={"reason": str(exc)})
-                continue
-            events.append(event)
-        return events
+        rows = body if isinstance(body, list) else [] if body is None else [body]
+        return [{"table": table, "row": row} for row in rows]
 
     def to_change(self, event: dict) -> PracticeChange:
         row = event.get("row")

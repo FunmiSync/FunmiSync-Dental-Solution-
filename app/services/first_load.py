@@ -27,8 +27,9 @@ Then the dental system sends its changes (practice_changes.first_load_finished).
    first load still fails: the settings page tells the two apart (status, Codex review #7,
    2026-12-11). It says copied only once every one went through; until then how many are left,
    how many failed so far, and in the end how many never could be. A row the dental system sent
-   that FumiSync cannot read is left out, as the webhook leaves it out: our team is told, and the
-   page never says every one was copied (review, 2026-12-16). Started again (clinic_switch_on),
+   that FumiSync cannot read is held for our team, as the webhook holds it (services.quarantine;
+   owner, 2026-12-16), and copied once replayed: until then the page never says every one was
+   copied (review, 2026-12-16). Started again (clinic_switch_on),
    only the new load's appointments are counted: the earlier one's failures are not this one's.
 
 No system is asked inside a database transaction. A job takes the test or the read for TAKEN_FOR:
@@ -54,7 +55,7 @@ from app.integrations.practice.registry import (
     practice_events_for, practice_provider, practice_system_for, practice_system_name,
 )
 from app.models.entities import ClinicFirstLoad, InboundEvent, RegisteredClinics
-from app.services import practice_changes, sync_alerts
+from app.services import practice_changes, quarantine, sync_alerts
 from app.services.appointment_service import PRACTICE_CREDENTIALS
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService
 from app.services.clinic_connections import CRM, PRACTICE, credential
@@ -276,15 +277,16 @@ async def _queue(db, clinic: RegisteredClinics, events: list[dict], *, first_day
         return "nothing to do"
     reader = practice_events_for(practice_provider(clinic))
     logs = AppointmentSyncLogService(db)
-    queued = unreadable = 0
+    queued = 0
+    unreadable: list[tuple[dict, BaseException]] = []
     last_log = None
     for event in events:
         try:
             change = reader.to_change(event)
-        except (UnexpectedAnswer, TypeError, ValueError) as exc:
-            unreadable += 1  # as the webhook does: left out, and logged
-            logger.warning("The first load left out a row FumiSync cannot read",
-                           extra={"clinic_id": str(clinic.id), "reason": str(exc)})
+        except quarantine.UNREADABLE as exc:
+            unreadable.append((event, exc))  # held for our team, as the webhook holds them
+            logger.warning("The first load holds a row FumiSync cannot read for our team",
+                           extra={"clinic_id": str(clinic.id), "reason": quarantine.sanitize(exc)})
             continue
         if not belongs_to(clinic, change) or not await worth_queueing(db, clinic, change):
             continue  # another clinic's, not a visit, a chair the clinic does not sync, or already right
@@ -295,19 +297,18 @@ async def _queue(db, clinic: RegisteredClinics, events: list[dict], *, first_day
         db.add(last_log)
         db.add(inbound)
         queued += 1
-    load.appointments, load.queued, load.test_at = len(events) - unreadable, queued, None
-    load.unreadable = unreadable
+    load.appointments, load.queued, load.test_at = len(events) - len(unreadable), queued, None
+    load.unreadable = len(unreadable)
+    if unreadable:
+        # In the same commit: copied and held, or neither (OperationFailed: the job reads again).
+        await quarantine.hold_changes(db, rows=unreadable, provider=practice_provider(clinic), clinic=clinic,
+                                      source=quarantine.FIRST_LOAD, first_load_read_at=load.read_at, commit=False)
     await db.commit()
     logger.info("A new clinic's first load joined its line",
                 extra={"clinic_id": str(clinic.id), "from": first_day.isoformat(), "to": last_day.isoformat(),
-                       "read": len(events), "queued": queued, "unreadable": unreadable})
+                       "read": len(events), "queued": queued, "unreadable": len(unreadable)})
     if unreadable:
-        # Ours to look at: the dental system sent them, FumiSync could not read them.
-        system = practice_system_name(clinic)
-        await sync_alerts.raise_alert(
-            db, clinic, audience=sync_alerts.INTERNAL, code=FIRST_LOAD_UNREADABLE, subject="clinic",
-            message=f"The first load left out {unreadable} of {system}'s appointments FumiSync could not read "
-                    "(the worker's log says why). They were not copied to the CRM.")
+        await quarantine.tell_team(db, quarantine.Whose(clinic.id))
     if last_log is not None:
         await logs.publish_change(last_log)  # once: the clinic's sync log page reloads
         await line_queue.wake_clinic(clinic.id)
@@ -383,6 +384,43 @@ def _keys_refused(clinic: RegisteredClinics, system: str, exc: Exception) -> str
             f"({exc}). Check the developer key, the customer key and the clinic's number in {system}. {settings_page}")
 
 
+async def replay_row(db, clinic_id: UUID, event: dict, *, read_at: datetime | None,
+                     replay: quarantine.Replay) -> None:
+    """A first-load row FumiSync could not read, replayed by our team once the reader is fixed
+    (services.quarantine): joins the line as the first load's other appointments did, dated when
+    they were read (a live change since is newer, and wins), and matched to the CRM's booking
+    before one is made. Only for the load that read it: one started again read it anew."""
+    clinic = await db.get(RegisteredClinics, clinic_id, populate_existing=True)
+    load = await _row(db, clinic_id, lock=True)
+    if clinic is None or load is None or load.read_at is None or read_at is None \
+            or as_utc(load.read_at) != as_utc(read_at):
+        raise quarantine.Superseded("the clinic's first load started again: its own read replaced this row")
+    if clinic.is_disabled:
+        raise quarantine.NotNow("the clinic is switched off")
+    try:
+        change = practice_events_for(practice_provider(clinic)).to_change(event)
+    except quarantine.UNREADABLE as exc:
+        raise quarantine.StillUnreadable(exc) from exc
+    load.unreadable = max((load.unreadable or 0) - 1, 0)
+    load.appointments = (load.appointments or 0) + 1
+    if not belongs_to(clinic, change) or not await worth_queueing(db, clinic, change):
+        await db.commit()
+        return
+    logs = AppointmentSyncLogService(db)
+    inbound, sync_input = await practice_entry(db, clinic, event=event, change=change, first_load_read_at=load.read_at,
+                                               replayed_at=replay.replayed_at)
+    sync_log = logs.build_sync_log(sync_input, change_key=await logs.free_change_key(sync_input))
+    inbound.sync_log_id = sync_log.id
+    db.add(sync_log)
+    db.add(inbound)
+    load.queued = (load.queued or 0) + 1
+    await quarantine.note_event(db, replay, inbound.id)
+    await db.commit()
+    quarantine.saved_event(replay, inbound.id)
+    await logs.publish_change(sync_log)
+    await line_queue.wake_clinic(clinic.id)
+
+
 # ------------------------------------------------------------------ the settings page
 
 async def status(db, clinic: RegisteredClinics) -> dict:
@@ -432,8 +470,8 @@ async def _after_live_changes_started(db, clinic: RegisteredClinics, load: Clini
                 "appointments": total, "left": left, "failed": failed, "unreadable": unread}
     if failed or unread:
         missing = ([f"{failed} could not be: the sync log says which, and why"] if failed else []) + (
-            [f"{unread} could not be read from {system}, so they were left out: FumiSync's team was told"]
-            if unread else [])
+            [f"{unread} could not be read from {system}: FumiSync's team holds them, and copies them once "
+             "they can be read"] if unread else [])
         return {"stage": INCOMPLETE, "message": f"{total - failed} of the clinic's {total + unread} appointments of the "
                                                 f"coming {FIRST_LOAD_DAYS} days were copied from {system} to {crm}; "
                                                 + "; ".join(missing) + "." + live,
@@ -464,8 +502,8 @@ def _unreadable(load: ClinicFirstLoad | None) -> int:
 
 def _left_out(load: ClinicFirstLoad | None, system: str) -> str:
     unread = _unreadable(load)
-    return (f" {unread} could not be read from {system}, so they are left out: FumiSync's team was told."
-            if unread else "")
+    return (f" {unread} could not be read from {system}: FumiSync's team holds them, and copies them once they "
+            "can be read." if unread else "")
 
 
 def _count(counts: dict[str, int], statuses) -> int:

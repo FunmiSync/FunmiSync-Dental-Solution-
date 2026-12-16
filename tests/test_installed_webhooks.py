@@ -34,11 +34,11 @@ from app.integrations.practice.nexhealth.client import NexHealthNotFoundError, N
 from app.integrations.practice.ports import ChairBooking
 from app.integrations.practice.nexhealth.webhooks import read_message, signed_by_nexhealth
 from app.models.entities import (
-    Appointments, AppointmentSyncLog, ExternalOperation, Patients, PracticeWrite, PracticeWriteAnswer, SyncDirection,
-    SyncStatus, UserNotification,
+    Appointments, AppointmentSyncLog, ExternalOperation, Patients, PracticeWrite, PracticeWriteAnswer, QuarantinedRow,
+    SyncDirection, SyncStatus, UserNotification,
 )
 from app.security.encryption import encrypt_secret, hash_lookup
-from app.services import installed_webhooks, practice_writes, reconciliation_service, sync_log_service
+from app.services import installed_webhooks, practice_writes, quarantine, reconciliation_service, sync_log_service
 from app.services.external_operations import stored_request
 from app.services.reconciliation_checks import HAPPENED, created_appointment_finding
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService
@@ -215,6 +215,43 @@ class MessageTests(WebhookTestCase):
         body, headers = _signed({"subdomain": LINK["subdomain"], "event_name": "sync_status_read_change.red", "data": {}})
         self.assertEqual(await installed_webhooks.take(self.db, body=body, headers=headers), "ignored")
         self.accept.assert_not_awaited()
+
+
+class HeldMessageTests(WebhookTestCase):
+    """A message signed by NexHealth that FumiSync cannot read or place is held for our team before it
+    is answered (services.quarantine; owner, 2026-12-16), never dropped."""
+
+    async def held(self):
+        return (await self.db.scalars(select(QuarantinedRow).execution_options(populate_existing=True))).all()
+
+    async def test_a_result_about_an_appointment_without_its_id_is_held_as_the_clinics(self):
+        self.assertEqual(await self.take("appointment_updated.failed", {"start_time": "2026-12-20T15:00:00.000Z"}),
+                         "held")
+        [row] = await self.held()
+        self.assertEqual((row.clinic_id, row.source, row.provider, row.state), (self.harbour.id, "message", "dentrix",
+                                                                                "held"))
+        self.assertEqual(row.reason, "UnexpectedAnswer: A message about an appointment without its id")
+        self.accept.assert_not_awaited()
+        outcome = await quarantine.replay(self.db, row.id, quarantine.Whose(self.harbour.id), by="Funmi")
+        self.assertEqual(outcome, "still unreadable")
+
+    async def test_a_signed_message_that_is_not_json_is_held_as_nobodys(self):
+        body, headers = _signed({"subdomain": LINK["subdomain"]})
+        body = body[:-1]  # cut short on the way
+        from app.integrations.practice.nexhealth.webhooks import signed_by_nexhealth
+        timestamp = headers["timestamp"]
+        headers["signature"] = hmac.new(SECRET.encode(), f"{timestamp}.{base64.b64encode(body).decode()}".encode(),
+                                        hashlib.sha256).hexdigest()
+        self.assertTrue(signed_by_nexhealth(body, secret=SECRET, **headers))
+        self.assertEqual(await installed_webhooks.take(self.db, body=body, headers=headers), "held")
+        [row] = await self.held()
+        self.assertEqual((row.clinic_id, row.dso_id, row.provider), (None, None, "nexhealth"))
+
+    async def test_an_unsigned_message_is_refused_never_held(self):
+        body, headers = _signed({"subdomain": LINK["subdomain"]}, secret="another")
+        with self.assertRaises(PermissionDenied):
+            await installed_webhooks.take(self.db, body=b"{not json", headers=headers)
+        self.assertEqual(await self.held(), [])
 
 
 class AddressTests(unittest.TestCase):

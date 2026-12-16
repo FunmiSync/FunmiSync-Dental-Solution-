@@ -430,7 +430,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000023"])
+        self.assertEqual(script.get_heads(),["f4a100000024"])
+        self.assertEqual(script.get_revision("f4a100000024").down_revision,"f4a100000023")
         self.assertEqual(script.get_revision("f4a100000023").down_revision,"f4a100000022")
         self.assertEqual(script.get_revision("f4a100000022").down_revision,"f4a100000021")
         self.assertEqual(script.get_revision("f4a100000021").down_revision,"f4a100000020")
@@ -848,6 +849,39 @@ class MigrationPreparationTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["practice_write_answers"])
         self.assertEqual([c.args for c in down.drop_column.call_args_list],
                          [("clinic_first_loads","unreadable"),("practice_writes","answered_at")])
+    def test_quarantine_migration_adds_what_the_model_declares(self):
+        # f4a100000024: rows a dental system sent that FumiSync could not read, held for our team
+        # (owner, 2026-12-16). Its own migration: nothing else changes.
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import QuarantinedRow
+        spec=importlib.util.spec_from_file_location("quarantine_migration","alembic/versions/f4a100000024_quarantined_rows.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        self.assertEqual((module.revision,module.down_revision),("f4a100000024","f4a100000023"))
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect();model=QuarantinedRow.__table__
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    tuple(sorted((fk.target_fullname,fk.ondelete) for fk in column.foreign_keys)))
+        [call]=fake.create_table.call_args_list
+        table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
+        self.assertEqual(table.name,model.name)
+        self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in model.columns})
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        self.assertEqual(checks(table),checks(model))
+        where=lambda condition:str(condition) if condition is not None else None
+        indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False),where(c.kwargs.get("postgresql_where")))
+                 for c in fake.create_index.call_args_list}
+        self.assertEqual(indexes,{i.name:(model.name,tuple(col.name for col in i.columns),bool(i.unique),
+                                          where(i.dialect_options["postgresql"].get("where"))) for i in model.indexes})
+        self.assertEqual(indexes["uq_quarantined_rows_open_fingerprint"][3],"state IN ('held', 'replaying')")
+        self.assertFalse(fake.add_column.called or fake.alter_column.called)  # nothing else changes
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["quarantined_rows"])
+        self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},{i.name for i in model.indexes})
     def test_agreements_migration_adds_what_the_model_declares(self):
         # f4a100000021: who accepted which version of FumiSync's agreements (owner, 2026-12-15).
         import importlib.util

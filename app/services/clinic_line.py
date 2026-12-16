@@ -225,17 +225,22 @@ async def load_clinic(db, clinic_id: UUID) -> RegisteredClinics | None:
 
 
 async def practice_entry(db, clinic: RegisteredClinics, *, event: dict, change: PracticeChange,
-                         first_load_read_at: datetime | None = None) -> tuple[InboundEvent, SyncLogInput]:
+                         first_load_read_at: datetime | None = None, received_at: datetime | None = None,
+                         replayed_at: datetime | None = None) -> tuple[InboundEvent, SyncLogInput]:
     """A dental-system change's place in the clinic's line, and what its sync log shows; neither
     added yet (the webhook and the first load add them, each in its own transaction).
     first_load_read_at: one of the clinic's first-load appointments (services.first_load), as
-    the dental system showed it then: a live change made after it is newer, and wins."""
+    the dental system showed it then: a live change made after it is newer, and wins.
+    received_at, replayed_at: a row FumiSync could not read at first, replayed by our team
+    (services.quarantine): dated when it first arrived, so a change synced since wins, and replayed,
+    so the line reads the appointment again before it changes the CRM, as bulk work."""
     row = await linked_row(db, clinic, change.appointment_id)
     inbound = InboundEvent(id=uuid4(), clinic_id=clinic.id, origin=PRACTICE, crm_type=clinic.crm_type,
                            event_id=line_key(change.appointment_id), payload=encrypt_json_secret(event),
-                           processing_status="queued", job_id=str(uuid4()), first_load=first_load_read_at is not None)
-    if first_load_read_at is not None:
-        inbound.received_at = first_load_read_at
+                           processing_status="queued", job_id=str(uuid4()), first_load=first_load_read_at is not None,
+                           replayed_at=replayed_at)
+    if first_load_read_at is not None or received_at is not None:
+        inbound.received_at = first_load_read_at if first_load_read_at is not None else received_at
     sync_input = SyncLogInput(
         clinic_id=clinic.id, inbound_event_id=inbound.id, pat_id=row.pat_id if row else None,
         appointment_id=row.id if row else None, contact_id="", event_id=row.event_id if row else None,

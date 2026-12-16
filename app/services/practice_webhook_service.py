@@ -14,6 +14,11 @@ appointment of this clinic's moved to another clinic of the database is kept: it
 clinic's schedule, and is saved as gone from it, so its CRM booking is cancelled while the other
 clinic books its own (Codex review #4, 2026-12-09; crm_appointment_service.seen_by).
 
+Each row is read on its own. One FumiSync cannot read is held for our team, encrypted, before the
+delivery is answered (services.quarantine; owner, 2026-12-16): the rest of the batch goes on, and
+the held row is replayed through this same intake once the reader is fixed. Should holding it fail,
+the delivery is refused, so the dental system sends it again.
+
 Nothing is taken before the clinic's first load has finished (owner, 2026-12-08): the first load
 copies the appointments as they are then, and only changes from that moment on are sent. FumiSync
 sets up the sending only after it (practice_changes), so only a stray sender is ignored here.
@@ -55,7 +60,7 @@ from app.infrastructure.database import reload_expired
 from app.integrations.practice.ports import PracticeChange, PracticeEvents
 from app.integrations.practice.registry import practice_keys, practice_provider
 from app.models.entities import Appointments, AppointmentSyncLog, DsoPracticeFeed, RegisteredClinics
-from app.services import first_load, shared_practice_changes as shared
+from app.services import first_load, quarantine, shared_practice_changes as shared
 from app.services.appointment_sync_log_helper import AppointmentSyncLogService
 from app.services.clinic_connections import PRACTICE
 from app.services.clinic_line import practice_entry
@@ -84,25 +89,37 @@ def check_practice_sender(clinic: RegisteredClinics, events: PracticeEvents, hea
 
 
 async def accept_practice_changes(db, clinic: RegisteredClinics, *, events: list[dict],
-                                  reader: PracticeEvents) -> dict:
+                                  reader: PracticeEvents, replay: quarantine.Replay | None = None) -> dict:
+    """replay: a held row going through again (services.quarantine): taken only if the clinic takes
+    changes now, dated when it first arrived, and read again from the dental system in the line."""
     if clinic.is_disabled:
+        if replay is not None:
+            raise quarantine.NotNow("the clinic is switched off")
         logger.info("Dental-system changes ignored: the clinic is switched off",
                     extra={"clinic_id": str(clinic.id), "received": len(events)})
-        return {"status": 200, "received": len(events), "queued": 0, "clinic": clinic.id}
+        return {"status": 200, "received": len(events), "queued": 0, "held": 0, "clinic": clinic.id}
     practice = clinic.connection(PRACTICE)
     if practice is None or practice.first_load_done_at is None:
+        if replay is not None:
+            raise quarantine.NotNow("the clinic's first load is not finished")
         logger.info("Dental-system changes ignored: the clinic's first load is not finished",
                     extra={"clinic_id": str(clinic.id), "received": len(events)})
-        return {"status": 200, "received": len(events), "queued": 0, "clinic": clinic.id}
-    if clinic.dso_id is not None and await shared.shares(db, clinic.dso_id):
+        return {"status": 200, "received": len(events), "queued": 0, "held": 0, "clinic": clinic.id}
+    if replay is None and clinic.dso_id is not None and await shared.shares(db, clinic.dso_id):
         # A sending of its own, left from before its DSO shared its database: the DSO's sends the
-        # same changes, and the sweep stops this one.
+        # same changes, and the sweep stops this one. (A held row came while the clinic's own
+        # sending was the one: it is taken.)
         logger.info("Dental-system changes ignored: the clinic's DSO sends them",
                     extra={"clinic_id": str(clinic.id), "received": len(events)})
-        return {"status": 200, "received": len(events), "queued": 0, "clinic": clinic.id}
+        return {"status": 200, "received": len(events), "queued": 0, "held": 0, "clinic": clinic.id}
+    read, unreadable = _read_each(reader, events, replay=replay)
+    if unreadable:
+        # Held before the delivery is answered; a failure to hold them refuses it (OperationFailed).
+        await quarantine.hold_changes(db, rows=unreadable, provider=reader.name, clinic=clinic)
+        await quarantine.tell_team(db, quarantine.Whose(clinic.id))
+        await reload_expired(db, clinic)
     changes = []
     try:
-        read = [(event, reader.to_change(event)) for event in events]
         # A row naming another clinic of the database is that clinic's, unless the appointment was
         # this clinic's: then it left this clinic's schedule (crm_appointment_service.seen_by).
         linked = await _linked_here(db, clinic, [change.appointment_id for _, change in read
@@ -111,13 +128,32 @@ async def accept_practice_changes(db, clinic: RegisteredClinics, *, events: list
                    if belongs_to(clinic, change) or change.appointment_id in linked]
     except Exception as exc:
         await _not_taken(db, exc, clinic_id=clinic.id)
-    queued = await _take(db, clinic, changes)
+    queued = await _take(db, clinic, changes, replay=replay)
     logger.info("Dental-system changes accepted",
-                extra={"clinic_id": str(clinic.id), "received": len(events), "queued": queued})
-    return {"status": 200, "received": len(events), "queued": queued, "clinic": clinic.id}
+                extra={"clinic_id": str(clinic.id), "received": len(events), "queued": queued,
+                       "held": len(unreadable)})
+    return {"status": 200, "received": len(events), "queued": queued, "held": len(unreadable), "clinic": clinic.id}
 
 
-async def _take(db, clinic: RegisteredClinics, changes: list[tuple[dict, PracticeChange]]) -> int:
+def _read_each(reader: PracticeEvents, events: list[dict], *, replay: quarantine.Replay | None
+               ) -> tuple[list[tuple[dict, PracticeChange]], list[tuple[dict, BaseException]]]:
+    """Each row read on its own: one FumiSync cannot read is held (services.quarantine), and never
+    stops the rest of its batch. A replayed row still unreadable stays held."""
+    read, unreadable = [], []
+    for event in events:
+        try:
+            read.append((event, reader.to_change(event)))
+        except quarantine.UNREADABLE as exc:
+            if replay is not None:
+                raise quarantine.StillUnreadable(exc) from exc
+            logger.warning("A dental-system row FumiSync cannot read is held for our team",
+                           extra={"reason": quarantine.sanitize(exc)})
+            unreadable.append((event, exc))
+    return read, unreadable
+
+
+async def _take(db, clinic: RegisteredClinics, changes: list[tuple[dict, PracticeChange]], *,
+                replay: quarantine.Replay | None = None) -> int:
     """Add the clinic's changes that can matter to its CRM to its line; how many joined it."""
     logs = AppointmentSyncLogService(db)
     saved: list[AppointmentSyncLog] = []
@@ -126,12 +162,13 @@ async def _take(db, clinic: RegisteredClinics, changes: list[tuple[dict, Practic
             change = seen_by(clinic, change)  # one that left this clinic is saved as gone from it
             if not await worth_queueing(db, clinic, change):
                 continue
-            sync_log = await _accept(db, clinic, event=event, change=change, logs=logs)
+            sync_log = await _accept(db, clinic, event=event, change=change, logs=logs, replay=replay)
             if sync_log is not None:
                 saved.append(sync_log)
     except Exception as exc:
         await _not_taken(db, exc, clinic_id=clinic.id)
-    await _arrived(db, clinic)
+    if replay is None:  # a replay is not a delivery
+        await _arrived(db, clinic)
     for sync_log in saved:
         await logs.publish_change(sync_log)
     if saved:
@@ -174,14 +211,17 @@ async def check_shared_practice_sender(db, feed: DsoPracticeFeed, events: Practi
 
 
 async def accept_shared_practice_changes(db, feed: DsoPracticeFeed, *, events: list[dict],
-                                         reader: PracticeEvents) -> dict:
-    """Give each row to the DSO's clinic it names, and take it as that clinic's own webhook does."""
+                                         reader: PracticeEvents, replay: quarantine.Replay | None = None) -> dict:
+    """Give each row to the DSO's clinic it names, and take it as that clinic's own webhook does. A
+    row FumiSync cannot read names no clinic it can trust: it is held as the DSO's."""
     dso_id = feed.dso_id
     if not await shared.shares(db, dso_id):
+        if replay is not None:
+            raise quarantine.NotNow("the DSO no longer shares its database")
         # The DSO stopped sharing: each clinic's own sending takes over, and the sweep stops this one.
         logger.info("Shared dental-system changes ignored: the DSO no longer shares its database",
                     extra={"dso_id": str(dso_id), "received": len(events)})
-        return {"status": 200, "received": len(events), "queued": 0, "ignored": len(events), "dso": dso_id}
+        return {"status": 200, "received": len(events), "queued": 0, "ignored": len(events), "held": 0, "dso": dso_id}
     clinics = await shared.dso_clinics(db, dso_id)
     # A clinic whose first load is under way takes them too: the DSO's sending may be running
     # already, for its other clinics, and would not send them again once the load is done.
@@ -191,8 +231,12 @@ async def accept_shared_practice_changes(db, feed: DsoPracticeFeed, *, events: l
     by_number = {clinic.clinic_number: clinic for clinic in taking}
     groups: dict[UUID, tuple[RegisteredClinics, list]] = {}
     ignored = 0
+    read, unreadable = _read_each(reader, events, replay=replay)
+    if unreadable:
+        await quarantine.hold_changes(db, rows=unreadable, provider=feed.provider, dso_id=dso_id)
+        await quarantine.tell_team(db, quarantine.Whose(dso_id=dso_id))
+        await reload_expired(db, feed, *taking)
     try:
-        read = [(event, reader.to_change(event)) for event in events]
         holders = await _holders_of(db, taking, [change.appointment_id for _, change in read])
         for event, change in read:
             linked = holders.get(change.appointment_id, [])
@@ -216,12 +260,14 @@ async def accept_shared_practice_changes(db, feed: DsoPracticeFeed, *, events: l
         await _not_taken(db, exc, dso_id=dso_id)
     queued = 0
     for clinic, changes in groups.values():
-        queued += await _take(db, clinic, changes)
-    await _feed_arrived(db, dso_id)
+        queued += await _take(db, clinic, changes, replay=replay)
+    if replay is None:
+        await _feed_arrived(db, dso_id)
     logger.info("Shared dental-system changes accepted",
                 extra={"dso_id": str(dso_id), "received": len(events), "queued": queued, "ignored": ignored,
-                       "clinics": len(groups)})
-    return {"status": 200, "received": len(events), "queued": queued, "ignored": ignored, "dso": dso_id}
+                       "held": len(unreadable), "clinics": len(groups)})
+    return {"status": 200, "received": len(events), "queued": queued, "ignored": ignored, "held": len(unreadable),
+            "dso": dso_id}
 
 
 # How surely a clinic holds an appointment, best first: still booked there, a change to it waiting
@@ -290,11 +336,15 @@ async def _arrived(db, clinic: RegisteredClinics) -> None:
 
 
 async def _accept(db, clinic: RegisteredClinics, *, event: dict, change: PracticeChange,
-                  logs: AppointmentSyncLogService) -> AppointmentSyncLog | None:
+                  logs: AppointmentSyncLogService,
+                  replay: quarantine.Replay | None = None) -> AppointmentSyncLog | None:
     """Save the change, its sync log and its place in the line in one commit: all or nothing. None
-    when it is a copy of the change saved in the last few minutes."""
+    when it is a copy of the change saved in the last few minutes. A replayed row's held row notes
+    the change in the same commit."""
     for attempt in range(2):
-        inbound, sync_input = await practice_entry(db, clinic, event=event, change=change)
+        inbound, sync_input = await practice_entry(
+            db, clinic, event=event, change=change, received_at=replay.received_at if replay else None,
+            replayed_at=replay.replayed_at if replay else None)
         sync_log = await logs.find_sync_log(sync_input)
         if sync_log is not None and await copy_came_lately(db, clinic, sync_log):
             return None
@@ -303,8 +353,11 @@ async def _accept(db, clinic: RegisteredClinics, *, event: dict, change: Practic
             db.add(sync_log)
         inbound.sync_log_id = sync_log.id
         db.add(inbound)
+        if replay is not None:
+            await quarantine.note_event(db, replay, inbound.id)
         try:
             await db.commit()
+            quarantine.saved_event(replay, inbound.id)
             return sync_log
         except IntegrityError:
             # The same change saved at this very moment (its unique change key): the second try

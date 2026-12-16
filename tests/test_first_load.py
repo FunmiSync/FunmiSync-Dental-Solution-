@@ -29,8 +29,9 @@ from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from app.integrations.practice.opendental.client import (
     OpenDentalAuthError, OpenDentalRequestError, OpenDentalUnavailableError,
 )
-from app.models.entities import AppointmentSyncLog, ClinicFirstLoad, RoleType
-from app.services import clinic_line as line, first_load, practice_changes
+from app.models.entities import AppointmentSyncLog, ClinicFirstLoad, QuarantinedRow, RoleType
+from app.services import clinic_line as line, first_load, practice_changes, quarantine
+from app.services.clinic_health import as_utc
 from app.services.appointment_service import PRACTICE_CREDENTIALS
 from app.services.contact_creation import CONTACT_NO_PHONE
 from app.services.crm_appointment_service import CRM_CREDENTIALS, CRM_DUPLICATES
@@ -608,14 +609,19 @@ class SettingsPageTests(FirstLoadTestCase):
         self.assertIn("were copied", status["message"])
 
     async def test_rows_it_cannot_read_are_never_said_to_be_copied(self):
-        # Review, 2026-12-16: left out and logged, while the page said every one was copied.
+        # Review, 2026-12-16: left out and logged, while the page said every one was copied. Now held
+        # for our team (services.quarantine; owner, 2026-12-16).
         self.book(701, 1)
         self.od.chairs[1].append({"AptNum": 704, "Op": 1, "AptDateTime": f"{day(1)} 10:00:00"})  # unreadable
         await self.start()
         self.assertEqual((await self.load()).unreadable, 1)
-        alert = (await self.open_alerts())[first_load.FIRST_LOAD_UNREADABLE]
+        [held] = (await self.db.scalars(select(QuarantinedRow))).all()
+        self.assertEqual((held.source, held.state, held.clinic_id, held.provider),
+                         ("first_load", "held", self.clinic.id, "opendental"))
+        self.assertEqual(as_utc(held.first_load_read_at), as_utc((await self.load()).read_at))
+        alert = (await self.open_alerts())[quarantine.QUARANTINED]
         self.assertEqual(alert.audience, "internal")  # ours: the dental system sent it, we could not read it
-        self.assertIn("left out 1 of OpenDental's appointments", alert.message)
+        self.assertIn("1 row(s) opendental sent that FumiSync could not read are held", alert.message)
         status = await first_load.status(self.db, await self.fresh_clinic())
         self.assertIn("1 could not be read from OpenDental", status["message"])
 
@@ -624,7 +630,7 @@ class SettingsPageTests(FirstLoadTestCase):
         status = await first_load.status(self.db, await self.fresh_clinic())
         self.assertEqual((status["stage"], status["failed"], status["unreadable"]), ("incomplete", 0, 1))
         self.assertIn("1 of the clinic's 2 appointments", status["message"])
-        self.assertIn("1 could not be read from OpenDental, so they were left out", status["message"])
+        self.assertIn("1 could not be read from OpenDental: FumiSync's team holds them", status["message"])
         self.assertNotIn("were copied from OpenDental to GoHighLevel.", status["message"])
 
     async def test_a_load_started_again_counts_only_its_own_appointments(self):
@@ -646,6 +652,68 @@ class SettingsPageTests(FirstLoadTestCase):
         status = await first_load.status(self.db, await self.fresh_clinic())
         self.assertEqual((status["appointments"], status["left"], status["failed"]), (2, 2, 0))
         self.assertNotIn("could not be", status["message"])
+
+    def reader_refuses(self, apt_num):
+        """A bug in FumiSync's reader for this appointment, until the block ends (fixed, deployed)."""
+        from app.integrations.practice.opendental.events import OpenDentalEvents
+        from app.domain.errors import UnexpectedAnswer
+        real = OpenDentalEvents.to_change
+
+        def refusing(reader, event):
+            if event.get("row", {}).get("AptNum") == apt_num:
+                raise UnexpectedAnswer("OpenDental sent an appointment without a readable AptDateTime")
+            return real(reader, event)
+        return patch.object(OpenDentalEvents, "to_change", refusing)
+
+    async def test_a_held_row_replayed_once_the_reader_is_fixed_is_copied_as_the_first_loads(self):
+        self.book(701, 1)
+        self.book(704, 2, time="10:00:00")
+        with self.reader_refuses(704):
+            await self.start()
+        [held] = (await self.db.scalars(select(QuarantinedRow))).all()
+        self.assertEqual((await self.load()).unreadable, 1)
+        await self.run_line()
+        self.assertEqual(await self.start(), "done")  # live changes start all the same
+
+        outcome = await quarantine.replay(self.db, held.id, quarantine.Whose(self.clinic.id), by="Funmi")
+        self.assertEqual(outcome, "replaying")
+        load = await self.load()
+        self.assertEqual((load.unreadable, load.appointments, load.queued), (0, 2, 2))
+        replayed = [event for event in await self.first_load_events() if event.replayed_at is not None]
+        self.assertEqual(len(replayed), 1)
+        # Dated when the load read the appointments: a live change made since is newer, and wins.
+        self.assertEqual(as_utc(replayed[0].received_at), as_utc(load.read_at))
+        await self.run_line()
+        self.assertEqual(len(self.ghl.creates), 2)
+        self.assertEqual((await quarantine.sweep(self.db))["recovered"], 1)
+        status = await first_load.status(self.db, await self.fresh_clinic())
+        self.assertEqual((status["stage"], status["unreadable"]), ("done", 0))
+
+    async def test_a_load_started_again_replaces_the_earlier_loads_held_rows(self):
+        self.book(704, 1)
+        with self.reader_refuses(704):
+            await self.start()
+        [held] = (await self.db.scalars(select(QuarantinedRow))).all()
+        held_id, clinic_id = held.id, self.clinic.id  # the replay's rollback expires every loaded row
+        load = await self.load()
+        load.read_at = now()  # a new load read the appointments anew
+        await self.db.commit()
+        outcome = await quarantine.replay(self.db, held_id, quarantine.Whose(clinic_id), by="Funmi")
+        self.assertEqual(outcome, "superseded")
+        held = await self.db.get(QuarantinedRow, held_id, populate_existing=True)
+        self.assertEqual((held.state, held.payload), ("dropped", None))
+
+    async def test_the_sweep_drops_the_held_rows_of_a_load_started_again(self):
+        self.book(704, 1)
+        with self.reader_refuses(704):
+            await self.start()
+        self.assertEqual((await quarantine.sweep(self.db))["superseded"], 0)  # still this load's
+        load = await self.load()
+        load.read_at = now()
+        await self.db.commit()
+        self.assertEqual((await quarantine.sweep(self.db))["superseded"], 1)
+        [held] = (await self.db.scalars(select(QuarantinedRow).execution_options(populate_existing=True))).all()
+        self.assertEqual((held.state, held.payload), ("dropped", None))
 
     async def test_a_wrong_key_shows_which(self):
         self.od.keys_rejected = True
