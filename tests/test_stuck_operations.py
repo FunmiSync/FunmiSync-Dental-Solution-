@@ -1,5 +1,6 @@
 """Resolving outside actions whose outcome is unknown (SQLite and fake providers only)."""
 from contextlib import asynccontextmanager
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 import asyncio
@@ -534,6 +535,17 @@ class AutomaticFundingTests(FundingTestCase):
         self.assertEqual(result.outcome, "waiting")
         self.assertEqual((await self.db.get(PaymentTransaction, item.id)).status, PaymentTransactionStatus.PENDING)
 
+    async def test_a_waiting_funding_start_is_asked_again_at_its_time(self):
+        item = await self.stuck_funding(old=False)
+        await self.make_old(await self.db.get(PaymentTransaction, item.id), by=timedelta(minutes=30))
+        self.assertEqual([result.outcome for result in await self.auto()], ["waiting"])
+        payment = await self.db.get(PaymentTransaction, item.id, populate_existing=True)
+        self.assertEqual(payment.next_check_at - payment.checked_at, reconciliation.ASK_AGAIN_AFTER["waiting"])
+        self.assertEqual(await self.auto(), [])  # not before its time
+        payment.next_check_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await self.db.commit()
+        self.assertEqual([result.outcome for result in await self.auto()], ["waiting"])
+
     async def test_no_payment_after_an_hour_closes_the_funding_start(self):
         item = await self.stuck_funding()
         await self.make_old(await self.db.get(PaymentTransaction, item.id), by=timedelta(hours=2))
@@ -736,11 +748,12 @@ class StuckActionsWorkerTests(ReconciliationTestCase):
         async def checks(db):
             yield self.fake_providers_checks
 
-        self.stuck_rung = AsyncMock()
+        self.operations_rung, self.wallets_rung = AsyncMock(), AsyncMock()
         for active in (patch.object(stuck_actions, "worker_session", session),
                        patch.object(stuck_actions, "provider_checks", checks),
                        patch.object(sweep_worker, "worker_session", session),
-                       patch.object(line_queue, "ring_stuck_actions", self.stuck_rung)):
+                       patch.object(line_queue, "ring_stuck_operations", self.operations_rung),
+                       patch.object(line_queue, "ring_wallet_checks", self.wallets_rung)):
             active.start()
             self.addCleanup(active.stop)
 
@@ -752,39 +765,170 @@ class StuckActionsWorkerTests(ReconciliationTestCase):
         await self.make_old(operation, by=timedelta(hours=2))
         return operation.id
 
-    async def test_the_sweeps_job_settles_the_top_ups_and_the_rest(self):
+    async def test_each_job_settles_only_its_own(self):
+        # Review, 2026-12-16: one job asked about the top-ups first, so a slow ToroForge held the
+        # dental systems' bookings up behind it. Now two jobs: neither asks the other's provider.
         await self.stuck_comm_log()
         with patch.object(top_up_confirmation, "settle", AsyncMock(return_value={"added": 1})) as top_ups:
-            self.assertEqual(await stuck_actions.settle_stuck_actions(),
-                             {"status": "settled", "top-up added": 1, "needs a person": 1})
-        top_ups.assert_awaited_once_with(self.db, self.fake_providers_checks.payments)
+            self.assertEqual(await stuck_actions.settle_stuck_operations(), {"status": "settled", "needs a person": 1})
+            top_ups.assert_not_awaited()
+            self.assertEqual(await stuck_actions.settle_wallet_checks(), {"status": "settled", "top-up added": 1})
+        top_ups.assert_awaited_once()
+        self.assertEqual(top_ups.await_args.args, (self.db, self.fake_providers_checks.payments))
+        self.assertIsNotNone(top_ups.await_args.kwargs["until"])  # bounded
 
-    async def test_trouble_with_the_top_ups_never_stops_the_rest(self):
+    async def test_top_ups_that_could_not_be_settled_fail_the_wallets_job(self):
+        # Review, 2026-12-17: the trouble was logged and the job answered {"status": "settled"}, so
+        # the queue showed a job that had done its work while no top-up was added or closed.
         await self.stuck_comm_log()
-        with patch.object(top_up_confirmation, "settle", AsyncMock(side_effect=RuntimeError("bug"))), \
-                self.assertLogs("app.infrastructure.workers.stuck_actions", "ERROR"):
-            self.assertEqual(await stuck_actions.settle_stuck_actions(), {"status": "settled", "needs a person": 1})
+        with patch.object(top_up_confirmation, "settle", AsyncMock(side_effect=RuntimeError("database gone"))), \
+                self.assertLogs("app.infrastructure.workers.stuck_actions", "ERROR") as logs, \
+                self.assertRaisesRegex(RuntimeError, "database gone"):
+            await stuck_actions.settle_wallet_checks()
+        self.assertIn("the wallets' job failed", logs.output[0])
+        # It stays in the wallets' job: the dental systems' and CRMs' is another, and settles its own.
+        self.assertEqual(await stuck_actions.settle_stuck_operations(), {"status": "settled", "needs a person": 1})
 
-    async def test_the_sweep_rings_the_job_while_anything_is_stuck(self):
+    async def test_the_funding_starts_are_settled_first_and_named_in_the_failure(self):
+        settled = AsyncMock(return_value=[SimpleNamespace(outcome="failed"), SimpleNamespace(outcome="failed")])
+        with patch.object(reconciliation, "auto_resolve", settled), \
+                patch.object(top_up_confirmation, "settle", AsyncMock(side_effect=RuntimeError("database gone"))), \
+                self.assertLogs("app.infrastructure.workers.stuck_actions", "ERROR") as logs, \
+                self.assertRaises(RuntimeError):
+            await stuck_actions.settle_wallet_checks()
+        settled.assert_awaited_once()
+        self.assertEqual(logs.records[0].funding_starts, {"failed": 2})  # what they came to: in the log line
+
+    async def test_a_job_out_of_time_leaves_the_rest_for_its_next_run(self):
+        operation_id = await self.stuck_comm_log()
+        self.assertEqual(await stuck_actions.settle_stuck_operations(budget=0), {"status": "settled", "not reached": 1})
+        self.assertEqual((await self.db.get(ExternalOperation, operation_id, populate_existing=True)).state, "uncertain")
+        self.assertEqual(await stuck_actions.settle_stuck_operations(), {"status": "settled", "needs a person": 1})
+
+    async def test_funding_starts_have_half_the_wallets_time_the_top_ups_all_of_it(self):
+        # Review, 2026-12-16: many funding starts could take all of the job's time, the top-ups none.
+        funding = AsyncMock(return_value=[])
+        with patch.object(reconciliation, "auto_resolve", funding), \
+                patch.object(top_up_confirmation, "settle", AsyncMock(return_value={})) as top_ups:
+            before = time.monotonic()
+            await stuck_actions.settle_wallet_checks(budget=100)
+        funding_until, top_ups_until = funding.await_args.kwargs["until"], top_ups.await_args.kwargs["until"]
+        self.assertAlmostEqual(top_ups_until - funding_until, 50, delta=1)
+        self.assertAlmostEqual(top_ups_until - before, 100, delta=1)
+
+    async def test_the_database_picks_each_run_s_batch_in_turn(self):
+        # Review, 2026-12-16: every stuck action was read, with a query each for its clinic.
+        first, second = await self.stuck_comm_log(), await self.stuck_comm_log()
+        older = await self.db.get(ExternalOperation, first)
+        older.created_at = older.created_at - timedelta(minutes=1)
+        await self.db.commit()
+        [picked] = await reconciliation.due_outcomes(self.db, kinds=reconciliation.OPERATIONS, limit=1)
+        self.assertEqual(picked.id, first)  # never asked: the oldest first
+        now = datetime.now(timezone.utc)
+        older.checked_at, older.next_check_at = now, now - timedelta(seconds=1)
+        await self.db.commit()
+        [picked] = await reconciliation.due_outcomes(self.db, kinds=reconciliation.OPERATIONS, limit=1)
+        self.assertEqual(picked.id, second)  # the one asked least recently
+        older.next_check_at = now + timedelta(minutes=5)
+        await self.db.commit()
+        self.assertEqual([item.id for item in await reconciliation.due_outcomes(
+            self.db, kinds=reconciliation.OPERATIONS)], [second])  # not before its time
+        self.assertTrue(await reconciliation.any_due(self.db, reconciliation.OPERATIONS))
+        self.assertFalse(await reconciliation.any_due(self.db, reconciliation.FUNDING))
+
+    async def test_ones_that_may_still_be_running_never_fill_a_run_s_batch(self):
+        # Review, 2026-12-16: never asked, they came first, and were skipped without being noted,
+        # so a run's batch full of them never reached the ones overdue behind them.
+        overdue = await self.stuck_comm_log()
+        now = datetime.now(timezone.utc)
+        older = await self.db.get(ExternalOperation, overdue)
+        older.checked_at, older.next_check_at = now - timedelta(hours=1), now - timedelta(minutes=1)
+        for _ in range(3):
+            self.db.add(ExternalOperation(id=uuid4(), operation_key=f"commslog:{uuid4()}:hash", resource_id=uuid4(),
+                                          action="commslog", request_hash="hash", state="in_flight"))
+        await self.db.commit()
+        [picked] = await reconciliation.due_outcomes(self.db, kinds=reconciliation.OPERATIONS, limit=1)
+        self.assertEqual(picked.id, overdue)
+        self.assertEqual([item.id for item in await reconciliation.due_outcomes(
+            self.db, kinds=reconciliation.OPERATIONS)], [overdue])  # the young ones are not due yet
+
+    async def test_a_job_queued_before_the_split_runs_both(self):
+        await self.stuck_comm_log()
+        with patch.object(top_up_confirmation, "settle", AsyncMock(return_value={"added": 1})):
+            self.assertEqual(await stuck_actions._both(),
+                             {"status": "settled", "needs a person": 1, "top-up added": 1})
+
+    async def test_the_sweep_rings_each_job_while_it_has_something_stuck(self):
         await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_not_awaited()  # nothing stuck
+        self.operations_rung.assert_not_awaited()  # nothing stuck
+        self.wallets_rung.assert_not_awaited()
 
         operation_id = await self.stuck_comm_log()
         await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_awaited_once()
+        self.operations_rung.assert_awaited_once()
+        self.wallets_rung.assert_not_awaited()  # nothing of the wallets'
 
         await reconciliation.resolve(self.db, operation_id, happened=False, resolved_by="Funmi")
-        self.stuck_rung.reset_mock()
+        self.operations_rung.reset_mock()
         await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_not_awaited()  # settled: nothing left
+        self.operations_rung.assert_not_awaited()  # settled: nothing left
         with patch.object(top_up_confirmation, "any_due", AsyncMock(return_value=True)):
             await sweep_worker._ring_stuck_actions()
-        self.stuck_rung.assert_awaited_once()  # a top-up nobody finished paying
+        self.wallets_rung.assert_awaited_once()  # a top-up nobody finished paying
+        self.operations_rung.assert_not_awaited()
+
+        self.wallets_rung.reset_mock()
+        async def funding_only(db, kinds):  # a checkout link that never came back
+            return kinds == reconciliation.FUNDING
+        with patch.object(reconciliation, "any_due", funding_only):
+            await sweep_worker._ring_stuck_actions()
+        self.wallets_rung.assert_awaited_once()
+        self.operations_rung.assert_not_awaited()
+
+    async def test_one_that_needs_a_person_never_holds_newer_ones_up(self):
+        # Review, 2026-12-16: those needing a person were asked first on every run, so a job out of
+        # time never reached the newer ones behind them.
+        first = await self.stuck_comm_log()
+        self.assertEqual(await stuck_actions.settle_stuck_operations(), {"status": "settled", "needs a person": 1})
+        noted = await self.db.get(ExternalOperation, first, populate_existing=True)
+        self.assertEqual(noted.next_check_at - noted.checked_at, reconciliation.ASK_AGAIN_AFTER["needs a person"])
+        newer = await self.stuck_comm_log()
+        asked, check = [], self.fake_providers_checks.check
+
+        async def asking(item):
+            asked.append(item.id)
+            return await check(item)
+
+        with patch.object(self.fake_providers_checks, "check", asking):
+            self.assertEqual(await stuck_actions.settle_stuck_operations(), {"status": "settled", "needs a person": 1})
+            self.assertEqual(asked, [newer])  # the first waits its hour
+            self.assertEqual(await stuck_actions.settle_stuck_operations(), {"status": "settled"})  # both wait
+        self.operations_rung.reset_mock()
+        await sweep_worker._ring_stuck_actions()
+        self.operations_rung.assert_not_awaited()  # nothing due: the job is not rung for nothing
+        # An hour on, both due: the one asked longest ago first.
+        for operation_id in (first, newer):
+            operation = await self.db.get(ExternalOperation, operation_id, populate_existing=True)
+            operation.next_check_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        await self.db.commit()
+        self.assertEqual([item.id for item in await reconciliation.due_outcomes(self.db)], [first, newer])
+        # Still listed for a person, with when it is asked again.
+        self.assertEqual(len(await reconciliation.list_unknown_outcomes(self.db)), 2)
+
+    async def test_a_provider_error_is_asked_again_a_little_later(self):
+        operation_id = await self.stuck_comm_log()
+        with patch.object(self.fake_providers_checks, "check", AsyncMock(side_effect=RuntimeError("down"))):
+            [result] = await reconciliation.auto_resolve(self.db, self.fake_providers_checks)
+        self.assertEqual(result.outcome, "error")
+        operation = await self.db.get(ExternalOperation, operation_id, populate_existing=True)
+        self.assertEqual(operation.next_check_at - operation.checked_at, timedelta(minutes=15))
+        self.assertIn("asked again from", result.summary)
 
     async def test_the_command_has_no_auto_any_more(self):
         from tools import stuck_operations
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             stuck_operations.main(["auto"])
+
 
 
 if __name__ == "__main__":

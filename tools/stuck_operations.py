@@ -45,6 +45,9 @@ async def show_list() -> int:
         print(f"  {item.id}  {item.action}  {item.state}, {format_age(item.age)} old{flag}")
         for name, value in item.context.items():
             print(f"      {name}: {value}")
+        if item.checked_at is not None and item.next_check_at is not None:
+            print(f"      last asked automatically {item.checked_at:%Y-%m-%d %H:%M} UTC; "
+                  f"asked again from {item.next_check_at:%Y-%m-%d %H:%M} UTC")
         print(f"      check: {item.where_to_check}\n")
     print("Resolve each with: python -m tools.stuck_operations resolve <id> --happened|--not-done --by <name>")
     return 0

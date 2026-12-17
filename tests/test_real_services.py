@@ -658,6 +658,295 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class PracticeWriteLocks:
+    """A booking FumiSync is sending again, on PostgreSQL itself (review, 2026-12-16): the worker
+    and the web server, each an engine of its own, as in production. NexHealth's word on the
+    booking (the web server: practice_writes.booking_answered) and the worker noting its cancel
+    (practice_writes._still, then the cancel noted) are one after the other, never both on what
+    each read before the other wrote: the one that holds the row first goes first. SQLite takes no
+    row locks, so only here is this shown. The app's tables, in a schema of their own, dropped
+    after. Subclasses give url."""
+
+    url: str
+    OLD = 1850853409
+
+    async def asyncSetUp(self):
+        from app.models.entities import Base
+        self.schema = f"writes_{uuid4().hex[:12]}"
+        admin = create_async_engine(POSTGRES, connect_args={**ASYNC_CONNECT_ARGS, "ssl": False})
+        self.addAsyncCleanup(admin.dispose)
+        async with admin.begin() as connection:
+            await connection.execute(text(f"CREATE SCHEMA {self.schema}"))
+            await connection.run_sync(lambda sync: Base.metadata.create_all(
+                sync.execution_options(schema_translate_map={None: self.schema})))
+        self.addAsyncCleanup(self.drop_schema, admin)
+        self.worker, self.web = self.process(), self.process()
+        await self.booking_being_sent_again()
+
+    async def drop_schema(self, admin):
+        async with admin.begin() as connection:
+            await connection.execute(text(f"DROP SCHEMA {self.schema} CASCADE"))
+
+    def process(self):
+        engine = create_async_engine(self.url, connect_args={**ASYNC_CONNECT_ARGS, "ssl": False},
+                                     execution_options={"schema_translate_map": {None: self.schema}})
+        session = async_sessionmaker(engine, expire_on_commit=False)()
+        self.addAsyncCleanup(engine.dispose)
+        self.addAsyncCleanup(session.close)
+        return session
+
+    async def booking_being_sent_again(self):
+        from datetime import datetime, timedelta, timezone
+        from clinic_rows import connections
+        from app.models.entities import PracticeWrite, RegisteredClinics, Users
+        from app.services import practice_writes
+        owner = Users(id=uuid4(), full_name="Owner", email=f"owner-{uuid4().hex[:6]}@clinic.example", password="x")
+        self.clinic = RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name="Harbour", clinic_number=1,
+                                        clinic_timezone="UTC", integrations=connections(), owner_id=owner.id)
+        now = datetime.now(timezone.utc)
+        self.write = PracticeWrite(
+            id=uuid4(), clinic_id=self.clinic.id, kind=practice_writes.CREATE, apt_num=self.OLD,
+            sent={"start": "2026-12-20T15:00:00.000Z", "end": "2026-12-20T15:30:00.000Z", "chair": 3,
+                  "cancelled": False},
+            starts_at=now + timedelta(days=2), sent_at=now - timedelta(minutes=10), state=practice_writes.RESEND,
+            resends=0, older_unanswered=0, answered_at=now - timedelta(minutes=8))
+        self.worker.add_all([owner, self.clinic])
+        await self.worker.commit()
+        self.worker.add(self.write)
+        await self.worker.commit()
+        self.web_clinic = await self.web.get(RegisteredClinics, self.clinic.id)
+
+    def word(self):
+        from datetime import datetime, timezone
+        from app.services import practice_writes
+        return practice_writes.booking_answered(
+            self.web, self.web_clinic, result="complete", at=datetime.now(timezone.utc),
+            row={"id": self.OLD, "patient_id": 548955094, "foreign_id": "5521", "cancelled": False})
+
+    async def state(self):
+        from sqlalchemy import select
+        from app.models.entities import PracticeWrite
+        async with async_sessionmaker(self.web.bind, expire_on_commit=False)() as fresh:
+            return await fresh.scalar(select(PracticeWrite.state).where(PracticeWrite.id == self.write.id))
+
+    async def test_a_word_waits_while_the_worker_notes_its_cancel_and_is_then_kept(self):
+        from app.services import practice_writes
+        self.assertTrue(await practice_writes._still(self.worker, self.write, practice_writes.RESEND))
+        word = asyncio.create_task(self.word())
+        await asyncio.sleep(0.5)
+        self.assertFalse(word.done())  # held back by the worker's lock
+        self.write.sent = {**self.write.sent, practice_writes.CANCEL: practice_writes.ASKED}
+        await self.worker.commit()
+        self.assertEqual(await asyncio.wait_for(word, timeout=10), practice_writes.KEPT)
+        self.assertEqual(await self.state(), practice_writes.RESEND)  # FumiSync's cancel decides
+
+    async def test_a_word_saved_first_stops_the_worker(self):
+        from app.services import practice_writes
+        self.assertEqual(await self.word(), "written")
+        self.assertFalse(await practice_writes._still(self.worker, self.write, practice_writes.RESEND))
+        self.assertEqual(self.write.state, practice_writes.WRITTEN)  # the worker's copy brought up to date
+        await self.worker.commit()
+
+    async def test_the_worker_waits_while_a_word_is_being_taken_and_then_sees_it(self):
+        from app.services import practice_writes
+        held = await practice_writes._open_write(self.web, self.clinic.id, self.OLD, practice_writes.CREATE)
+        check = asyncio.create_task(practice_writes._still(self.worker, self.write, practice_writes.RESEND))
+        await asyncio.sleep(0.5)
+        self.assertFalse(check.done())  # held back by the web server's lock
+        held.state = practice_writes.WRITTEN
+        await self.web.commit()
+        self.assertFalse(await asyncio.wait_for(check, timeout=10))
+        await self.worker.commit()
+
+
+@unittest.skipUnless(POSTGRES, "needs FUMISYNC_TEST_POSTGRES_URL (docker-compose.test.yml)")
+class PostgresPracticeWriteLockTests(PracticeWriteLocks, unittest.IsolatedAsyncioTestCase):
+    url = POSTGRES
+
+
+@unittest.skipUnless(POSTGRES and POOLER, "needs FUMISYNC_TEST_POSTGRES_URL and FUMISYNC_TEST_POOLER_URL "
+                                          "(docker-compose.test.yml)")
+class PoolerPracticeWriteLockTests(PracticeWriteLocks, unittest.IsolatedAsyncioTestCase):
+    """The same through the transaction pooler, as production reaches Supabase: a row lock lasts
+    its transaction, which the pooler keeps on one server connection."""
+    url = POOLER
+
+
+@unittest.skipUnless(POSTGRES, "needs FUMISYNC_TEST_POSTGRES_URL (docker-compose.test.yml)")
+class LineAndTopUpQueriesOnPostgresTests(unittest.IsolatedAsyncioTestCase):
+    """A review's fixes (2026-12-17), on PostgreSQL itself, where they differ from the tests'
+    SQLite: the line's one order (an event's id is a uuid there, text in SQLite), the sweep waking a
+    clinic only for an event its worker would take, a note read out of a payment's JSON details,
+    and the pool's connection given back while a provider is asked (only a real pool can show
+    that). The app's tables, in a schema of their own, dropped after."""
+
+    async def asyncSetUp(self):
+        from clinic_rows import connections
+        from app.models.entities import Base, RegisteredClinics, Users
+        self.schema = f"review_{uuid4().hex[:12]}"
+        admin = create_async_engine(POSTGRES, connect_args={**ASYNC_CONNECT_ARGS, "ssl": False})
+        self.addAsyncCleanup(admin.dispose)
+        async with admin.begin() as connection:
+            await connection.execute(text(f"CREATE SCHEMA {self.schema}"))
+            await connection.run_sync(lambda sync: Base.metadata.create_all(
+                sync.execution_options(schema_translate_map={None: self.schema})))
+        self.addAsyncCleanup(self.drop_schema, admin)
+        self.engine = create_async_engine(POSTGRES, connect_args={**ASYNC_CONNECT_ARGS, "ssl": False},
+                                          execution_options={"schema_translate_map": {None: self.schema}})
+        self.db = async_sessionmaker(self.engine, expire_on_commit=False, autoflush=False)()
+        self.addAsyncCleanup(self.engine.dispose)
+        self.addAsyncCleanup(self.db.close)
+        self.owner = Users(id=uuid4(), full_name="Owner", email=f"owner-{uuid4().hex[:6]}@clinic.example", password="x")
+        self.clinic = RegisteredClinics(id=uuid4(), crm_type="ghl", clinic_name="Harbour", clinic_number=1,
+                                        clinic_timezone="UTC", integrations=connections(), owner_id=self.owner.id)
+        self.db.add_all([self.owner, self.clinic])
+        await self.db.commit()
+
+    async def drop_schema(self, admin):
+        async with admin.begin() as connection:
+            await connection.execute(text(f"DROP SCHEMA {self.schema} CASCADE"))
+
+    # ---- the line
+
+    async def changes(self, *rows):
+        """Changes to one appointment: (status, next try, arrived[, id]) each."""
+        from app.models.entities import InboundEvent
+        from app.security.encryption import encrypt_json_secret
+        events = [InboundEvent(id=(row[3] if len(row) > 3 else uuid4()), clinic_id=self.clinic.id, crm_type="ghl",
+                               event_id="john", payload=encrypt_json_secret({}), processing_status=row[0],
+                               next_attempt_at=row[1], received_at=row[2]) for row in rows]
+        self.db.add_all(events)
+        await self.db.commit()
+        return events
+
+    async def statuses(self, *events):
+        from sqlalchemy import select
+        from app.models.entities import InboundEvent
+        return [await self.db.scalar(select(InboundEvent.processing_status).where(InboundEvent.id == event.id)
+                                     .execution_options(populate_existing=True)) for event in events]
+
+    async def test_two_changes_of_one_moment_keep_one_order_and_the_later_is_never_replaced_by_the_earlier(self):
+        from datetime import datetime, timedelta, timezone
+        from uuid import UUID
+        from app.services import clinic_line
+        now = datetime.now(timezone.utc)
+        came, soon = now - timedelta(minutes=30), now + timedelta(hours=1)
+        low, high = UUID(int=7), UUID(int=2 ** 127 + 7)  # the id decides between them
+        # Given out of order: the database's order is the ids', not the order they were saved in.
+        later, earlier = await self.changes(("retrying", soon, came, high), ("queued", None, came, low))
+        self.assertEqual((await clinic_line.ready_event(self.db, self.clinic, now)).id, earlier.id)
+
+        await clinic_line._after_success(self.db, self.clinic, earlier)  # the earlier went through
+        self.assertEqual(await self.statuses(later), ["retrying"])  # the later one is newer: kept
+
+        earlier.processing_status, earlier.next_attempt_at = "retrying", soon
+        later.processing_status, later.next_attempt_at = "queued", None
+        await self.db.commit()
+        await clinic_line._after_success(self.db, self.clinic, later)  # the later went through
+        self.assertEqual(await self.statuses(earlier), ["superseded"])
+
+    async def test_an_earlier_arrival_is_before_a_later_one_whatever_their_ids(self):
+        from datetime import datetime, timedelta, timezone
+        from uuid import UUID
+        from app.services import clinic_line
+        now = datetime.now(timezone.utc)
+        first, second = await self.changes(
+            ("queued", None, now - timedelta(minutes=30), UUID(int=2 ** 127 + 7)),
+            ("queued", None, now - timedelta(minutes=20), UUID(int=7)))
+        self.assertEqual((await clinic_line.ready_event(self.db, self.clinic, now)).id, first.id)
+        first.processing_status, first.next_attempt_at = "retrying", now + timedelta(hours=1)
+        await self.db.commit()
+        await clinic_line._after_success(self.db, self.clinic, second)
+        self.assertEqual(await self.statuses(first), ["superseded"])
+
+    async def test_the_sweep_wakes_a_clinic_only_for_an_event_its_worker_would_take(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import AsyncMock
+        from app.infrastructure import line_queue
+        from app.services import clinic_line
+        now = datetime.now(timezone.utc)
+        held, _ = await self.changes(("waiting", now + timedelta(minutes=5), now - timedelta(minutes=30)),
+                                     ("queued", None, now - timedelta(minutes=20)))
+        with patch.object(line_queue, "wake_clinic", AsyncMock()) as wake:
+            self.assertIsNone(await clinic_line.ready_event(self.db, self.clinic, now))
+            self.assertEqual(await clinic_line.wake_waiting_clinics(self.db), [])
+            wake.assert_not_awaited()
+            held.next_attempt_at = now - timedelta(seconds=1)
+            await self.db.commit()
+            self.assertEqual(await clinic_line.wake_waiting_clinics(self.db), [self.clinic.id])
+            wake.assert_awaited_once_with(self.clinic.id)
+
+    # ---- top-ups
+
+    async def top_up(self, *, minutes_ago, **details):
+        from datetime import datetime, timedelta, timezone
+        from app.models.entities import PaymentProvider, PaymentTransaction, Wallet, WalletType
+        if not hasattr(self, "wallet"):
+            self.wallet = Wallet(id=uuid4(), clinic_id=self.clinic.id, wallet_type=WalletType.CLINIC, name="Harbour")
+            self.db.add(self.wallet)
+            await self.db.commit()
+        payment = PaymentTransaction(
+            id=uuid4(), clinic_id=self.clinic.id, wallet_id=self.wallet.id, provider=PaymentProvider.TOROFORGE,
+            purpose="wallet_funding", amount_minor=50000, currency="USD", external_payment_id=f"TX-{uuid4().hex[:8]}",
+            idempotency_key=uuid4().hex, started_by_user_id=self.owner.id, details={"stage": "provider_initialized", **details},
+            created_at=datetime.now(timezone.utc) - timedelta(minutes=minutes_ago))
+        self.db.add(payment)
+        await self.db.commit()
+        return payment
+
+    def toroforge(self, answer):
+        """ToroForge answering `answer`, noting how many of the pool's connections were out as it was asked."""
+        out = []
+
+        async def lookup(**_):
+            out.append(self.engine.pool.checkedout())
+            return answer
+        return out, SimpleNamespace(get_payment_by_txid=lookup,
+                                    client=SimpleNamespace(config=SimpleNamespace(admin="test", adminpwd="test")))
+
+    async def test_a_top_up_whose_cancel_waits_for_toroforge_is_due_without_the_first_checks_wait(self):
+        from app.services.billing import top_up_confirmation as top_ups
+        await self.top_up(minutes_ago=3)  # still on the checkout, for all FumiSync knows
+        asked = await self.top_up(minutes_ago=3, **{top_ups.CANCEL_ASKED: "2026-12-17T10:00:00+00:00"})
+        old = await self.top_up(minutes_ago=30)
+        self.assertEqual(set(await top_ups.due(self.db)), {asked.id, old.id})
+
+    async def test_no_connection_is_out_of_the_pool_while_toroforge_is_asked(self):
+        from unittest.mock import AsyncMock
+        from app.services.billing import top_up_confirmation as top_ups
+        checked, cancelled = await self.top_up(minutes_ago=30), await self.top_up(minutes_ago=3)
+        await self.db.commit()
+        self.db.expunge_all()  # as the worker's own session starts: nothing read yet
+        out, payments = self.toroforge({"result": True, "data": []})
+        with patch.object(top_ups, "invalidate_billing_scope", AsyncMock()):
+            self.assertEqual(await top_ups.check(self.db, checked.id, payments), top_ups.WAITING)
+            self.assertEqual(await top_ups.cancel(self.db, cancelled.id, payments, wallet_id=self.wallet.id,
+                                                  by=self.owner), top_ups.CANCELLED_NOW)
+        self.assertEqual(out, [0, 0])
+
+    async def test_two_runs_that_picked_a_top_up_ask_about_it_once(self):
+        # Review, 2026-12-17: the second run waited for the first one's row lock, then asked too.
+        # On PostgreSQL itself: "last asked" as picked must equal the column read under the lock
+        # (to the microsecond), or a run would take every top-up for one asked about meanwhile.
+        from datetime import datetime, timezone
+        from unittest.mock import AsyncMock
+        from app.services.billing import top_up_confirmation as top_ups
+        never, before = await self.top_up(minutes_ago=30), await self.top_up(minutes_ago=30)
+        before.checked_at = datetime(2026, 12, 17, 9, 30, 15, 123457, tzinfo=timezone.utc)  # asked at an earlier run
+        await self.db.commit()
+        self.db.expunge_all()
+        out, payments = self.toroforge({"result": True, "data": []})
+        picked = await top_ups._picked(self.db)
+        self.assertEqual([payment_id for payment_id, _ in picked], [never.id, before.id])
+        with patch.object(top_ups, "_picked", AsyncMock(return_value=picked)), \
+                patch.object(top_ups, "invalidate_billing_scope", AsyncMock()):
+            first, second = await top_ups.settle(self.db, payments), await top_ups.settle(self.db, payments)
+        self.assertEqual((first, second), ({top_ups.WAITING: 2}, {top_ups.ASKED_MEANWHILE: 2}))
+        self.assertEqual(len(out), 2)  # each asked about once
+        with patch.object(top_ups, "invalidate_billing_scope", AsyncMock()):
+            self.assertEqual(await top_ups.settle(self.db, payments), {top_ups.WAITING: 2})  # the next run asks
+
+
 # ------------------------------------------------------------------ the cache server, full
 
 @unittest.skipUnless(CACHE_REDIS, "needs FUMISYNC_TEST_CACHE_REDIS_URL (docker-compose.test.yml)")
@@ -699,4 +988,73 @@ class FullCacheServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(await self.redis.keys("page:*")), pages)
         for scope in scopes:
             self.assertEqual(await self.versioned.version_of(scope), "3", scope)
+
+
+# ------------------------------------------------------------------ the cache server, out of reach
+
+@unittest.skipUnless(REDIS and CACHE_REDIS, "needs FUMISYNC_TEST_REDIS_URL and FUMISYNC_TEST_CACHE_REDIS_URL")
+class OwedInvalidationTests(unittest.IsolatedAsyncioTestCase):
+    """Review, 2026-12-17: a change saved while the cache server could not be reached was never told
+    to it, and its old page was served once it answered again. On the two real servers: the
+    invalidation is noted on the ops server (its Lua run by Redis itself) and told to the cache
+    server by the first read after it is back. "Out of reach" is a port nothing listens on."""
+
+    async def asyncSetUp(self):
+        from redis.asyncio import Redis
+        from app.infrastructure import owed_invalidations
+        from app.infrastructure.cache import versioned
+        self.versioned, self.owed = versioned, owed_invalidations
+        self.cache = Redis.from_url(CACHE_REDIS, decode_responses=True)
+        self.ops = Redis.from_url(REDIS, decode_responses=True)
+        self.nowhere = Redis.from_url("redis://127.0.0.1:1/0", decode_responses=True, socket_connect_timeout=2,
+                                      socket_timeout=2)
+        await self.cache.flushdb()
+        await self.ops.delete(owed_invalidations.OWED)
+        patcher = patch.object(owed_invalidations, "LEDGER", self.ops)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        versioned.forget_owed()
+        self.addCleanup(versioned.forget_owed)
+
+    async def asyncTearDown(self):
+        await self.cache.flushdb()
+        await self.ops.delete(self.owed.OWED)
+        for client in (self.cache, self.ops, self.nowhere):
+            await client.aclose()
+
+    async def test_a_change_saved_while_it_was_out_of_reach_is_shown_once_it_is_back(self):
+        scope, shown = f"sync_logs:clinic:{uuid4()}", {"appointments": 50}
+
+        async def build():
+            return dict(shown)
+
+        async def page():
+            return (await self.versioned.cached(scope, f"page:{scope}", 600, build))["appointments"]
+        with patch.object(self.versioned, "cache_redis", self.cache):
+            self.assertEqual(await page(), 50)
+        shown["appointments"] = 55
+        with patch.object(self.versioned, "cache_redis", self.nowhere), \
+                self.assertLogs(self.versioned.logger, "WARNING"):
+            await self.versioned.invalidate(scope, f"sync_logs:dso:{uuid4()}")
+        self.assertIn(scope, await self.ops.hgetall(self.owed.OWED))  # owed, under its generation
+        self.versioned.forget_owed()  # another process: it knows nothing of the invalidation lost
+        with patch.object(self.versioned, "cache_redis", self.cache):
+            self.assertEqual(await page(), 55)
+            self.assertEqual(await self.versioned.version_of(scope), "1")
+        self.assertEqual(await self.ops.hgetall(self.owed.OWED), {})
+
+    async def test_only_the_generation_read_is_taken_off_by_redis_itself(self):
+        # Review, 2026-12-17: two processes read the same owed invalidation; the late one took off
+        # one noted since. The step that takes one off is Lua, run here by Redis, not fakeredis.
+        scope, other = f"sync_logs:clinic:{uuid4()}", f"sync_logs:clinic:{uuid4()}"
+        self.assertTrue(await self.owed.note((scope, other)))
+        first, second = await self.owed.owed(), await self.owed.owed()  # two processes read the same
+        self.assertEqual(first, second)
+        self.assertEqual(await self.owed.told(first), set())  # the first tells, and takes both off
+        self.assertEqual(await self.ops.hgetall(self.owed.OWED), {})
+        self.assertTrue(await self.owed.note((scope,)))  # a second outage: noted again
+        self.assertEqual(await self.owed.told(second), {scope})  # the late one: a newer one is noted, and stays
+        self.assertEqual(set(await self.ops.hgetall(self.owed.OWED)), {scope})  # (other: gone already, not newer)
+        self.assertEqual(await self.owed.told(await self.owed.owed()), set())
+        self.assertEqual(await self.ops.hgetall(self.owed.OWED), {})
 

@@ -128,6 +128,8 @@ async def accept_practice_changes(db, clinic: RegisteredClinics, *, events: list
                    if belongs_to(clinic, change) or change.appointment_id in linked]
     except Exception as exc:
         await _not_taken(db, exc, clinic_id=clinic.id)
+    if read and not changes:
+        quarantine.handled(replay, "a row of another clinic of the database")
     queued = await _take(db, clinic, changes, replay=replay)
     logger.info("Dental-system changes accepted",
                 extra={"clinic_id": str(clinic.id), "received": len(events), "queued": queued,
@@ -161,10 +163,13 @@ async def _take(db, clinic: RegisteredClinics, changes: list[tuple[dict, Practic
         for event, change in changes:
             change = seen_by(clinic, change)  # one that left this clinic is saved as gone from it
             if not await worth_queueing(db, clinic, change):
+                quarantine.handled(replay, "nothing in it for the CRM")
                 continue
             sync_log = await _accept(db, clinic, event=event, change=change, logs=logs, replay=replay)
             if sync_log is not None:
                 saved.append(sync_log)
+            else:
+                quarantine.handled(replay, "a copy of a change already in the line")
     except Exception as exc:
         await _not_taken(db, exc, clinic_id=clinic.id)
     if replay is None:  # a replay is not a delivery
@@ -230,7 +235,7 @@ async def accept_shared_practice_changes(db, feed: DsoPracticeFeed, *, events: l
         shared.takes_changes(clinic, feed.provider) or (clinic.id in loading and not clinic.is_disabled))]
     by_number = {clinic.clinic_number: clinic for clinic in taking}
     groups: dict[UUID, tuple[RegisteredClinics, list]] = {}
-    ignored = 0
+    ignored, not_taking = 0, False
     read, unreadable = _read_each(reader, events, replay=replay)
     if unreadable:
         await quarantine.hold_changes(db, rows=unreadable, provider=feed.provider, dso_id=dso_id)
@@ -252,12 +257,19 @@ async def accept_shared_practice_changes(db, feed: DsoPracticeFeed, *, events: l
                 named = by_number.get(change.clinic_number)
                 targets = ([named] if named else []) + [clinic for clinic in linked if clinic is not named]
             if not targets:
+                if change.clinic_number is not None:
+                    not_taking = True  # the clinic it names takes no changes now (switched off, or gone)
+                else:
+                    quarantine.handled(replay, "it names no clinic, and no clinic of the DSO holds the appointment")
                 ignored += 1
                 continue
             for clinic in targets:
                 groups.setdefault(clinic.id, (clinic, []))[1].append((event, change))
     except Exception as exc:
         await _not_taken(db, exc, dso_id=dso_id)
+    if replay is not None and not_taking:
+        # Kept until that clinic takes changes again, or our team drops it (review, 2026-12-16).
+        raise quarantine.NotNow("the clinic it names does not take changes now")
     queued = 0
     for clinic, changes in groups.values():
         queued += await _take(db, clinic, changes, replay=replay)

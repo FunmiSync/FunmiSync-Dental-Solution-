@@ -13913,5 +13913,399 @@
         "title": "sync_log_row_out"
       }
     }
+  },
+  "my_password": {
+    "reviewed": "2026-12-16: Settings > Security changes the signed-in account's own password (owner). POST /me/password/code (202, no body) sends a 6-digit code to that account's own email and answers my_password_code_out: message and sent_to, the email masked (first letter, the last two before the @, the domain). POST /me/password {code, new_password} changes that account's password, signs it out on every device and emails it (message_out). Neither takes an email: the page used /password/forgot and /password/reset with any address typed in it, which changed that address's account. Refusals say what is wrong (400 wrong or expired code, 429 wait, 400 a Google account), since the person is signed in. /password/forgot and /password/reset are unchanged, for the signed-out Forgot password page.",
+    "contract_routes": [
+      {
+        "method": "POST",
+        "path": "/me/password",
+        "options": {
+          "response_model": "message_out"
+        },
+        "parameters": [
+          {
+            "name": "payload",
+            "type": "my_password_change_request"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/me/password/code",
+        "options": {
+          "status_code": "status.HTTP_202_ACCEPTED",
+          "response_model": "my_password_code_out"
+        },
+        "parameters": [
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "my_password_code_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "sent_to": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "my_password_change_request": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "code": {
+            "type": "str",
+            "required": true
+          },
+          "new_password": {
+            "type": "str",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/me/password/code": {
+        "post": {
+          "tags": [
+            "Workspaces"
+          ],
+          "summary": "Send My Password Code",
+          "description": "Settings > Security: a 6-digit code to your own account's email, never another address\n(owner, 2026-12-16). sent_to is that email, masked. 429: wait before asking again.",
+          "operationId": "send_my_password_code_me_password_code_post",
+          "responses": {
+            "202": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/my_password_code_out"
+                  }
+                }
+              }
+            }
+          },
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ]
+        }
+      },
+      "/me/password": {
+        "post": {
+          "tags": [
+            "Workspaces"
+          ],
+          "summary": "Change My Password",
+          "description": "Settings > Security: your new password, with the code your email got. Signs you out on every\ndevice, this one too.",
+          "operationId": "change_my_password_me_password_post",
+          "requestBody": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/my_password_change_request"
+                }
+              }
+            },
+            "required": true
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/message_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          },
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ]
+        }
+      }
+    },
+    "openapi_schemas": {
+      "my_password_code_out": {
+        "properties": {
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "sent_to": {
+            "type": "string",
+            "title": "Sent To"
+          }
+        },
+        "type": "object",
+        "required": [
+          "message",
+          "sent_to"
+        ],
+        "title": "my_password_code_out",
+        "description": "A code sent to the signed-in account's own email; sent_to is that email, masked."
+      },
+      "my_password_change_request": {
+        "properties": {
+          "code": {
+            "type": "string",
+            "title": "Code"
+          },
+          "new_password": {
+            "type": "string",
+            "title": "New Password"
+          }
+        },
+        "type": "object",
+        "required": [
+          "code",
+          "new_password"
+        ],
+        "title": "my_password_change_request",
+        "description": "The signed-in account's new password, with the code its email got. No email: the account is\nthe one signed in (owner, 2026-12-16)."
+      }
+    }
+  },
+  "unconfirmed_writes": {
+    "reviewed": "2026-12-16: the bell gains one kind, booking_unconfirmed: to the clinic's team when whether its dental system (Dentrix and the others, through NexHealth) wrote a booking or change it had accepted is still not known a day after the visit's time (the system never said, and reading it could not tell). Its sync log stays Pending, saying so. No route changes; an older frontend shows it as a plain notice linking to the sync log.",
+    "contract_routes": [],
+    "contract_schemas": {
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'clinic_switched_on', 'transfer_update', 'wallet_topped_up', 'top_up_expired', 'dental_server_connected', 'booking_not_written', 'booking_unconfirmed']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      }
+    },
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "clinic_switched_on",
+              "transfer_update",
+              "wallet_topped_up",
+              "top_up_expired",
+              "dental_server_connected",
+              "booking_not_written",
+              "booking_unconfirmed"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": older notices only (until 2026-12-10, when a transfer went through\nToroForge): to the DSO's team, about a transfer ToroForge did not confirm at once. A transfer\nis now done the moment it is saved, so no new ones are written; never resolved.\nkind \"wallet_topped_up\": money came into a wallet the reader can see: someone else topped it up\n(the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent\nit (\"Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet.\"). message says which wallet, how\nmuch and from whom.\nkind \"top_up_expired\": to whoever started a top-up, when nobody paid it within an hour: it was\nclosed and no money was taken (billing.top_up_confirmation). message says how much and which\nwallet; never resolved.\nkind \"dental_server_connected\": to the clinic's team, when FumiSync's team connected the server\nits dental system runs on (services.installed_settings): its chairs are to be matched to\ncalendars on the clinic's settings (link there). Never resolved.\nkind \"booking_not_written\": to the clinic's team, when its dental system (Dentrix and the\nothers, written by the program on the clinic's server) did not write a booking or change it had\naccepted, even once sent again (services.practice_writes). message says when the visit is and\nwhat to do; the sync log shows the patient (link there). Never resolved.\nkind \"booking_unconfirmed\": to the clinic's team, when whether its dental system wrote a booking\nor change it had accepted is still not known a day after the visit's time: the system never\nsaid, and reading it could not tell (services.practice_writes). Neither written nor failed: the\nsync log stays Pending, saying so. message says when the visit is and what to check; the sync\nlog shows the patient (link there). Never resolved.\nAbout the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the\nDSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).\nEvery other notification has a clinic_id and clinic_name."
+      }
+    }
+  },
+  "top_up_cancel_unconfirmed": {
+    "reviewed": "2026-12-17: a top-up's cancel that ToroForge could not confirm is not cancelled (review). When ToroForge cannot be asked whether the payment was made, both cancel routes now answer outcome pending, with a message saying the checkout is closed and the payment is still being confirmed, instead of cancelled with \"no money was taken\". FumiSync then cancels it as soon as ToroForge says nobody paid, and tells the payer in the bell (kind top_up_expired), or adds it if somebody did. Only the response's description changed: no field, outcome value or route added or removed.",
+    "contract_routes": [],
+    "contract_schemas": {},
+    "openapi_paths": {},
+    "openapi_schemas": {
+      "toroforge_wallet_funding_cancel_response": {
+        "properties": {
+          "payment_transaction_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Payment Transaction Id"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "cancelled",
+              "added",
+              "pending"
+            ],
+            "title": "Outcome"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          }
+        },
+        "type": "object",
+        "required": [
+          "payment_transaction_id",
+          "outcome",
+          "message"
+        ],
+        "title": "toroforge_wallet_funding_cancel_response",
+        "description": "What came of cancelling a top-up from ToroForge's checkout page (owner, 2026-12-10).\n\noutcome \"cancelled\": closed, no money taken (now, or before: cancelled, expired or failed).\n\"added\": ToroForge already had the payment, so it went into the wallet instead. \"pending\":\nnot cancelled. Either ToroForge may have it (paid but not yet in the wallet, or a record\nFumiSync must check), or ToroForge could not be reached to say whether it was paid (review,\n2026-12-17: never \"cancelled, no money was taken\" without its answer); `message` says which.\nFumiSync keeps checking it: added if the money came, closed with no money taken if not."
+      }
+    }
   }
 }

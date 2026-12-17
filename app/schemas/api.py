@@ -290,6 +290,25 @@ class password_reset_request(BaseModel):
 class message_out(BaseModel):
     message: str
 
+
+class my_password_code_out(BaseModel):
+    """A code sent to the signed-in account's own email; sent_to is that email, masked."""
+    message: str
+    sent_to: str
+
+
+class my_password_change_request(BaseModel):
+    """The signed-in account's new password, with the code its email got. No email: the account is
+    the one signed in (owner, 2026-12-16)."""
+    code: str
+    new_password: str
+
+    @model_validator(mode="after")
+    def valid_change(self):
+        self.code = _code(self.code)
+        _password(self.new_password)
+        return self
+
 class registerdso(BaseModel):
     name : str 
     # Do the DSO's clinics share one dental-system database (owner, 2026-12-08)? Then its changes
@@ -729,8 +748,10 @@ class toroforge_wallet_funding_cancel_response(BaseModel):
 
     outcome "cancelled": closed, no money taken (now, or before: cancelled, expired or failed).
     "added": ToroForge already had the payment, so it went into the wallet instead. "pending":
-    ToroForge may have it (paid but not yet in the wallet, or a record FumiSync must check), so it
-    was not cancelled; FumiSync keeps checking it and closes it within the hour if no money came."""
+    not cancelled. Either ToroForge may have it (paid but not yet in the wallet, or a record
+    FumiSync must check), or ToroForge could not be reached to say whether it was paid (review,
+    2026-12-17: never "cancelled, no money was taken" without its answer); `message` says which.
+    FumiSync keeps checking it: added if the money came, closed with no money taken if not."""
     payment_transaction_id: UUID
     outcome: Literal["cancelled", "added", "pending"]
     message: str
@@ -903,13 +924,18 @@ class notification_out(BaseModel):
     others, written by the program on the clinic's server) did not write a booking or change it had
     accepted, even once sent again (services.practice_writes). message says when the visit is and
     what to do; the sync log shows the patient (link there). Never resolved.
+    kind "booking_unconfirmed": to the clinic's team, when whether its dental system wrote a booking
+    or change it had accepted is still not known a day after the visit's time: the system never
+    said, and reading it could not tell (services.practice_writes). Neither written nor failed: the
+    sync log stays Pending, saying so. message says when the visit is and what to check; the sync
+    log shows the patient (link there). Never resolved.
     About the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the
     DSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).
     Every other notification has a clinic_id and clinic_name."""
     id: UUID
     kind: Literal["sync_alert", "clinic_switched_off", "clinic_switched_on", "transfer_update",
                   "wallet_topped_up", "top_up_expired", "dental_server_connected",
-                  "booking_not_written"] = "sync_alert"
+                  "booking_not_written", "booking_unconfirmed"] = "sync_alert"
     dso_id: Optional[UUID] = None
     clinic_id: Optional[UUID] = None
     clinic_name: Optional[str] = None

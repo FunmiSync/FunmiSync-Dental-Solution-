@@ -19,7 +19,7 @@ from app.domain.appointment_status import BOOKED_IN_CRM, BROKEN, CANCELLED, SCHE
 from app.domain.dental_systems import is_installed
 from app.domain.errors import CredentialsRejected, IncompleteAnswer, ProviderBusy, RequestRefused, UnexpectedAnswer
 from app.infrastructure.circuit_breaker import CircuitBreakerOpenError
-from app.integrations.practice.ports import ChairBooking, NewAppointment, PracticeSystem
+from app.integrations.practice.ports import ChairBooking, NewAppointment, PracticeAppointment, PracticeSystem
 from app.domain.operations import OutcomeNeedsPerson, OutcomeNotKnownYet, ReconciliationRequired, RequestNotSent
 from app.services.external_operations import ExternalOperations, stored_request
 from app.services.reconciliation_checks import (
@@ -147,6 +147,9 @@ class AppointmentBookingResult:
     chair: int | None = None
     start: datetime | None = None
     end: datetime | None = None
+    # An update's appointment as the system showed it just before: what a system that writes later
+    # shows again should it not write the update (practice_writes._as_before).
+    before: PracticeAppointment | None = None
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -304,6 +307,7 @@ class AppointmentService():
                                 f"'{req.status}' appointments. Add it to the clinic's chair mapping.",
                                 subject=f"{req.calendar_id}:{req.status}")
 
+        there = None
         if reserve and existing_aptnum:
             # Staff may have changed it there since we last wrote it: read it before writing.
             there = await self._call_practice(self.practice.appointment(int(existing_aptnum)),
@@ -335,6 +339,8 @@ class AppointmentService():
         booking = await self.book_into_chair(req, chairs=chairs, start_dt=start_dt, end_dt=end_dt,
                                              apt_num=existing_aptnum, note=note)
 
+        if booking and there is not None:
+            booking.before = there
         if not booking:
             raise ClinicProblem(NO_FREE_SLOT, f"No mapped chair is free on {req.date_str} from {req.start_str} "
                                 f"to {req.end_str}. Free a chair in {self.practice.name} or move the appointment in the CRM.")

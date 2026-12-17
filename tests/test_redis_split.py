@@ -8,6 +8,7 @@ server being down never makes FumiSync unready. A full cache server is tested on
 test_real_services.py.
 """
 import ast
+import asyncio
 import json
 import os
 import subprocess
@@ -36,14 +37,16 @@ USES_BOTH = {"app/infrastructure/queue.py", "app/controllers/health.py"}
 
 WHERE = """
 import json
-from app.infrastructure import queue
+from app.infrastructure import owed_invalidations, queue
 
 def where(client):
     kwargs = client.connection_pool.connection_kwargs
     return [kwargs.get("host"), kwargs.get("port"), kwargs.get("db")]
 
+ledger = owed_invalidations.LEDGER
 print(json.dumps({"ops": where(queue.ops_redis), "cache": where(queue.cache_redis),
-                  "jobs": where(queue.queue_redis), "one_client": queue.cache_redis is queue.ops_redis}))
+                  "jobs": where(queue.queue_redis), "one_client": queue.cache_redis is queue.ops_redis,
+                  "owed_noted_on": where(ledger) if ledger is not None else None}))
 """
 
 
@@ -68,6 +71,8 @@ class WhichServerTests(unittest.TestCase):
                 self.assertTrue(found["one_client"])
                 self.assertEqual(found["ops"], ["ops.invalid", 6379, 0])
                 self.assertEqual(found["jobs"], ["ops.invalid", 6379, 0])
+                # What the cache was not told cannot be noted on the server that was out of reach.
+                self.assertIsNone(found["owed_noted_on"])
 
     def test_with_a_cache_url_only_the_cache_moves(self):
         found = clients_made_with(REDIS_URL="redis://ops.invalid:6379/0", REDIS_CACHE_URL="redis://cache.invalid:6380/0")
@@ -76,6 +81,8 @@ class WhichServerTests(unittest.TestCase):
         # The job queues and everything else that must not be lost stay where they were.
         self.assertEqual(found["ops"], ["ops.invalid", 6379, 0])
         self.assertEqual(found["jobs"], ["ops.invalid", 6379, 0])
+        # And what the cache server was not told while out of reach is noted on the other one.
+        self.assertEqual(found["owed_noted_on"], ["ops.invalid", 6379, 0])
 
 
 class PlacementTests(unittest.TestCase):
@@ -130,6 +137,43 @@ class ReadinessTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_ops_server_down_is_not_ready(self):
         self.assertEqual(await self.ready(ops=False, cache=True),
                          (503, {"status": "unavailable", "database": True, "redis": False, "cache_redis": True}))
+
+    async def test_the_three_are_asked_at_once(self):
+        # Review, 2026-12-17: asked one after the other, the check took as long as all three
+        # together. Here each answers only once all three are waiting: in turn, none ever would.
+        together = asyncio.Barrier(3)
+
+        async def database(**_):
+            await together.wait()
+            return True, None
+
+        async def ping():
+            await together.wait()
+            return True
+        with patch.object(health, "ping_db", database), patch.object(health, "ops_redis", SimpleNamespace(ping=ping)), \
+                patch.object(health, "cache_redis", SimpleNamespace(ping=ping)):
+            response = await asyncio.wait_for(health.readiness(), timeout=5)
+        self.assertEqual(response.status_code, 200)
+
+    async def test_a_cache_server_that_does_not_answer_is_waited_for_less_than_the_ops_server(self):
+        self.assertLess(health.OPTIONAL_WITHIN, health.NEEDED_WITHIN)
+        waited = {}
+
+        def server_that_hangs(name):
+            async def ping():
+                started = asyncio.get_running_loop().time()
+                try:
+                    await asyncio.sleep(3600)
+                finally:
+                    waited[name] = asyncio.get_running_loop().time() - started
+            return SimpleNamespace(ping=ping)
+        with patch.object(health, "ping_db", AsyncMock(return_value=(True, None))), \
+                patch.object(health, "ops_redis", server_that_hangs("ops")), \
+                patch.object(health, "cache_redis", server_that_hangs("cache")), \
+                patch.object(health, "NEEDED_WITHIN", 0.2), patch.object(health, "OPTIONAL_WITHIN", 0.05):
+            response = await health.readiness()
+        self.assertEqual((response.status_code, json.loads(response.body)["cache_redis"]), (503, False))
+        self.assertLess(waited["cache"], waited["ops"])  # each its own wait, not one after the other
 
 
 class DisconnectTests(unittest.IsolatedAsyncioTestCase):

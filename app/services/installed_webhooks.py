@@ -66,6 +66,7 @@ async def route(db, body: bytes, *, replay: quarantine.Replay | None = None) -> 
     if message.event not in CHANGED and message.event != INSERTION:
         await db.commit()
         logger.info("A webhook message of an event FumiSync does not read; dropped", extra={"event": message.name})
+        quarantine.handled(replay, "an event FumiSync does not read")
         return "ignored"
     row = message.appointment
     if row is None or message.location_id is None:
@@ -73,6 +74,10 @@ async def route(db, body: bytes, *, replay: quarantine.Replay | None = None) -> 
                                                             "or its location"), clinic=None, replay=replay)
     clinic = await _clinic_at(db, message.subdomain, message.location_id)
     if clinic is None:
+        if replay is not None:
+            # Its clinic was linked to another location since, or unlinked: kept until our team
+            # links it again or drops it (review, 2026-12-16: it was removed as recovered).
+            raise quarantine.NotNow("no clinic of ours is linked to the practice location it names now")
         await db.commit()
         logger.info("A webhook message for no clinic of ours; dropped",
                     extra={"event": message.name, "location_id": message.location_id})
@@ -83,15 +88,19 @@ async def route(db, body: bytes, *, replay: quarantine.Replay | None = None) -> 
                                  clinic=clinic, replay=replay)
 
     if message.event == INSERTION and message.result:
-        return await practice_writes.booking_answered(db, clinic, result=message.result, row=row,
-                                                      at=message.event_time)
+        settled = await practice_writes.booking_answered(db, clinic, result=message.result, row=row,
+                                                         at=message.event_time)
+        quarantine.handled(replay, f"the dental system's word on a booking FumiSync sent: {settled}")
+        return settled
     if message.event not in CHANGED:
         await db.commit()
+        quarantine.handled(replay, "a booking's message with no result")
         return "ignored"
     if message.event == "appointment_updated":
         settled = await practice_writes.change_answered(db, clinic, result=message.result, row=row,
                                                         at=message.event_time)
         if message.result:
+            quarantine.handled(replay, f"the dental system's word on a change FumiSync sent: {settled}")
             return settled  # a change FumiSync sent that was not written: nothing changed there
     clinic = await db.get(RegisteredClinics, clinic.id, populate_existing=True)
     taken = await accept_practice_changes(db, clinic, events=[as_event(row, zone(clinic.clinic_timezone))],

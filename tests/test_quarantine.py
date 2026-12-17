@@ -146,9 +146,12 @@ class HoldingTests(QuarantineTestCase):
         self.assertEqual(len(self.ghl.creates), 2)  # the two it could read went through
 
     async def test_a_copy_sent_again_adds_to_the_row_it_copies(self):
-        # Duplicate deliveries: Open Dental retrying, or the 30-minute read seeing it again.
-        await self.send(od_row(700), GARBLED)
-        result = await self.send(od_row(700), GARBLED)
+        # Duplicate deliveries: Open Dental retrying, or the 30-minute read seeing it again. The
+        # same row, byte for byte: od_row stamps DateTStamp with the clock, so two calls a second
+        # apart are two different rows (review, 2026-12-16: the test failed when they straddled one).
+        row = od_row(700)
+        await self.send(row, GARBLED)
+        result = await self.send(row, GARBLED)
         self.assertEqual((result["queued"], result["held"]), (0, 1))
         [row] = await self.held()
         self.assertEqual(row.copies, 2)
@@ -483,6 +486,120 @@ class SweepTests(QuarantineTestCase):
         await self.db.commit()
         await quarantine.sweep(self.db)
         self.assertEqual((await self.fresh(row)).state, "replaying")
+
+
+class ExpiryReviewTests(QuarantineTestCase):
+    """Review, 2026-12-16: a replay stopped between its claim and the line was removed as handed
+    over, unannounced; a mark saved before its alert lost the alert for good; and a row past its time
+    could still be replayed."""
+
+    async def stopped_replay(self, *, claimed_minutes_ago, event_ids=None):
+        """A row claimed for a replay that stopped (a deploy, a crash) before its change reached the
+        line, now past the time it is kept."""
+        await self.send(GARBLED)
+        [row] = await self.held()
+        row.state, row.replayed_at, row.event_ids = "replaying", now() - timedelta(minutes=claimed_minutes_ago), event_ids
+        row.expires_at = now() - timedelta(seconds=1)
+        await self.db.commit()
+        return row
+
+    async def test_a_replay_stopped_before_the_line_is_removed_unread_and_our_team_told(self):
+        row = await self.stopped_replay(claimed_minutes_ago=1)
+        self.assertEqual((await quarantine.sweep(self.db))["expired"], 0)  # it may still be on its way
+        self.assertEqual((await self.fresh(row)).state, "replaying")
+        self.assertIsNone(await self.open_alert(quarantine.QUARANTINE_EXPIRED))
+
+        row = await self.fresh(row)
+        row.replayed_at = now() - timedelta(minutes=20)  # it stopped: nothing came of it
+        await self.db.commit()
+        self.assertEqual((await quarantine.sweep(self.db))["expired"], 1)
+        self.assertEqual(((row := await self.fresh(row)).state, row.payload), ("expired", None))
+        self.assertIn("were removed unread", (await self.open_alert(quarantine.QUARANTINE_EXPIRED)).message)
+
+    async def test_a_replay_is_handed_over_only_when_its_changes_are_found_saved(self):
+        for event_ids in (None, [str(uuid4())]):  # nothing noted, or a change the line no longer has
+            with self.subTest(event_ids=event_ids):
+                for alert in (await self.db.scalars(select(SyncAlert))).all():
+                    await self.db.delete(alert)
+                for old in await self.held():
+                    await self.db.delete(old)
+                await self.db.commit()
+                row = await self.stopped_replay(claimed_minutes_ago=20, event_ids=event_ids)
+                self.assertEqual(await quarantine._expire(self.db), 1)  # on its own, whatever ran before it
+                self.assertEqual((await self.fresh(row)).state, "expired")
+                self.assertIsNotNone(await self.open_alert(quarantine.QUARANTINE_EXPIRED))
+                [expired] = [line for line in await self.audit_details(row) if line["action"] == "expired"]
+                self.assertTrue(expired["details"]["unread"])
+
+    async def audit_details(self, row):
+        return [{"action": action, "details": decode_json_secret(details["encrypted"])} for action, details in (await self.db.execute(
+            select(Audit_logs.action, Audit_logs.details).where(Audit_logs.entity_id == str(row_id(row))))).all()]
+
+    async def test_a_row_past_its_time_is_never_replayed(self):
+        with self.reader_refuses(700):
+            await self.send(od_row(700))
+        [row] = await self.held()
+        row.expires_at = now() - timedelta(seconds=1)  # the sweep has not removed it yet
+        await self.db.commit()
+        self.assertEqual(await self.replay(row), "expired")
+        row = await self.fresh(row)
+        self.assertEqual((row.state, row.attempts), ("held", 0))  # never claimed
+        self.assertEqual(await self.practice_events(), [])  # nothing reached the line
+        self.assertEqual((await quarantine.sweep(self.db))["expired"], 1)  # the sweep removes it, and tells
+        self.assertIsNotNone(await self.open_alert(quarantine.QUARANTINE_EXPIRED))
+
+    async def test_an_escalation_whose_alert_fails_is_told_on_the_next_sweep(self):
+        await self.send(GARBLED)
+        [row] = await self.held()
+        row.expires_at = now() + timedelta(days=2)
+        await self.db.commit()
+        with patch.object(quarantine.sync_alerts, "note_internal", AsyncMock(side_effect=db_down("INSERT"))), \
+                self.assertLogs("app.services.quarantine", "ERROR"):
+            self.assertEqual((await quarantine.sweep(self.db))["escalated"], 0)
+        self.assertIsNone((await self.fresh(row)).escalated_at)  # not marked, as not told
+        self.assertIsNone(await self.open_alert(quarantine.QUARANTINE_EXPIRING))
+        self.assertEqual((await quarantine.sweep(self.db))["escalated"], 1)
+        self.assertIsNotNone((await self.fresh(row)).escalated_at)
+        self.assertIsNotNone(await self.open_alert(quarantine.QUARANTINE_EXPIRING))
+
+    async def test_an_expiry_whose_alert_fails_removes_nothing_until_told(self):
+        await self.send(GARBLED)
+        [row] = await self.held()
+        row.expires_at = now() - timedelta(seconds=1)
+        await self.db.commit()
+        real = quarantine.sync_alerts.note_internal
+
+        async def fails_for_the_expired_alert(db, clinic, **alert):
+            if alert["code"] == quarantine.QUARANTINE_EXPIRED:
+                raise db_down("INSERT")
+            return await real(db, clinic, **alert)
+
+        with patch.object(quarantine.sync_alerts, "note_internal", fails_for_the_expired_alert), \
+                self.assertLogs("app.services.quarantine", "ERROR"):
+            self.assertEqual((await quarantine.sweep(self.db))["expired"], 0)
+        row = await self.fresh(row)
+        self.assertEqual(row.state, "held")
+        self.assertIsNotNone(row.payload)  # kept until our team can be told
+        self.assertEqual((await quarantine.sweep(self.db))["expired"], 1)
+        self.assertIsNotNone(await self.open_alert(quarantine.QUARANTINE_EXPIRED))
+
+    async def test_rows_held_with_no_alert_open_are_told_again(self):
+        with patch.object(quarantine.sync_alerts, "raise_alert", AsyncMock(side_effect=db_down("INSERT"))), \
+                self.assertLogs("app.services.quarantine", "ERROR"):
+            await self.send(GARBLED)  # held, but the alert failed
+        self.assertEqual(len(await self.held()), 1)
+        self.assertIsNone(await self.open_alert(quarantine.QUARANTINED))
+        await quarantine.sweep(self.db)
+        self.assertIn("could not read are held for our team", (await self.open_alert(quarantine.QUARANTINED)).message)
+
+    async def test_nobodys_rows_about_to_go_are_logged_for_our_team(self):
+        await installed_webhooks.route(self.db, b"{not json")
+        [row] = await self.held()
+        row.expires_at = now() + timedelta(days=2)
+        await self.db.commit()
+        with self.assertLogs("app.services.quarantine", "ERROR") as logged:
+            self.assertEqual((await quarantine.sweep(self.db))["escalated"], 1)
+        self.assertTrue(any("removed unread from" in line for line in logged.output))
 
 
 class NexHealthMessageTests(QuarantineTestCase):

@@ -79,14 +79,18 @@ async def _ring_first_loads() -> None:
 
 async def _ring_stuck_actions() -> None:
     """Outside actions whose outcome is unknown, and top-ups nobody finished paying: settled from
-    their providers by their own job
-    (workers.stuck_actions), so no command needs running (owner, 2026-12-09). Its trouble never
-    stops the sweep."""
+    their providers by their own jobs (workers.stuck_actions), so no command needs running (owner,
+    2026-12-09). The dental systems' and CRMs' apart from the wallets' (review, 2026-12-16): each
+    job is rung only while it has something stuck that is due a check (reconciliation.due_outcomes).
+    Its trouble never stops the sweep."""
     try:
         async with worker_session() as db:
-            stuck = bool(await reconciliation.list_unknown_outcomes(db) or await top_up_confirmation.any_due(db))
-        if stuck:
-            await line_queue.ring_stuck_actions()
+            operations = await reconciliation.any_due(db, reconciliation.OPERATIONS)
+            wallets = await reconciliation.any_due(db, reconciliation.FUNDING) or await top_up_confirmation.any_due(db)
+        if operations:
+            await line_queue.ring_stuck_operations()
+        if wallets:
+            await line_queue.ring_wallet_checks()
     except Exception:
         logger.exception("Could not look for stuck actions")
 
@@ -155,15 +159,32 @@ async def _read_installed_changes() -> None:
 
 async def _resend_unwritten() -> None:
     """Bookings and changes a dental system said it did not write (Dentrix, Eaglesoft, Dentrix
-    Enterprise): sent once more, or reported (practice_writes.resend_due). Its trouble never stops
-    the sweep."""
+    Enterprise): the kept answers past their time let go, and the job that sends them again rung
+    while one is due. Sending waits on the dental system, so it never runs inside the sweep
+    (review, 2026-12-16). Its trouble never stops the sweep."""
     try:
         async with worker_session() as db:
-            done = await practice_writes.resend_due(db)
-        if done["clinics"]:
-            logger.info("Unwritten dental-system writes looked after", extra=done)
+            await practice_writes.let_go_of_old_words(db)
+            due = await practice_writes.any_due(db)
+        if due:
+            await line_queue.ring_resend_writes()
     except Exception:
-        logger.exception("Could not send again what the dental systems did not write")
+        logger.exception("Could not look for what the dental systems did not write")
+
+
+def resend_writes_job():
+    """The job line_queue.RESEND_WRITES_JOB names."""
+    return asyncio.run(_run_job(resend_writes()))
+
+
+async def resend_writes() -> dict:
+    """Send once more, or report, what the installed dental systems said they did not write
+    (practice_writes.resend_due): each clinic in its turn, for RESEND_BUDGET at most."""
+    async with worker_session() as db:
+        done = await practice_writes.resend_due(db)
+    if done["clinics"]:
+        logger.info("Unwritten dental-system writes looked after", extra=done)
+    return done
 
 
 async def _look_after_held_rows() -> None:

@@ -438,6 +438,13 @@ class ToroForgeFundingService:
             # payer is told the money is there even while ToroForge is down.
             return await self.already_added(payment, wallet, normalized_txid)
 
+        # The reading ends here, so no database connection is held while ToroForge and Toronet are
+        # asked (review, 2026-12-17). Adding the money starts a new transaction, and checks the
+        # payment, its wallet and its ledger row again under their locks
+        # (record_verified_funding_success).
+        currencies_match = wallet.currency.strip().upper() == payment.currency.strip().upper()
+        await self.db.commit()
+
         provider_response = await self.payment_client.get_payment_by_txid(
         admin=self.payment_client.client.config.admin,
         adminpwd=self.payment_client.client.config.adminpwd,
@@ -463,7 +470,7 @@ class ToroForgeFundingService:
         if not toroforge_records.paid(matched_record):
             raise ToroForgeValidationError("ToroForge says this payment has not been paid yet")
         
-        if wallet.currency.strip().upper() != payment.currency.strip().upper():
+        if not currencies_match:
             raise ToroForgeValidationError("Wallet currency does not match payment currency")
 
         # ToroForge's word is not the money: Toronet must show it in the project wallet.

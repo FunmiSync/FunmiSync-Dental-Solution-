@@ -6,19 +6,23 @@ repeat it, so a retry can never book twice. Funding starts whose checkout link n
 are parked the same way, as pending payments with no provider id. Wallets and transfers are never
 here: they are FumiSync's own ledger, with no outside call (owner, 2026-12-10).
 
-It is settled automatically (owner, 2026-12-09: no command to run): the worker's sweep runs
-auto_resolve() every few minutes from read-only provider checks (reconciliation_checks). What
-stays unclear is left for a person, who checks the provider and records here what really happened:
+It is settled automatically (owner, 2026-12-09: no command to run): the worker's jobs run
+auto_resolve() every few minutes from read-only provider checks (reconciliation_checks). Each
+action is asked again on its own schedule (ASK_AGAIN_AFTER), the least recently asked first, so
+those that need a person never hold newer ones up (review, 2026-12-16). What stays unclear is left
+for a person, who checks the provider and records here what really happened:
 - happened:  the stored result is reused, so nothing is sent again;
 - not done:  the action is closed as failed, and a fresh attempt is allowed.
 Every resolution is written to the audit log with who checked and why.
 """
 import logging
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import DateTime, func, literal, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.ids import exact_id
@@ -39,6 +43,18 @@ logger = logging.getLogger(__name__)
 UNKNOWN_STATES = ("in_flight", "uncertain")
 # A call younger than this may still be running; resolving it could race the real reply.
 STILL_RUNNING = timedelta(minutes=10)
+# Which stuck actions a job settles (workers.stuck_actions): the dental systems' and CRMs', apart
+# from the wallets' (ToroForge's), so neither provider's slowness holds the other up.
+OPERATIONS, FUNDING = ("operation",), ("funding_start",)
+# When the automatic check asks again about a stuck action it could not settle, by what came of
+# asking: one still waiting at the next run, one whose provider failed a little later, and one that
+# needs a person hourly, in case its provider has since made it clear (review, 2026-12-16: those
+# needing a person were asked first on every run, and a job out of time never reached the newer
+# ones behind them). A person can resolve it any time (resolve).
+ASK_AGAIN_AFTER = {"waiting": timedelta(minutes=5), "error": timedelta(minutes=15),
+                   "needs a person": timedelta(hours=1)}
+EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+BATCH = 200  # stuck actions of one kind a run looks at, at most: the database picks them in turn
 
 # What the operator reads off the provider when the action did happen. The workflow
 # reuses the stored result instead of calling the provider a second time.
@@ -74,6 +90,8 @@ class StuckItem:
     age: timedelta
     may_still_be_running: bool
     context: dict[str, str] = field(default_factory=dict)
+    checked_at: datetime | None = None     # when the automatic check last asked; None: never
+    next_check_at: datetime | None = None  # not asked again before; None: at the next run
 
     @property
     def where_to_check(self) -> str:
@@ -85,57 +103,105 @@ def _now() -> datetime:
 
 
 def _age(created_at: datetime, now: datetime) -> timedelta:
-    if created_at.tzinfo is None:  # SQLite drops tzinfo; PostgreSQL keeps it
-        created_at = created_at.replace(tzinfo=timezone.utc)
-    return now - created_at
+    return now - _utc(created_at)
+
+
+def _utc(when: datetime | None) -> datetime | None:
+    if when is not None and when.tzinfo is None:  # SQLite drops tzinfo; PostgreSQL keeps it
+        when = when.replace(tzinfo=timezone.utc)
+    return when
 
 
 # ------------------------------------------------------------------ list
 
 async def list_unknown_outcomes(db: AsyncSession, *, now: datetime | None = None) -> list[StuckItem]:
+    """Every stuck action, oldest first, with what a person needs to check it (tools.stuck_operations
+    list). The clinics of stuck patients are read in one query, not one each."""
     now = now or _now()
-    items: list[StuckItem] = []
-
-    operations = (await db.scalars(
-        select(ExternalOperation).where(ExternalOperation.state.in_(UNKNOWN_STATES)).order_by(ExternalOperation.created_at)
-    )).all()
-    for operation in operations:
-        age = _age(operation.created_at, now)
-        items.append(StuckItem(
-            kind="operation", id=operation.id, action=operation.action, state=operation.state, age=age,
-            may_still_be_running=operation.state == "in_flight" and age < STILL_RUNNING,
-            context=await _operation_context(db, operation),
-        ))
-
-    payments = (await db.scalars(
-        select(PaymentTransaction).where(
-            PaymentTransaction.status == PaymentTransactionStatus.PENDING,
-            PaymentTransaction.external_payment_id.is_(None),
-        ).order_by(PaymentTransaction.created_at)
-    )).all()
-    for payment in payments:
-        age = _age(payment.created_at, now)
-        items.append(StuckItem(
-            kind="funding_start", id=payment.id, action="funding_start", state="pending", age=age,
-            may_still_be_running=age < STILL_RUNNING,
-            context={"wallet": str(payment.wallet_id),
-                     "amount": f"{money_amount_string(amount_minor=payment.amount_minor, currency=payment.currency)} {payment.currency}"},
-        ))
-
+    operations = (await db.scalars(select(ExternalOperation).where(ExternalOperation.state.in_(UNKNOWN_STATES))
+                                   .order_by(ExternalOperation.created_at))).all()
+    patients = [operation.resource_id for operation in operations if operation.action == "patient_create"]
+    clinics = dict((await db.execute(select(Patients.id, Patients.clinic_id).where(Patients.id.in_(patients)))).all()) \
+        if patients else {}
+    items = [_operation_item(operation, now, context=_operation_context(operation, clinics)) for operation in operations]
+    payments = (await db.scalars(select(PaymentTransaction).where(*_funding_starts())
+                                 .order_by(PaymentTransaction.created_at))).all()
+    items += [_funding_item(payment, now, context=_funding_context(payment)) for payment in payments]
     return items
 
 
-async def _operation_context(db: AsyncSession, operation: ExternalOperation) -> dict[str, str]:
+async def due_outcomes(db: AsyncSession, *, kinds=OPERATIONS + FUNDING, now: datetime | None = None,
+                       limit: int = BATCH) -> list[StuckItem]:
+    """The stuck actions of these kinds the automatic check should ask about now: those whose next
+    check has come, the least recently asked first (never asked: first of all, oldest first), `limit`
+    of each kind at most. The database filters and orders them (review, 2026-12-16: every stuck
+    action was read, with a query each for its clinic, and then filtered). One that may still be
+    running (STILL_RUNNING) is not due yet: never asked, it would go first, and a run's batch full
+    of them was skipped whole while the older ones behind waited (review, 2026-12-16)."""
+    now = now or _now()
+    items: list[StuckItem] = []
+    if "operation" in kinds:
+        operations = await db.scalars(select(ExternalOperation).where(
+            ExternalOperation.state.in_(UNKNOWN_STATES), *_due(ExternalOperation, now))
+            .order_by(_last_checked(ExternalOperation), ExternalOperation.created_at).limit(limit))
+        items += [_operation_item(operation, now) for operation in operations]
+    if "funding_start" in kinds:
+        payments = await db.scalars(select(PaymentTransaction).where(*_funding_starts(), *_due(PaymentTransaction, now))
+                                    .order_by(_last_checked(PaymentTransaction), PaymentTransaction.created_at)
+                                    .limit(limit))
+        items += [_funding_item(payment, now) for payment in payments]
+    items.sort(key=lambda item: item.checked_at or EPOCH)  # both kinds: stable, each already in turn
+    return items
+
+
+async def any_due(db: AsyncSession, kinds) -> bool:
+    """Whether the recovery sweep should ring the job that checks stuck actions of these kinds."""
+    return bool(await due_outcomes(db, kinds=kinds, limit=1))
+
+
+def _funding_starts() -> list:
+    """Funding starts whose checkout link never came back: pending, with no provider id."""
+    return [PaymentTransaction.status == PaymentTransactionStatus.PENDING, PaymentTransaction.external_payment_id.is_(None)]
+
+
+def _due(model, now: datetime) -> list:
+    return [or_(model.next_check_at.is_(None), model.next_check_at <= now), model.created_at <= now - STILL_RUNNING]
+
+
+def _last_checked(model):
+    return func.coalesce(model.checked_at, literal(EPOCH, DateTime(timezone=True)))
+
+
+def _operation_item(operation: ExternalOperation, now: datetime, *, context: dict | None = None) -> StuckItem:
+    age = _age(operation.created_at, now)
+    return StuckItem(kind="operation", id=operation.id, action=operation.action, state=operation.state, age=age,
+                     may_still_be_running=operation.state == "in_flight" and age < STILL_RUNNING,
+                     context=context or {}, checked_at=_utc(operation.checked_at),
+                     next_check_at=_utc(operation.next_check_at))
+
+
+def _funding_item(payment: PaymentTransaction, now: datetime, *, context: dict | None = None) -> StuckItem:
+    age = _age(payment.created_at, now)
+    return StuckItem(kind="funding_start", id=payment.id, action="funding_start", state="pending", age=age,
+                     may_still_be_running=age < STILL_RUNNING, context=context or {},
+                     checked_at=_utc(payment.checked_at), next_check_at=_utc(payment.next_check_at))
+
+
+def _operation_context(operation: ExternalOperation, clinics: dict) -> dict[str, str]:
     context = {"failure": operation.failure_code or "-"}
     if operation.action == "patient_create":
-        patient = await db.get(Patients, operation.resource_id)
-        if patient:
-            context["clinic"] = str(patient.clinic_id)
+        if operation.resource_id in clinics:
+            context["clinic"] = str(clinics[operation.resource_id])
     else:  # appointment_create, commslog, popup, crm_*: key is "<action>:<clinic id>:<...>"
         parts = operation.operation_key.split(":")
         if len(parts) >= 2:
             context["clinic"] = parts[1]
     return context
+
+
+def _funding_context(payment: PaymentTransaction) -> dict[str, str]:
+    amount = money_amount_string(amount_minor=payment.amount_minor, currency=payment.currency)
+    return {"wallet": str(payment.wallet_id), "amount": f"{amount} {payment.currency}"}
 
 
 # --------------------------------------------------------------- resolve
@@ -264,19 +330,26 @@ AUTOMATIC_CHECK = "automatic check"
 class AutoResult:
     item: StuckItem
     finding: Finding
-    outcome: str  # "resolved", "waiting", "needs a person" or "error"
+    outcome: str  # "resolved", "waiting", "needs a person", "error" or "not reached"
     summary: str
 
 
-async def auto_resolve(db: AsyncSession, checks) -> list[AutoResult]:
-    """Check every stuck action with its provider and resolve the clear ones. The worker's sweep
-    runs it every few minutes.
+async def auto_resolve(db: AsyncSession, checks, *, kinds=OPERATIONS + FUNDING,
+                       until: float | None = None) -> list[AutoResult]:
+    """Check the stuck actions of these kinds that are due (due_outcomes) with their providers and
+    resolve the clear ones. The worker's jobs run it every few minutes. until: the time.monotonic()
+    after which no more are asked; those left are "not reached", and keep their place: the first
+    asked on the next run.
 
-    Unclear answers, provider errors and calls that may still be running are left
-    untouched for the next run or for a person.
+    Unclear answers and provider errors are left for a later run (ASK_AGAIN_AFTER) or for a person;
+    calls that may still be running, for the next run.
     """
     results = []
-    for item in await list_unknown_outcomes(db):
+    for item in await due_outcomes(db, kinds=kinds):
+        if until is not None and time.monotonic() >= until:
+            finding = Finding(WAITING, "Its job ran out of time before asking: asked on the next run")
+            results.append(AutoResult(item, finding, "not reached", finding.evidence))
+            continue
         if item.age < STILL_RUNNING:
             finding = Finding(WAITING, "Started less than 10 minutes ago; it may still be running")
             results.append(AutoResult(item, finding, "waiting", finding.evidence))
@@ -287,11 +360,11 @@ async def auto_resolve(db: AsyncSession, checks) -> list[AutoResult]:
             logger.warning("Automatic check failed for %s %s: %s", item.action, item.id, type(exc).__name__)
             await db.rollback()
             finding = Finding(UNCLEAR, f"Could not ask the provider ({type(exc).__name__})")
-            results.append(AutoResult(item, finding, "error", f"{finding.evidence}; checked again on the next run"))
+            results.append(await _ask_again_later(db, AutoResult(item, finding, "error", finding.evidence)))
             continue
         if finding.outcome in (WAITING, UNCLEAR):
             label = "waiting" if finding.outcome == WAITING else "needs a person"
-            results.append(AutoResult(item, finding, label, finding.evidence))
+            results.append(await _ask_again_later(db, AutoResult(item, finding, label, finding.evidence)))
             continue
         try:
             summary = await resolve(db, item.id, happened=finding.outcome == HAPPENED,
@@ -299,9 +372,35 @@ async def auto_resolve(db: AsyncSession, checks) -> list[AutoResult]:
             results.append(AutoResult(item, finding, "resolved", summary))
         except ServiceError as exc:
             await db.rollback()
-            results.append(AutoResult(item, finding, "needs a person", f"Not resolved: {exc.detail}"))
+            results.append(await _ask_again_later(
+                db, AutoResult(item, finding, "needs a person", f"Not resolved: {exc.detail}")))
         except Exception as exc:
             logger.exception("Automatic resolution failed for %s %s", item.action, item.id)
             await db.rollback()
-            results.append(AutoResult(item, finding, "error", f"Not resolved: {type(exc).__name__}"))
+            results.append(await _ask_again_later(
+                db, AutoResult(item, finding, "error", f"Not resolved: {type(exc).__name__}")))
     return results
+
+
+async def _ask_again_later(db: AsyncSession, result: AutoResult) -> AutoResult:
+    """A stuck action was asked about and stays unknown: noted, so it goes behind the others, and
+    asked again once ASK_AGAIN_AFTER its outcome has passed. Not noted (a database error): asked at
+    the next run, as before."""
+    now, item = _now(), result.item
+    after = now + ASK_AGAIN_AFTER[result.outcome]
+    try:
+        if item.kind == "operation":
+            await db.execute(update(ExternalOperation).where(
+                ExternalOperation.id == item.id, ExternalOperation.state.in_(UNKNOWN_STATES))
+                .values(checked_at=now, next_check_at=after).execution_options(synchronize_session=False))
+        else:
+            await db.execute(update(PaymentTransaction).where(PaymentTransaction.id == item.id, *_funding_starts())
+                             .values(checked_at=now, next_check_at=after).execution_options(synchronize_session=False))
+        await db.commit()
+    except SQLAlchemyError:
+        await db.rollback()
+        logger.exception("Could not note when a stuck action is asked about again",
+                         extra={"item_id": str(item.id), "kind": item.kind})
+        return result
+    return replace(result, item=replace(item, checked_at=now, next_check_at=after),
+                   summary=f"{result.summary}; asked again from {after:%Y-%m-%d %H:%M} UTC")

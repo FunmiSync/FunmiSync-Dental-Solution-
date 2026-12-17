@@ -153,12 +153,26 @@ async def verify_wallet_deposit(
     return result
 
 
-CANCEL_MESSAGES = {
-    top_up_confirmation.CANCELLED_NOW: "Top-up cancelled; no money was taken",
-    top_up_confirmation.ADDED: "ToroForge already had this payment, so it was added to the wallet",
-    top_up_confirmation.STILL_PENDING: "ToroForge may already have this payment, so it was not cancelled; "
-                                       "FumiSync keeps checking it",
+# What cancelling came to (top_up_confirmation.cancel) -> the page's outcome, and its message.
+# "No money was taken" is said only on ToroForge's own answer (review, 2026-12-17). When ToroForge
+# could not be asked the page gets "pending", the outcome it already shows as "Not cancelled yet".
+CANCEL_ANSWERS = {
+    top_up_confirmation.CANCELLED_NOW: ("cancelled", "Top-up cancelled; no money was taken"),
+    top_up_confirmation.ADDED: ("added", "ToroForge already had this payment, so it was added to the wallet"),
+    top_up_confirmation.STILL_PENDING: ("pending", "ToroForge may already have this payment, so it was not "
+                                                   "cancelled; FumiSync keeps checking it"),
+    top_up_confirmation.UNCONFIRMED: ("pending", "Your checkout is closed, but ToroForge could not be reached to "
+                                                 "confirm that no payment was made, so the top-up is not cancelled "
+                                                 "yet. FumiSync keeps asking: it is cancelled as soon as ToroForge "
+                                                 "confirms nothing was paid, and added if something was. Please "
+                                                 "wait for that before trying again."),
 }
+
+
+def cancel_answer(payment_transaction_id: UUID, outcome: str) -> toroforge_wallet_funding_cancel_response:
+    shown, message = CANCEL_ANSWERS[outcome]
+    return toroforge_wallet_funding_cancel_response(
+        payment_transaction_id=payment_transaction_id, outcome=shown, message=message)
 
 
 @router.post(
@@ -187,8 +201,7 @@ async def cancel_wallet_funding(
     outcome = await top_up_confirmation.cancel(db, payment_transaction_id, funding_service.payment_client,
                                                wallet_id=wallet_id, by=current_user)
     logger.info("ToroForge wallet top-up cancel answered", extra={**log_ctx, "outcome": outcome})
-    return toroforge_wallet_funding_cancel_response(
-        payment_transaction_id=payment_transaction_id, outcome=outcome, message=CANCEL_MESSAGES[outcome])
+    return cancel_answer(payment_transaction_id, outcome)
 
 
 @router.post(
@@ -211,5 +224,4 @@ async def cancel_wallet_funding_by_link(
     outcome = await top_up_confirmation.cancel_by_link(db, payment_transaction_id, payload.key,
                                                        funding_service.payment_client)
     logger.info("ToroForge wallet top-up cancel by link answered", extra={**log_ctx, "outcome": outcome})
-    return toroforge_wallet_funding_cancel_response(
-        payment_transaction_id=payment_transaction_id, outcome=outcome, message=CANCEL_MESSAGES[outcome])
+    return cancel_answer(payment_transaction_id, outcome)

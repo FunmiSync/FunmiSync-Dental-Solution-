@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 70  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15) + an installed dental system's 5 settings paths (2026-12-16) + NexHealth's webhook (2026-12-16)
+    assert len(app.openapi()["paths"]) == 72  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15) + an installed dental system's 5 settings paths (2026-12-16) + NexHealth's webhook (2026-12-16) + your own password, signed in: its code and the change (2026-12-16)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -191,7 +191,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + GET a clinic's and a DSO's Overview numbers (2026-12-15)
         # + POST accept the Terms of Service, Privacy Policy and a business's BAA (2026-12-15)
         # + 6 routes of a dental system installed on the clinic's server, on its settings (2026-12-16)
-        self.assertEqual(len(captured["routes"]), 78)
+        # + POST /me/password/code and POST /me/password: your own password, signed in (2026-12-16)
+        self.assertEqual(len(captured["routes"]), 80)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
         # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
         # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
@@ -212,7 +213,8 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + the 10 shapes of a dental system installed on the clinic's server: install_settings_out,
         #   it_contact_in/_out, install_ask_in, installed_chair_in/_out, installed_chairs_in/_out,
         #   installed_chairs_saved_out, installed_named_out (2026-12-16)
-        self.assertEqual(len(captured["schemas"]), 117)
+        # + my_password_code_out, my_password_change_request (2026-12-16)
+        self.assertEqual(len(captured["schemas"]), 119)
         self.assertEqual(len(captured["cookies"]), 3)
 
 

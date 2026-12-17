@@ -470,13 +470,25 @@ class PracticeWrite(Base, Autoid):
     kind: create (a new booking) or change (a move or a cancel). apt_num: the system's id for the
     appointment (NexHealth's). sent: what was sent, to know the system's answer and to send a
     change again: {"start": "...", "end": "...", "chair": 3, "cancelled": false}, no patient
-    details. starts_at: when the visit starts (UTC): the system drops a write not done by then.
+    details; a change also the appointment as it stood just before ("before", the same keys); a
+    booking being sent again what it is booked from ("rebook", encrypted) and how FumiSync's cancel
+    of it went ("cancel": asked, then confirmed, or refused; undone once the system showed the
+    booking active again); and since when the system has said it has no such appointment
+    ("missing"). starts_at: when the visit starts (UTC), a booking's as the system last showed it:
+    the system drops a write not done by then.
     state: pending (waiting for the system's word), resend (it said not written: sent once more
-    by the sweep), written, failed. resends: how many times it was sent again (at most
+    by the sweep), check (its word may have been missed: read until known), review (a read could
+    not tell, a day past its visit's time: left to the clinic's team, its word still settles it),
+    written, failed. resends: how many times it was sent again (at most
     practice_writes.RESENDS). replaced: the id of the booking this one was sent again in place of.
     sent_at: when it was (last) sent, from the moment sending began. answered_at: when the newest
     word it took happened, as the system dates it (f4a100000023): a word dated before it was sent
     is about an earlier write, and one not after this is a repeat (review, 2026-12-16).
+    older_unanswered: how many older writes of the same appointment it replaced before their word
+    came, so whose word may still come (f4a100000025): while there are, a failure may be theirs,
+    and it is never failed on one; it is sent again, which clears it (review, 2026-12-16). turn_at: its last
+    turn at being sent again, whether it was sent, tried, or its clinic busy (f4a100000025), so
+    every clinic takes its turn.
     """
     __tablename__ = "practice_writes"
     clinic_id: Mapped[uuid.UUID] = mapped_column(
@@ -497,10 +509,15 @@ class PracticeWrite(Base, Autoid):
     settled_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     answered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    older_unanswered: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    turn_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Once it was sent again to be sure (older words still to come), a word dated up to this moment
+    # may still be an older write's, delayed: it never fails the write (f4a100000025).
+    doubt_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         CheckConstraint("kind IN ('create', 'change')", name="ck_practice_write_kind"),
-        CheckConstraint("state IN ('pending', 'resend', 'written', 'failed')", name="ck_practice_write_state"),
+        CheckConstraint("state IN ('pending', 'resend', 'check', 'review', 'written', 'failed')", name="ck_practice_write_state"),
         Index("ix_practice_writes_clinic_apt", "clinic_id", "apt_num"),
         Index("ix_practice_writes_open", "state", "sent_at",
               postgresql_where=text("state IN ('pending', 'resend')")),
@@ -1137,6 +1154,10 @@ class ExternalOperation(Base, Autoid):
     failure_code: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
+    # Stuck (its outcome unknown): when the automatic check last asked the provider about it, and
+    # when it asks again (reconciliation_service.ASK_AGAIN_AFTER). Empty: never asked, first.
+    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     __table_args__ = (
         Index("uq_external_operation_active_resource", "resource_id", "action", unique=True,
               postgresql_where=text("state IN ('in_flight', 'uncertain', 'succeeded')")),
@@ -1395,6 +1416,12 @@ class PaymentTransaction(Base, Autoid):
     failed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    # When FumiSync last asked ToroForge about it (a top-up being paid, one watched for a late
+    # payment, a funding start whose answer was lost), and when it asks again (a funding start's
+    # schedule, reconciliation_service.ASK_AGAIN_AFTER). Empty: never asked, first (f4a100000025).
+    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_check_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
         Index("ix_payment_transactions_dso_created", "dso_id", "created_at"),

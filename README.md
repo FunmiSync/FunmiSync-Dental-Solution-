@@ -230,6 +230,14 @@ the resolver in the audit log: the recovery sweep rings its job (`workers/stuck_
 few minutes while anything is stuck. What it cannot tell is left for a person, with the commands
 above.
 
+A wallets' job that could not settle the top-ups at all (the database gone as it picked them, say)
+fails, and the queue keeps it among its failed jobs for a day (review, 2026-12-17). Before, it
+logged the trouble and answered `{"status": "settled"}`, so the queue showed a job that had done its
+work while no top-up was being added or closed. It still settles the funding starts first (what
+those came to is in its error log line), and the next sweep rings a new job as always. One top-up's
+own trouble (ToroForge not answering about it) does not fail the job: it is counted (`top-up error`)
+and asked about again on the next run.
+
 | Action | Counts as done when | Counts as not done when (after 1 hour; 10 minutes for OpenDental) |
 | --- | --- | --- |
 | Top-up start | ToroForge has exactly one unlinked payment of that amount for the wallet | ToroForge has none |
@@ -1800,20 +1808,58 @@ stuck-actions job every few minutes.
   top-up may call it (403 for anyone else, 404 for one not in that wallet). FumiSync asks
   ToroForge first, because the payer may have paid in another tab before pressing cancel in an
   old one:
-  - **not paid, or ToroForge did not answer**: closed as cancelled (`outcome: "cancelled"`). The
-    ledger row is failed, the wallet's activity shows `cancelled`, and the audit log reads
-    "Cancelled adding 500.00 USD to ... on ToroForge's checkout page. No money was taken." It is
-    not a failed payment (the month's count leaves it out) and there is no bell notice: the
-    payer is on the page;
+  - **not paid** (ToroForge's record says so, or it has no record): closed as cancelled
+    (`outcome: "cancelled"`). The ledger row is failed, the wallet's activity shows `cancelled`,
+    and the audit log reads "Cancelled adding 500.00 USD to ... on ToroForge's checkout page. No
+    money was taken." It is not a failed payment (the month's count leaves it out) and there is
+    no bell notice: the payer is on the page;
   - **paid**: added, never cancelled (`outcome: "added"`);
   - **paid but not on Toronet yet, a record that does not match, or a start without ToroForge's
-    ID**: left pending for the worker (`outcome: "pending"`).
+    ID**: left pending for the worker (`outcome: "pending"`);
+  - **ToroForge did not answer** (down, or a reply without a `data` list while its API is):
+    not cancelled, and nothing says "no money was taken", because nothing shows it (review,
+    2026-12-17; it used to be cancelled at once, so a payer who had paid in another tab during
+    the outage was told no money was taken, and could pay again). The page gets
+    `outcome: "pending"` with its own `message` ("Your checkout is closed, but ToroForge could
+    not be reached to confirm that no payment was made ... Please wait for that before trying
+    again."). The top-up stays pending with the cancel noted on it (`details.cancel_asked_at`),
+    and the worker asks about it on its next run, without the first check's 10 minutes: as soon
+    as ToroForge says nobody paid it is cancelled, whatever its age, with the same audit line in
+    the payer's name and a bell notice (kind `top_up_expired`: "No money was taken: your top-up
+    of $500.00 to ... is cancelled, now that ToroForge has confirmed no payment was made.");
+    if somebody did pay, it is added.
   - One already closed (cancelled, expired or failed) answers `cancelled`, and one already added
     answers `added`, without asking ToroForge again.
 - **Paid late**: an expired or cancelled top-up is still looked up once an hour for 7 days
   (`LATE_FOR`). If it was paid after all, it is added then (audit `funding_arrived_late`) and the
   receipt goes out as usual. So the hour, or a cancel, only decides how long "Pending" shows; it
   never loses anyone money.
+- **Shown paid, but not addable yet, after it was closed** (review, 2026-12-17): when a late
+  look finds ToroForge's record showing a payment whose money cannot be added yet (not minted,
+  not on Toronet, Toronet not answering, or the wallet could not take it), the top-up is opened
+  again at once: pending, as its record says, the ledger row pending, audit `funding_reopened`,
+  worker count `top-up reopened`. From there it is asked about on every run for as long as it
+  takes, like any pending top-up, and our team is told in the log while its money stays away.
+  Before, it stayed closed and was asked about only until its 7 days ended: one ToroForge
+  called paid on the sixth day, its money not on Toronet yet, was dropped on the seventh and
+  stayed "no money was taken" for good, with the card charged.
+- **Once paid, never "unpaid" again**: the first time ToroForge's record names a top-up's chain
+  transaction and its money is not added there and then, that is noted on the payment
+  (`details.toroforge_paid_at`). Such a top-up is never expired and never cancelled as unpaid,
+  whatever ToroForge answers later (its API answering wrongly during trouble, or a refund): it
+  stays pending, with an error in the log for a person.
+- **No connection held while a provider is asked** (review, 2026-12-17): the worker's check, the
+  payer's cancel and "I've paid, check it" read what they need, end that transaction, and only
+  then ask ToroForge and Toronet. Whatever they do with the answer starts a new transaction and
+  checks the top-up again under its row lock, so one settled meanwhile is left alone. A slow
+  provider no longer keeps a database connection waiting with it.
+- **Two runs at once ask once** (review, 2026-12-17): the wallets' job can be on both worker
+  processes at a time (one still working when the next sweep rings another), and both pick the same
+  top-ups. The second waited for the first one's row lock and then asked ToroForge about the same
+  top-up again: two questions for one answer, for every top-up, against ToroForge's own limits (no
+  money was ever added twice). Each run now carries when a top-up was last asked as it picked it
+  (`checked_at`), and under the row lock leaves one that has been asked about since: worker count
+  `top-up asked by another run`. The next run picks it again as usual.
 
 **No answer, no top-up.** A start ToroForge did not answer (a timeout, a server error, a dropped
 connection) is failed at once too, and the wallet can start another straight away. Even if
@@ -2234,7 +2280,33 @@ the old one, and a past day's sync-log page could be shown out of date for up to
 the two restarts, screens miss live updates (the worker sends them, the API listens for them); that
 ends when the API restarts. Empty, everything stays on `REDIS_URL`; going back within a day of the
 split, pages cached on `REDIS_URL` before it may show until they expire (24 hours at most).
-`/health/ready` reports both servers (`redis`, `cache_redis`).
+`/health/ready` reports both servers (`redis`, `cache_redis`). It asks the database and both servers at
+once, and waits one second for the cache server, three for the ops server.
+
+A change saved while the cache server cannot be reached is not lost to it. Marking pages out of date
+runs after the change is saved: all its scopes in one round trip, half a second at most. Those the
+cache server did not take are noted on the ops server (`app/infrastructure/owed_invalidations.py`),
+and the next request that reads or marks a cache tells the cache server first, each process looking
+once a second at most. So when the cache server answers again, still holding the pages it held, the
+first page read is built from the database. With one server for both there is nowhere else to note
+it: the failure is logged and the page lasts until its own time runs out, as before the split.
+
+Two things keep that true when several processes and requests are at it together (review,
+2026-12-17):
+
+- **Each note is a generation of its own.** What is owed was a count per scope, and each process
+  took one off for what it had told. Two processes (the API and the worker) that read the same owed
+  change each took one off: the first the one both had read, and the second, arriving late, one
+  noted since, for a change saved during a second outage. Nothing was owed any more, and the page
+  stayed as it was before that change (55 appointments shown, 60 saved). Now each note is a fresh
+  mark for its scope, and a process takes off only the mark it read, as one step on the ops server:
+  a newer one stays, and is told at the next read.
+- **One look at a time in a process, and reads wait for it.** A process looks once a second at
+  most, and the second of two requests for the same page found the look "done for this second"
+  while the first was still telling the cache server: it read the old number and showed the page
+  from before the change, next to the first request's fresh one. A read that arrives during a look
+  now waits for it and reads the number again; so does one whose number was read just as a look
+  began. A saved change marking its pages is not kept waiting for another request's look.
 
 ## License
 
