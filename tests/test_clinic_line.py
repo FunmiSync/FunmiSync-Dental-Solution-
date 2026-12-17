@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from runtime_support import configure_test_environment, guarded_local_services
 configure_test_environment()
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 from local_database import close_local_session, local_session
 from app.infrastructure.clinic_lock import ClinicBusyError
@@ -1199,6 +1199,116 @@ class DeadQueueTests(ClinicLineTestCase):
         await self.db.commit()
         self.assertEqual(await line.wake_waiting_clinics(self.db), [self.clinic.id])
         self.wake.assert_awaited_once_with(self.clinic.id)
+
+    async def test_the_cron_wake_skips_a_change_waiting_behind_an_earlier_one(self):
+        """The sweep wakes a clinic only for an event its worker would take (review, 2026-12-17). A
+        booking being checked again in a few minutes holds the next change to it: the sweep saw that
+        second change as due, and woke a worker that found nothing to do, on every run."""
+        first = await self.event("John", "Ade", "09:00", appointment="john")
+        first.processing_status, first.next_attempt_at = "waiting", now() + timedelta(minutes=5)
+        second = await self.event("John", "Ade", "11:00", appointment="john")
+        await self.db.commit()
+        clinic = await self.fresh_clinic()
+        self.assertIsNone(await line.ready_event(self.db, clinic, now()))  # nothing its worker would take
+
+        self.assertEqual(await line.wake_waiting_clinics(self.db), [])
+        self.wake.assert_not_awaited()
+
+        first.next_attempt_at = now() - timedelta(seconds=1)  # the wait is over: both move, in order
+        await self.db.commit()
+        self.assertEqual(await line.wake_waiting_clinics(self.db), [self.clinic.id])
+        await self.run_line()
+        self.assertEqual([(await self.reload(event)).processing_status for event in (first, second)],
+                         ["processed", "processed"])
+
+    async def test_the_cron_wake_still_rings_for_another_appointments_change(self):
+        held = await self.event("John", "Ade", "09:00", appointment="john")
+        held.processing_status, held.next_attempt_at = "waiting", now() + timedelta(minutes=5)
+        await self.event("John", "Ade", "11:00", appointment="john")  # behind it
+        await self.db.commit()
+        self.assertEqual(await line.wake_waiting_clinics(self.db), [])
+        mary = await self.event("Mary", "Bello", "10:00")  # nothing holds hers
+        self.assertEqual(await line.wake_waiting_clinics(self.db), [self.clinic.id])
+        await self.run_line()
+        self.assertEqual((await self.reload(mary)).processing_status, "processed")
+
+    async def test_the_sweep_and_the_worker_agree_on_every_kind_of_wait(self):
+        """Whatever state the clinic's events are in, the sweep wakes it exactly when its worker
+        would find an event to take."""
+        at = now()
+        for status in ("queued", "waiting", "retrying", "needs_attention", "processing", "processed", "dead"):
+            for due in (None, at - timedelta(minutes=1), at + timedelta(minutes=5)):
+                for later in ("queued", "retrying", None):
+                    with self.subTest(status=status, due=due, later=later):
+                        await self.db.execute(delete(InboundEvent))
+                        rows = [(status, due, at - timedelta(minutes=30))]
+                        if later:
+                            rows.append((later, None, at - timedelta(minutes=20)))
+                        for row_status, row_due, came in rows:  # two changes to one appointment
+                            self.db.add(InboundEvent(
+                                clinic_id=self.clinic.id, crm_type="ghl", event_id="john", payload=encrypt_json_secret({}),
+                                processing_status=row_status, next_attempt_at=row_due, received_at=came))
+                        await self.db.commit()
+                        taken = await line.ready_event(self.db, await self.fresh_clinic(), now())
+                        self.assertEqual(await line.wake_waiting_clinics(self.db),
+                                         [self.clinic.id] if taken is not None else [])
+
+
+class SameMomentTests(ClinicLineTestCase):
+    """Two changes to one appointment that came at the same moment (a first load's appointments and
+    rows replayed together are dated alike) go in the order of their ids. A change that goes
+    through replaces only the ones before it in that order (review, 2026-12-17): it compared the
+    times alone, so the later of the two, still waiting for its retry, was closed as replaced by
+    the earlier one, and the newer change never reached the dental system."""
+
+    async def two_at_one_moment(self):
+        at = now() - timedelta(minutes=30)
+        events = [await self.event("John", "Ade", start, appointment="john", received_at=at)
+                  for start in ("09:00", "11:00")]
+        return sorted(events, key=lambda event: event.id.hex)  # the line's order: the id decides
+
+    async def test_the_earlier_going_through_leaves_the_later_one_to_its_retry(self):
+        first, second = await self.two_at_one_moment()
+        # Both failed once (an outage). The earlier one's retry is due; the later one's is not yet.
+        first.processing_status, first.attempt_count, first.next_attempt_at = "retrying", 1, now() - timedelta(seconds=1)
+        second.processing_status, second.attempt_count, second.next_attempt_at = "retrying", 1, now() + timedelta(hours=1)
+        await self.db.commit()
+
+        await self.run_line()
+
+        self.assertEqual((await self.reload(first)).processing_status, "processed")
+        self.assertEqual((await self.reload(second)).processing_status, "retrying")  # not replaced: it is newer
+        self.assertNotEqual((await self.sync_log(second)).sync_status, SyncStatus.PROCESSED)
+
+        await self.due_now(second)
+        await self.run_line()
+        self.assertEqual((await self.reload(second)).processing_status, "processed")  # and it reaches the system
+
+    async def test_the_later_going_through_replaces_the_earlier_one(self):
+        first, second = await self.two_at_one_moment()
+        first.processing_status, first.attempt_count, first.next_attempt_at = "retrying", 1, now() + timedelta(hours=1)
+        await self.db.commit()
+
+        await self.run_line()
+
+        self.assertEqual((await self.reload(second)).processing_status, "processed")
+        self.assertEqual((await self.reload(first)).processing_status, "superseded")
+
+    async def test_the_later_one_in_the_dead_queue_is_kept_too(self):
+        first, second = await self.two_at_one_moment()
+        second.processing_status, second.attempt_count = "dead", 6
+        await self.db.commit()
+        await self.run_line()
+        self.assertEqual((await self.reload(first)).processing_status, "processed")
+        self.assertEqual((await self.reload(second)).processing_status, "dead")
+
+    async def test_the_two_go_in_the_order_the_line_holds_them_in(self):
+        first, second = await self.two_at_one_moment()
+        clinic = await self.fresh_clinic()
+        self.assertEqual((await line.ready_event(self.db, clinic, now())).id, first.id)
+        await self.run_line()
+        self.assertEqual([(await self.reload(event)).processing_status for event in (first, second)],
+                         ["processed", "processed"])
 
 
 class StaffChangeTests(ClinicLineTestCase):

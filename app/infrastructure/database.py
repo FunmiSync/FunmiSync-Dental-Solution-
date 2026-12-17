@@ -157,6 +157,10 @@ REQUIRED_SCHEMA = (
     "FROM quarantined_rows LIMIT 0",  # f4a100000024
     "SELECT answered_at FROM practice_writes LIMIT 0",  # f4a100000023
     "SELECT unreadable FROM clinic_first_loads LIMIT 0",  # f4a100000023
+    "SELECT older_unanswered, turn_at FROM practice_writes LIMIT 0",  # f4a100000025
+    "SELECT checked_at, next_check_at FROM external_operations LIMIT 0",  # f4a100000025
+    "SELECT doubt_until FROM practice_writes LIMIT 0",  # f4a100000025
+    "SELECT checked_at, next_check_at FROM payment_transactions LIMIT 0",  # f4a100000025
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or

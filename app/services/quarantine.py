@@ -17,6 +17,8 @@ cannot are held here. One bad row never stops the rest of its batch.
 - Our team is told: one internal alert per clinic while it has rows held (QUARANTINED), another
   when one is about to be removed unread (QUARANTINE_EXPIRING), and one when one was
   (QUARANTINE_EXPIRED, closed by tools.quarantine acknowledge). Nobody's rows: the worker's log.
+  A mark the sweep sets (escalated, expired) is saved in the commit that saves its alert, or
+  neither is; and rows held with no alert open for them are told of again by the sweep.
 - Replayed by our team once the reader is fixed (tools.quarantine replay), through the same intake
   as a delivery: the changes join the clinic's line, dated when the row first arrived, and marked
   replayed. So the line reads the appointment again from the dental system before it changes the
@@ -25,7 +27,9 @@ cannot are held here. One bad row never stops the rest of its batch.
   replay takes a row at a time (a held row is claimed in one statement).
 - Settled: recovered once every change it put in the line went through (the sweep checks), and its
   payload removed; dropped by our team; expired after settings.quarantine_keep_days (14), our team
-  told QUARANTINE_EXPIRING days before. Every step is in the audit log, for our team only.
+  told QUARANTINE_EXPIRING days before. A row past that time is never replayed. A replayed row
+  expires as handed over only once the line's changes it made are found saved; otherwise it is
+  removed unread, and our team is told. Every step is in the audit log, for our team only.
 """
 from __future__ import annotations
 
@@ -124,11 +128,23 @@ class Whose:
 @dataclass
 class Replay:
     """A held row going through its intake again. received_at: when it first reached FumiSync, so
-    a change synced since is newer and wins. event_ids: the line's changes it made, saved with each."""
+    a change synced since is newer and wins. event_ids: the line's changes it made, saved with each.
+    outcome: what the intake made of it when it put nothing in the line (handled)."""
     row_id: UUID
     received_at: datetime
     replayed_at: datetime
     event_ids: list[str] = field(default_factory=list)
+    outcome: str | None = None
+
+
+def handled(replay: Replay | None, outcome: str) -> None:
+    """The intake says what became of a replayed row it put nothing in the line for: needed nothing
+    (the CRM shows it already, another clinic's row), or settled a write. Only then is the row
+    recovered without a change in the line: an intake that says nothing leaves it held (review,
+    2026-12-16: a message for a practice no longer linked was ignored, and its row removed as
+    recovered)."""
+    if replay is not None:
+        replay.outcome = outcome
 
 
 class StillUnreadable(Exception):
@@ -322,18 +338,27 @@ async def show(db, row_id: UUID, whose: Whose, *, by: str) -> dict | None:
 async def replay(db, row_id: UUID, whose: Whose, *, by: str, note: str = "") -> str:
     """Send a held row through its intake again, once the reader is fixed. Returns what became of it:
     "replaying" (its changes are in the line; the sweep settles it once they went through),
-    "recovered" (nothing for the line to do: the CRM shows it already, or it is no clinic's of ours),
-    "still unreadable", "not now: <why>", "superseded", "failed", or "not held" (another replay
-    has it, it is settled, or it is not whose it was said to be)."""
+    "recovered" (the intake said it needed nothing more: the CRM shows it already, another clinic's
+    row, a write's answer settled; handled),
+    "still unreadable", "not now: <why>", "superseded", "failed", "expired" (kept as long as
+    allowed: the sweep removes it and tells our team), or "not held" (another replay has it, it is
+    settled, or it is not whose it was said to be).
+
+    A row past the time it is kept is never replayed, even before the sweep has removed it
+    (review, 2026-12-16): the claim itself checks it, in the same statement."""
     _named(by)
     now = _now()
     claimed = await db.execute(update(QuarantinedRow).where(
-        QuarantinedRow.id == row_id, QuarantinedRow.state == HELD, *whose.where())
+        QuarantinedRow.id == row_id, QuarantinedRow.state == HELD, QuarantinedRow.expires_at > now, *whose.where())
         .values(state=REPLAYING, replayed_at=now, attempts=QuarantinedRow.attempts + 1, event_ids=None)
         .execution_options(synchronize_session=False))
     await db.commit()
     if not claimed.rowcount:
-        return "not held"
+        overdue = await db.scalar(select(QuarantinedRow.id).where(
+            QuarantinedRow.id == row_id, QuarantinedRow.state == HELD, QuarantinedRow.expires_at <= now,
+            *whose.where()))
+        await db.commit()
+        return "expired" if overdue is not None else "not held"
     row = await db.get(QuarantinedRow, row_id, populate_existing=True)
     audit = {**_ids(whose), "by": by, "note": note}
     context = Replay(row_id=row.id, received_at=as_utc(row.received_at), replayed_at=now)
@@ -363,8 +388,14 @@ async def replay(db, row_id: UUID, whose: Whose, *, by: str, note: str = "") -> 
     if context.event_ids:
         await _audit(db, row_id, whose, "replayed", {**audit, "changes": len(context.event_ids)})
         return "replaying"
+    if context.outcome is None:
+        # Nothing in the line, and no word of why: kept, never removed on a guess.
+        why = "the intake did not say what became of it"
+        await _back_to_held(db, row_id)
+        await _audit(db, row_id, whose, "replay_not_now", {**audit, "why": why})
+        return f"not now: {why}"
     await _settle(db, row_id, RECOVERED, whose, action="recovered",
-                  details={**audit, "outcome": "nothing for the line to do"}, only_from=(REPLAYING,))
+                  details={**audit, "outcome": context.outcome}, only_from=(REPLAYING,))
     return "recovered"
 
 
@@ -401,6 +432,7 @@ async def sweep(db) -> dict:
     done = {"recovered": await _confirm_replays(db), "superseded": await _drop_replaced_loads(db),
             "escalated": await _escalate(db), "expired": await _expire(db)}
     await _close_quiet_alerts(db)
+    await _tell_untold(db)
     return done
 
 
@@ -449,57 +481,118 @@ async def _drop_replaced_loads(db) -> int:
 
 
 async def _escalate(db) -> int:
+    """Our team told of held rows about to be removed unread. Each mark is saved in the commit that
+    saves its alert, or neither is, so the next sweep tells again (review, 2026-12-16: the mark was
+    saved first, and an alert that then failed was never raised: the rows went unannounced)."""
     now = _now()
     # Held rows only: a replayed one's change is in the line already, and the line's own alerts
-    # (the dead queue) tell our team if it cannot get through.
-    rows = (await db.scalars(select(QuarantinedRow).where(
+    # (the dead queue) tell our team if it cannot get through. A replay that died on the way is
+    # held again by then (_confirm_replays), and told of here.
+    rows = (await db.execute(select(QuarantinedRow.id, QuarantinedRow.clinic_id, QuarantinedRow.dso_id,
+                                    QuarantinedRow.expires_at).where(
         QuarantinedRow.state == HELD, QuarantinedRow.escalated_at.is_(None),
-        QuarantinedRow.expires_at <= now + escalate_before()).execution_options(populate_existing=True))).all()
-    told: dict[Whose, list[QuarantinedRow]] = {}
-    for row in rows:
-        marked = await db.execute(update(QuarantinedRow).where(
-            QuarantinedRow.id == row.id, QuarantinedRow.escalated_at.is_(None)).values(escalated_at=now)
-            .execution_options(synchronize_session=False))
-        if marked.rowcount:
-            whose = Whose.of(row)
-            record_audit(db, clinic_id=row.clinic_id, entity_type=ENTITY, entity_id=row.id, action="escalated",
-                         source="system", details={**_ids(whose), "expires_at": as_utc(row.expires_at).isoformat()})
-            told.setdefault(whose, []).append(row)
-    await db.commit()
-    for whose, expiring in told.items():
-        first = min(as_utc(row.expires_at) for row in expiring)
-        await _incident(db, whose, QUARANTINE_EXPIRING,
-                        f"{len(expiring)} held row(s) {await _system(db, whose)} sent are removed unread from "
-                        f"{first:%Y-%m-%d %H:%M} UTC: fix the reader and replay them, or drop them "
-                        f"(tools.quarantine list {whose.tool_scope}).")
-    return sum(len(rows) for rows in told.values())
+        QuarantinedRow.expires_at <= now + escalate_before()))).all()
+    escalated = 0
+    for whose, group in _by_whose(rows).items():
+        try:
+            marked = []
+            for row in group:
+                done = await db.execute(update(QuarantinedRow).where(
+                    QuarantinedRow.id == row.id, QuarantinedRow.state == HELD, QuarantinedRow.escalated_at.is_(None))
+                    .values(escalated_at=now).execution_options(synchronize_session=False))
+                if done.rowcount:
+                    record_audit(db, clinic_id=whose.clinic_id, entity_type=ENTITY, entity_id=row.id,
+                                 action="escalated", source="system",
+                                 details={**_ids(whose), "expires_at": as_utc(row.expires_at).isoformat()})
+                    marked.append(row)
+            announce = None
+            if marked:
+                first = min(as_utc(row.expires_at) for row in marked)
+                announce = await _note_incident(
+                    db, whose, QUARANTINE_EXPIRING,
+                    f"{len(marked)} held row(s) {await _system(db, whose)} sent are removed unread from "
+                    f"{first:%Y-%m-%d %H:%M} UTC: fix the reader and replay them, or drop them "
+                    f"(tools.quarantine list {whose.tool_scope}).")
+            await db.commit()
+        except SQLAlchemyError:
+            await db.rollback()
+            logger.exception("Could not tell our team of held rows about to be removed", extra=_log(whose))
+            continue
+        escalated += len(marked)
+        if announce is not None:
+            await announce()
+    return escalated
 
 
 async def _expire(db) -> int:
+    """Rows kept as long as allowed are removed. A held row goes unread, and our team is told in
+    the commit that removes it (as _escalate). A replayed row goes as handed over only once the
+    line's changes it made are found saved (review, 2026-12-16: a replay that stopped after its
+    claim, before its change reached the line, was removed as handed over, and nobody was told)."""
     now = _now()
-    rows = (await db.scalars(select(QuarantinedRow).where(
-        QuarantinedRow.state.in_(OPEN), QuarantinedRow.expires_at <= now)
-        .execution_options(populate_existing=True))).all()
-    gone: dict[Whose, int] = {}
+    rows = (await db.execute(select(QuarantinedRow.id, QuarantinedRow.clinic_id, QuarantinedRow.dso_id,
+                                    QuarantinedRow.state, QuarantinedRow.event_ids, QuarantinedRow.replayed_at).where(
+        QuarantinedRow.state.in_(OPEN), QuarantinedRow.expires_at <= now))).all()
     removed = 0
-    for row in rows:
-        whose, unread = Whose.of(row), row.state == HELD
-        # A replayed row's change is in the line: only the copy kept here goes.
-        if await _settle(db, row.id, EXPIRED, whose, action="expired",
-                         details={**_ids(whose), "kept_days": settings.quarantine_keep_days, "unread": unread},
-                         only_from=(row.state,), commit=False):
-            removed += 1
+    for whose, group in _by_whose(rows).items():
+        try:
+            gone = unread = 0
+            for row in group:
+                handed_over = row.state == REPLAYING and await _in_the_line(db, row.event_ids)
+                if row.state == REPLAYING and not handed_over and row.replayed_at is not None \
+                        and now - as_utc(row.replayed_at) <= CLAIM_FOR:
+                    continue  # a replay running now: its change may be about to reach the line
+                if await _settle(db, row.id, EXPIRED, whose, action="expired",
+                                 details={**_ids(whose), "kept_days": settings.quarantine_keep_days,
+                                          "unread": not handed_over},
+                                 only_from=(row.state,), commit=False):
+                    gone += 1
+                    unread += not handed_over
+            announce = None
             if unread:
-                gone[whose] = gone.get(whose, 0) + 1
-    await db.commit()
-    for whose, count in gone.items():
-        logger.error("Rows FumiSync could not read were removed unread", extra={**_log(whose), "rows": count})
-        await _incident(db, whose, QUARANTINE_EXPIRED,
-                        f"{count} row(s) {await _system(db, whose)} sent that FumiSync could not read were removed "
-                        f"unread after {settings.quarantine_keep_days} days: the changes they held never reached the "
-                        f"CRM. tools.quarantine list {whose.tool_scope} --state expired lists them; acknowledge "
-                        "closes this alert.")
+                announce = await _note_incident(
+                    db, whose, QUARANTINE_EXPIRED,
+                    f"{unread} row(s) {await _system(db, whose)} sent that FumiSync could not read were removed "
+                    f"unread after {settings.quarantine_keep_days} days: the changes they held never reached the "
+                    f"CRM. tools.quarantine list {whose.tool_scope} --state expired lists them; acknowledge "
+                    "closes this alert.")
+            await db.commit()
+        except SQLAlchemyError:
+            await db.rollback()
+            logger.exception("Could not remove the held rows kept as long as allowed", extra=_log(whose))
+            continue
+        removed += gone
+        if unread:
+            logger.error("Rows FumiSync could not read were removed unread", extra={**_log(whose), "rows": unread})
+        if announce is not None:
+            await announce()
     return removed
+
+
+async def _in_the_line(db, event_ids) -> bool:
+    """Whether every change a replay put in the line is saved there: the durable proof its row was
+    handed over. None noted, or one missing: not handed over."""
+    if not event_ids:
+        return False
+    ids = {UUID(value) for value in event_ids}
+    found = await db.scalar(select(func.count()).select_from(InboundEvent).where(InboundEvent.id.in_(ids)))
+    return found == len(ids)
+
+
+async def _tell_untold(db) -> None:
+    """A clinic's or DSO's rows held with no alert open for them: told again. The alert raised when
+    they were held can fail after the rows were saved (tell_team never refuses a delivery already
+    held), and would otherwise only be raised by the next row held. Nobody's rows have no alert to
+    look for: the log told our team when they were held."""
+    held = (await db.execute(select(QuarantinedRow.clinic_id, QuarantinedRow.dso_id).where(
+        QuarantinedRow.state.in_(OPEN)).where(
+        (QuarantinedRow.clinic_id.is_not(None)) | (QuarantinedRow.dso_id.is_not(None))).distinct())).all()
+    for clinic_id, dso_id in held:
+        whose = Whose(clinic_id, dso_id)
+        clinic = await _alert_clinic(db, whose)
+        if clinic is not None and await sync_alerts.open_alert(db, clinic, QUARANTINED, whose.subject) is None:
+            await tell_team(db, whose)
+    await db.commit()
 
 
 async def _close_quiet_alerts(db) -> None:
@@ -590,13 +683,23 @@ async def _close_if_quiet(db, whose: Whose) -> None:
             await sync_alerts.resolve_alert(db, clinic, alert)
 
 
-async def _incident(db, whose: Whose, code: str, message: str) -> None:
+async def _note_incident(db, whose: Whose, code: str, message: str):
+    """Our team's alert, in the caller's transaction (sync_alerts.note_internal): saved with what it
+    reports. Returns what to call after the commit (None: nothing). Nobody's rows have no clinic to keep an alert
+    under: the log tells our team, now, before the commit, so a commit that fails tells again on
+    the next sweep rather than never."""
     clinic = await _alert_clinic(db, whose)
     if clinic is None:
         logger.error(message, extra=_log(whose))
-        return
-    await sync_alerts.raise_alert(db, clinic, audience=sync_alerts.INTERNAL, code=code, subject=whose.subject,
-                                  message=message)
+        return None
+    return await sync_alerts.note_internal(db, clinic, code=code, subject=whose.subject, message=message)
+
+
+def _by_whose(rows) -> dict[Whose, list]:
+    grouped: dict[Whose, list] = {}
+    for row in rows:
+        grouped.setdefault(Whose(row.clinic_id, row.dso_id), []).append(row)
+    return grouped
 
 
 async def _counts(db, whose: Whose) -> tuple[int, datetime | None]:

@@ -747,6 +747,88 @@ class PasswordResetTests(AccountEmailTestCase):
         self.assertEqual(len(self.sent), 1)
 
 
+class MyPasswordTests(AccountEmailTestCase):
+    """Settings > Security (owner, 2026-12-16): the page took any email typed in it, sent the code
+    there and changed that address's account. Signed in, it is only ever the signed-in account."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.ezra = await self.user("Ezra Cole", email="ezra@clinic.com", token_version=3, refresh_jti="device")
+        self.ade = await self.user("Ade Bola", email="ade@other.com")
+
+    async def send_mine(self, user=None):
+        answer = await password_reset.send_my_code(self.db, user_id=(user or self.ezra).id)
+        await self.deliver()
+        return answer
+
+    async def test_the_code_goes_to_the_signed_in_accounts_own_email_shown_masked(self):
+        self.assertEqual(await self.send_mine(), {"message": "We sent a 6-digit code to e•••••ra@clinic.com.",
+                                                  "sent_to": "e•••••ra@clinic.com"})
+        self.assertEqual([(email.to, email.subject) for email in self.sent],
+                         [("ezra@clinic.com", "Reset your FumiSync password")])
+
+    async def test_the_code_changes_the_signed_in_account_and_signs_it_out_everywhere(self):
+        await self.send_mine()
+        answer = await password_reset.change_my_password(self.db, user_id=self.ezra.id,
+                                                         code=self.code_sent_to("ezra@clinic.com"),
+                                                         new_password="new-password")
+        self.assertEqual(answer, {"message": password_reset.CHANGED})
+        await self.db.refresh(self.ezra)
+        await self.db.refresh(self.ade)
+        self.assertEqual((self.ezra.password, self.ezra.token_version, self.ezra.refresh_jti),
+                         (fake_hash("new-password"), 4, None))
+        self.assertEqual(self.ade.password, fake_hash("old-password"))
+        await self.deliver()
+        self.assertEqual((self.sent[-1].to, self.sent[-1].subject),
+                         ("ezra@clinic.com", "Your FumiSync password was changed"))
+
+    async def test_a_code_from_another_accounts_email_never_changes_this_one(self):
+        # Someone at Ezra's open screen gets a code at their own address: it is not Ezra's code.
+        await password_reset.forgot(self.db, email="ade@other.com")
+        await self.deliver()
+        with self.assertRaises(email_codes.CodeRejected):
+            await password_reset.change_my_password(self.db, user_id=self.ezra.id,
+                                                    code=self.code_sent_to("ade@other.com"), new_password="new-password")
+        await self.db.refresh(self.ezra)
+        await self.db.refresh(self.ade)
+        self.assertEqual((self.ezra.password, self.ade.password), (fake_hash("old-password"), fake_hash("old-password")))
+
+    async def test_a_wrong_code_says_what_is_wrong(self):
+        await self.send_mine()
+        right = self.code_sent_to("ezra@clinic.com")
+        with self.assertRaises(email_codes.CodeRejected) as caught:
+            await password_reset.change_my_password(self.db, user_id=self.ezra.id,
+                                                    code=f"{(int(right) + 1) % 10**6:06d}", new_password="new-password")
+        self.assertEqual(str(caught.exception), email_codes.WRONG_CODE)  # signed in: nothing to keep private
+        await self.db.refresh(self.ezra)
+        self.assertEqual(self.ezra.password, fake_hash("old-password"))
+
+    async def test_asking_again_at_once_says_how_long_to_wait(self):
+        await self.send_mine()
+        with self.assertRaises(TooManyRequests) as caught:
+            await self.send_mine()
+        self.assertIn("Please wait", str(caught.exception))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_a_google_account_is_told_it_has_no_password_here(self):
+        google = await self.user("Kemi Ade", email="kemi@gmail.com", auth_provider="google")
+        with self.assertRaises(InvalidRequest) as caught:
+            await self.send_mine(google)
+        self.assertEqual(str(caught.exception), password_reset.GOOGLE_ACCOUNT)
+        self.assertEqual(self.sent, [])
+
+    def test_the_page_cannot_name_an_email(self):
+        from app.schemas.api import my_password_change_request
+        self.assertEqual(set(my_password_change_request.model_fields), {"code", "new_password"})
+        typed = my_password_change_request(code="123 456", new_password="new-password", email="ade@other.com")
+        self.assertFalse(hasattr(typed, "email"))  # an email sent anyway is dropped, never read
+
+    def test_an_email_is_shown_masked(self):
+        from app.domain.masked_email import masked_email
+        self.assertEqual([masked_email(email) for email in ("ezra@clinic.com", "abc@x.com", "a@x.com", "", None, "nope")],
+                         ["e•••••ra@clinic.com", "a•••••@x.com", "a•••••@x.com", "", "", "•••••"])
+
+
 class TeamEmailTests(AccountEmailTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()

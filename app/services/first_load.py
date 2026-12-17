@@ -405,6 +405,8 @@ async def replay_row(db, clinic_id: UUID, event: dict, *, read_at: datetime | No
     load.appointments = (load.appointments or 0) + 1
     if not belongs_to(clinic, change) or not await worth_queueing(db, clinic, change):
         await db.commit()
+        quarantine.handled(replay, "a row of another clinic" if not belongs_to(clinic, change)
+                           else "nothing in it for the CRM")
         return
     logs = AppointmentSyncLogService(db)
     inbound, sync_input = await practice_entry(db, clinic, event=event, change=change, first_load_read_at=load.read_at,

@@ -105,6 +105,25 @@ class FakeRedis:
         self._check()
         self.values.pop(key, None)
 
+    def pipeline(self, transaction=False):
+        return FakePipeline(self)
+
+
+class FakePipeline:
+    """Commands sent together: one round trip (one call), each answered on its own."""
+
+    def __init__(self, redis):
+        self.redis, self.keys = redis, []
+
+    def incr(self, key):
+        self.keys.append(key)
+
+    async def execute(self, raise_on_error=True):
+        self.redis._check()
+        for key in self.keys:
+            self.redis.values[key] = str(int(self.redis.values.get(key, "0")) + 1)
+        return [int(self.redis.values[key]) for key in self.keys]
+
 
 class Builds:
     """A build function that counts its runs; `gate` holds a run until the test opens it."""

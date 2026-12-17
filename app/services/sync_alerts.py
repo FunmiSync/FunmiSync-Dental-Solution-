@@ -45,12 +45,36 @@ async def raise_alert(db, clinic: RegisteredClinics, *, audience: str, code: str
     Only a new clinic alert notifies the team and queues its managers' emails, in the same
     commit that saves it; the email job is rung after. If nobody manages the clinic then, a
     later sighting queues the emails for whoever does by that time."""
+    alert, created, emails_queued = await _note(db, clinic, audience=audience, code=code, message=message,
+                                                subject=subject)
+    await db.commit()
+    await _announce(clinic, alert, audience=audience, code=code, message=message, created=created,
+                    emails_queued=emails_queued)
+    return alert
+
+
+async def note_internal(db, clinic: RegisteredClinics, *, code: str, message: str, subject: str = ""):
+    """An alert for our team, opened (or seen again) in the caller's transaction, uncommitted: it is
+    saved in the commit that saves what it reports, or neither is (review, 2026-12-16: a mark saved
+    before its alert was raised, the alert then failing, was never raised again). Returns what to
+    call once the caller has committed: the error logged and the clinic lists refreshed."""
+    alert, created, _ = await _note(db, clinic, audience=INTERNAL, code=code, message=message, subject=subject)
+
+    async def announce() -> None:
+        await _announce(clinic, alert, audience=INTERNAL, code=code, message=message, created=created,
+                        emails_queued=False)
+    return announce
+
+
+async def _note(db, clinic: RegisteredClinics, *, audience: str, code: str, message: str,
+                subject: str) -> tuple[SyncAlert, bool, bool]:
+    """The alert opened, or the one open seen again, uncommitted: (it, whether new, whether
+    emails were queued)."""
     alert = await _open_alert(db, clinic.id, code, subject)
-    created = alert is None
-    emails_queued = False
-    if created:
+    if alert is None:
         alert = SyncAlert(id=uuid4(), clinic_id=clinic.id, audience=audience, code=code, subject_key=subject,
                           message=message)
+        emails_queued = False
         try:
             # A savepoint: should another worker have opened this alert since the look above (the
             # partial unique index allows one open alert per problem), only this insert is undone.
@@ -64,22 +88,24 @@ async def raise_alert(db, clinic: RegisteredClinics, *, audience: str, code: str
                     await _notify_team(db, clinic, alert)
                     emails_queued = await _queue_emails(db, clinic, alert)
         except IntegrityError:
-            alert, created = await _open_alert(db, clinic.id, code, subject), False
+            alert = await _open_alert(db, clinic.id, code, subject)
         else:
-            await db.commit()
-    if not created:
-        alert.last_seen_at = _now()
-        alert.message = message
-        emails_queued = await _queue_emails_if_none(db, clinic, alert)
-        await db.commit()
-    elif audience == INTERNAL:
+            return alert, True, emails_queued
+    alert.last_seen_at = _now()
+    alert.message = message
+    return alert, False, await _queue_emails_if_none(db, clinic, alert)
+
+
+async def _announce(clinic: RegisteredClinics, alert: SyncAlert, *, audience: str, code: str, message: str,
+                    created: bool, emails_queued: bool) -> None:
+    """After the commit that saved the alert."""
+    if created and audience == INTERNAL:
         logger.error("CRM events need our team", extra={"clinic_id": str(clinic.id), "code": code,
                                                         "alert_id": str(alert.id), "detail": message})
     if created:
         await _changed(clinic)
     if audience == CLINIC and emails_queued:
         await line_queue.ring_alert_emails()
-    return alert
 
 
 async def resolve_alert(db, clinic: RegisteredClinics, alert: SyncAlert) -> None:

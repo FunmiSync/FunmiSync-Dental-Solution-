@@ -259,30 +259,51 @@ class AuthTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 401)
 
 
+class SentTogether:
+    """The cache's Redis, taking commands sent together (a pipeline): `trips` counts round trips."""
+
+    def __init__(self, *, down=False):
+        self.counters, self.trips, self.down = {}, 0, down
+
+    def pipeline(self, transaction=False):
+        keys, server = [], self
+
+        async def execute(raise_on_error=True):
+            server.trips += 1
+            if server.down:
+                raise RedisConnectionError("offline")
+            for key in keys:
+                server.counters[key] = server.counters.get(key, 0) + 1
+            return [server.counters[key] for key in keys]
+        return SimpleNamespace(incr=keys.append, execute=execute)
+
+
 class CacheAndPagingTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalidating_a_clinic_moves_on_its_own_and_its_dsos_versions_only(self):
         # Every page, history range and cursor of a scope carries its version, so one
         # counter per scope retires them all (tests/test_page_queries.py has the details).
         cid, did = uuid4(), uuid4()
-        counters = {}
-        async def incr(key):
-            counters[key] = counters.get(key, 0) + 1
-        with patch("app.infrastructure.cache.versioned.cache_redis", SimpleNamespace(incr=incr)):
+        redis = SentTogether()
+        with patch("app.infrastructure.cache.versioned.cache_redis", redis):
             await sync_log_cache.invalidate_hot_sync_log_cache(dso_id=did, clinic_id=cid)
-        self.assertEqual(counters, {f"cache_version:sync_logs:clinic:{cid}": 1, f"cache_version:sync_logs:dso:{did}": 1})
+        self.assertEqual(redis.counters, {f"cache_version:sync_logs:clinic:{cid}": 1,
+                                          f"cache_version:sync_logs:dso:{did}": 1})
+        self.assertEqual(redis.trips, 1)  # both in one round trip
 
     async def test_cache_outage_is_optional(self):
         fake = MagicMock()
         fake.get = AsyncMock(side_effect=RedisConnectionError("offline"))
         fake.delete = AsyncMock(side_effect=RedisConnectionError("offline"))
-        fake.incr = AsyncMock(side_effect=RedisConnectionError("offline"))
         with patch("caches.operatory_cache.cache_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
             self.assertIsNone(await operatory_cache.get_operatory_day_appointments_cached(clinic_id=uuid4(), operatory=1,
                               date_start="2026-10-17", date_end="2026-10-17"))
-        # Billing pages are versioned (Codex review #5): invalidating bumps each scope on its own.
-        with patch("app.infrastructure.cache.versioned.cache_redis", fake), self.assertLogs("app.infrastructure.cache.resilience", level="WARNING"):
+        # Billing pages are versioned (Codex review #5). Their scopes are dropped together: a server
+        # that does not answer is waited for once, not once for each (review, 2026-12-17).
+        down = SentTogether(down=True)
+        with patch("app.infrastructure.cache.versioned.cache_redis", down), \
+                self.assertLogs("app.infrastructure.cache.versioned", level="WARNING"):
             await toroforge_billing_cache.invalidate_billing_scope(clinic_id=uuid4(), dso_id=uuid4())
-        self.assertEqual(fake.incr.await_count, 2)
+        self.assertEqual(down.trips, 1)
 
     async def test_clinic_cursor_is_an_or_condition(self):
         db = fake_async_session()
@@ -451,7 +472,30 @@ class ApiBehaviorTests(unittest.TestCase):
         installed = additions["installed_dental_systems"]  # reviewed 2026-12-16: systems installed on the clinic's server
         expected["paths"].update(installed["openapi_paths"])
         expected["components"]["schemas"].update(installed["openapi_schemas"])
+        mine = additions["my_password"]  # reviewed 2026-12-16: the signed-in account changes its own password
+        expected["paths"].update(mine["openapi_paths"])
+        expected["components"]["schemas"].update(mine["openapi_schemas"])
+        unconfirmed = additions["unconfirmed_writes"]  # reviewed 2026-12-16: the bell's booking_unconfirmed kind
+        assert not unconfirmed["openapi_paths"]
+        expected["components"]["schemas"].update(unconfirmed["openapi_schemas"])
+        asked = additions["top_up_cancel_unconfirmed"]  # reviewed 2026-12-17: a cancel ToroForge could not confirm
+        assert not asked["openapi_paths"]
+        expected["components"]["schemas"].update(asked["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
+
+    def test_my_password_routes_take_the_signed_in_account_never_an_email(self):
+        # Owner, 2026-12-16: the Security page sent a code to any email typed in it.
+        from app.services.auth import password_reset
+        sent = {"message": "We sent a 6-digit code to e•••••ra@clinic.com.", "sent_to": "e•••••ra@clinic.com"}
+        with patch.object(password_reset, "send_my_code", AsyncMock(return_value=sent)) as send, \
+                patch.object(password_reset, "change_my_password", AsyncMock(return_value={"message": "Changed"})) as change:
+            answer = self.client.post("/me/password/code", json={"email": "someone@else.com"})
+            self.assertEqual((answer.status_code, answer.json()), (202, sent))
+            send.assert_awaited_once_with(self.db, user_id=self.user.id)
+            answer = self.client.post("/me/password", json={"code": "123 456", "new_password": "new-password",
+                                                             "email": "someone@else.com"})
+            self.assertEqual(answer.status_code, 200)
+            change.assert_awaited_once_with(self.db, user_id=self.user.id, code="123456", new_password="new-password")
 
     def test_disabled_webhook_does_not_enqueue(self):
         row = clinic(is_disabled=True, crm_type="ghl")

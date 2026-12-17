@@ -26,6 +26,9 @@ def _app_client(url: str) -> AsyncRedis:
 
 ops_redis = _app_client(settings.redis_url)
 cache_redis = _app_client(settings.redis_cache_url) if settings.redis_cache_url.strip() else ops_redis
+# The cache has a server of its own: what it could not be told while it was out of reach is then
+# noted on the ops server, and told once it answers again (owed_invalidations).
+cache_has_its_own_server = cache_redis is not ops_redis
 
 
 async def disconnect_app_redis() -> None:

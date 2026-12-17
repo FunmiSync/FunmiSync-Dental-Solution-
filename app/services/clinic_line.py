@@ -52,7 +52,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import exists, func, or_, select, tuple_
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import aliased
 
@@ -189,22 +189,38 @@ async def ready_event(db, clinic: RegisteredClinics, at: datetime) -> InboundEve
     Changes to one appointment still go in the order they came (behind_an_earlier_one)."""
     if clinic.is_disabled or opendental_paused_until(clinic, at) or waiting_for_new_keys(clinic):
         return None
+    return await db.scalar(
+        select(InboundEvent).where(InboundEvent.clinic_id == clinic.id, _ready(at))
+        # The clinic's live changes first, then its first load's appointments (first_load).
+        .order_by(InboundEvent.first_load, InboundEvent.received_at, InboundEvent.id).limit(1)
+        .execution_options(populate_existing=True)
+    )
+
+
+def _ready(at: datetime):
+    """What makes an event ready at `at`, its clinic apart: waiting, its next try due, and not
+    behind an earlier change to the same appointment. One rule for the worker that takes the event
+    (ready_event) and the sweep that wakes its clinic (wake_waiting_clinics): with two, the sweep
+    woke a clinic for an event its worker would not take, on every run (review, 2026-12-17)."""
     earlier = aliased(InboundEvent)
     behind_an_earlier_one = exists().where(
         earlier.clinic_id == InboundEvent.clinic_id,
         earlier.event_id == InboundEvent.event_id,  # the same CRM appointment
         earlier.processing_status.in_(HOLDS_LATER_CHANGES),
-        tuple_(earlier.received_at, earlier.id) < tuple_(InboundEvent.received_at, InboundEvent.id),
+        _before_in_line(earlier, InboundEvent),
     )
-    return await db.scalar(
-        select(InboundEvent)
-        .where(InboundEvent.clinic_id == clinic.id, InboundEvent.processing_status.in_(WAITING),
-               or_(InboundEvent.next_attempt_at.is_(None), InboundEvent.next_attempt_at <= at),
-               ~behind_an_earlier_one)
-        # The clinic's live changes first, then its first load's appointments (first_load).
-        .order_by(InboundEvent.first_load, InboundEvent.received_at, InboundEvent.id).limit(1)
-        .execution_options(populate_existing=True)
-    )
+    return and_(InboundEvent.processing_status.in_(WAITING),
+                or_(InboundEvent.next_attempt_at.is_(None), InboundEvent.next_attempt_at <= at),
+                ~behind_an_earlier_one)
+
+
+def _before_in_line(event, than):
+    """The line's order of two changes: by when they came, and two that came at one moment (a
+    first load's appointments, rows replayed together) by id. The one order everywhere: which goes
+    first, which waits behind which, and which a later one replaces (_after_success). `than`: an
+    event, or the events of a query."""
+    return or_(event.received_at < than.received_at,
+               and_(event.received_at == than.received_at, event.id < than.id))
 
 
 async def _soonest_ready(db, clinic: RegisteredClinics, at: datetime) -> datetime | None:
@@ -258,13 +274,15 @@ async def wake_waiting_clinics(db) -> list[UUID]:
     """Ring every clinic with work that is due now: the safety net for a lost job.
 
     Skipped: disabled clinics (their events wait until the clinic is enabled again), paused
-    lines, and events whose next try is still to come. Their own delayed job rings them on
-    time, and if that job was lost this sweep picks them up as soon as they are due."""
+    lines, events whose next try is still to come, and events waiting behind an earlier change to
+    the same appointment (the earlier one's own job, or this sweep once it is due, moves both).
+    Their own delayed job rings them on time, and if that job was lost this sweep picks them up as
+    soon as they are due."""
     at = _now()
     clinic_ids = list((await db.scalars(
         select(InboundEvent.clinic_id).join(RegisteredClinics, RegisteredClinics.id == InboundEvent.clinic_id)
-        .where(InboundEvent.processing_status.in_(WAITING), RegisteredClinics.is_disabled.is_(False),
-               or_(InboundEvent.next_attempt_at.is_(None), InboundEvent.next_attempt_at <= at),
+        # An event its worker would take (ready_event): the same rule, so none is woken for nothing.
+        .where(_ready(at), RegisteredClinics.is_disabled.is_(False),
                or_(RegisteredClinics.sync_paused_until.is_(None), RegisteredClinics.sync_paused_until <= at),
                # Every key check failed: it waits for new keys, not for the cron.
                or_(RegisteredClinics.od_health_status.is_(None), RegisteredClinics.od_health_status != KEYS_REJECTED,
@@ -519,7 +537,7 @@ async def _expect_write(db, logs: AppointmentSyncLogService, clinic: RegisteredC
     try:
         await practice_writes.expect(db, clinic, sync_log, action=booking.action, apt_num=booking.apt_num,
                                      chair=booking.chair, start=booking.start, end=booking.end, status=status,
-                                     sent_from=sent_from, logs=logs)
+                                     sent_from=sent_from, logs=logs, before=booking.before)
     except Exception:
         await db.rollback()
         logger.exception("Could not note a write the dental system makes later",
@@ -567,7 +585,9 @@ async def _apply_practice_event(db, logs: AppointmentSyncLogService, clinic: Reg
     was retried, or resent from the dead queue), or one that waited, may be out of date by then,
     and the later change that set it right may never have joined the line (it looked like nothing
     to do, or arrived while the clinic was switched off): it goes by the appointment as the system
-    shows it now."""
+    shows it now. So does a cancel of a booking FumiSync had cancelled itself and someone made
+    active again: FumiSync's own cancel, its message come late, reads the same as a new one
+    (practice_writes.cancel_to_read_first; review, 2026-12-17)."""
     reader = practice_events_for(practice_provider(clinic))
     if reader is None:
         raise ValueError(f"No webhook reader for the dental system {practice_provider(clinic)!r}")
@@ -579,11 +599,20 @@ async def _apply_practice_event(db, logs: AppointmentSyncLogService, clinic: Reg
         # The CRM's key, not the dental system's: the clinic's line is not paused for it.
         raise ClinicProblem(CRM_CREDENTIALS, f"The clinic's {crm} key cannot be read, so {practice.name}'s changes "
                             f"cannot reach {crm}. Update it on the clinic's settings page.", subject="clinic") from exc
-    if not first_try:
+    if not first_try or await practice_writes.cancel_to_read_first(db, clinic, change):
         change = reader.as_change(change, await call_practice(
             practice, clinic, practice.appointment(change.appointment_id), operation="read_appointment"))
     log_ctx = {"clinic_id": str(clinic.id), "apt_num": change.appointment_id}
     logger.info("Dental-system event started", extra=log_ctx)
+    if await practice_writes.cancelled_to_book_again(db, clinic, change):
+        # FumiSync's own cancel, to book again a booking the system did not write (review,
+        # 2026-12-16): the CRM's visit is still on. As it joined the line, or as the system shows
+        # it when the change's turn came.
+        reason = (f"{practice.name} shows this appointment cancelled by FumiSync itself, to book it again once "
+                  f"{practice.name} had not written it: nothing changed for {crm}.")
+        _finish(event, "superseded")
+        await _save(db, sync_log, lambda log: logs.mark_superseded(log, reason=reason))
+        return "superseded"
     # The first load runs no CRM automations (owner, 2026-12-08), and looks for a booking the
     # CRM already has before making one.
     result = await CrmAppointmentService(db, clinic, practice, account, crm_name=crm, notify=not event.first_load,
@@ -706,11 +735,13 @@ async def _after_success(db, clinic: RegisteredClinics, event: InboundEvent) -> 
         await sync_alerts.resolve_codes(db, clinic, PRACTICE_ANSWERED)
     await sync_alerts.resolve_if_nothing_waits(db, clinic, event.alert_id)
     # Earlier changes to this appointment still retrying, or in the dead queue, are now out of date.
+    # Earlier by the line's own order: one that came at the same moment and goes after this one
+    # is the newer change, and stays (review, 2026-12-17: it was closed as replaced, and lost).
     logs = AppointmentSyncLogService(db)
     older = (await db.scalars(select(InboundEvent).where(
         InboundEvent.clinic_id == clinic.id, InboundEvent.event_id == event.event_id,
         InboundEvent.processing_status.in_(("retrying", "needs_attention", DEAD)),
-        InboundEvent.received_at <= event.received_at, InboundEvent.id != event.id))).all()
+        _before_in_line(InboundEvent, event)))).all()
     for stale in older:
         sync_log = await _sync_log_for(db, stale)
         _finish(stale, "superseded", "Replaced by a newer change to this appointment")

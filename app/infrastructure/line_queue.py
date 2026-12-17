@@ -1,7 +1,7 @@
 """The doorbell for clinic lines: queue a job that works through one clinic's CRM events.
 
 This is the only module that queues the line's jobs, the two email jobs (clinic alerts; account
-and team emails), the jobs that stop a switched-off clinic's dental system sending its changes and
+and team emails), the two stuck-action jobs (dental systems and CRMs; wallets), the jobs that stop a switched-off clinic's dental system sending its changes and
 start it again once the clinic is switched back on, and the job that starts a new clinic (its keys
 tested, then its first load). The job is named by its dotted
 path, so code that rings the bell (the webhook, the line service) never imports the
@@ -26,9 +26,18 @@ STOP_CHANGES_JOB = "app.infrastructure.workers.appointments.stop_practice_change
 STOP_CHANGES_TIMEOUT = 2 * 60  # a few calls to the dental system, each waiting its turn
 RESEND_CHANGES_JOB = "app.infrastructure.workers.appointments.resend_practice_changes_job"
 FIRST_LOAD_JOB = "app.infrastructure.workers.appointments.first_load_job"
-STUCK_ACTIONS_JOB = "app.infrastructure.workers.stuck_actions.stuck_actions_job"
-# Asking ToroForge and the dental systems about stuck actions: a few calls each, with timeouts.
-STUCK_ACTIONS_TIMEOUT = 10 * 60
+# Stuck actions, two jobs apart (workers.stuck_actions): the dental systems' and CRMs', and the
+# wallets' (ToroForge's). Each takes new questions for 3 minutes (stuck_actions.BUDGET); this is
+# that, and the last question's own timeouts.
+STUCK_OPERATIONS_JOB = "app.infrastructure.workers.stuck_actions.stuck_operations_job"
+WALLET_CHECKS_JOB = "app.infrastructure.workers.stuck_actions.wallet_checks_job"
+STUCK_TIMEOUT = 5 * 60
+# Bookings and changes an installed dental system said it did not write, sent again in a job of
+# their own (review, 2026-12-16), so a slow dental system never holds the recovery sweep. It
+# starts writes for 2 minutes (practice_writes.RESEND_BUDGET); this is that, and the last write's
+# own wait.
+RESEND_WRITES_JOB = "app.infrastructure.workers.appointments.resend_writes_job"
+RESEND_WRITES_TIMEOUT = 5 * 60
 EMAIL_TIMEOUT = 10 * 60  # a batch of emails, each up to 15 seconds on a slow email server
 JOB_RETRY = {"max": 3, "interval": [30, 60, 120]}  # only used when a worker dies mid-job
 # RQ stops a job after 3 minutes by default; a full turn (many events, a few calls to the
@@ -124,14 +133,32 @@ async def ring_first_load(clinic_id: UUID) -> None:
         logger.exception("Could not queue the clinic's first-load job", extra={"clinic_id": str(clinic_id)})
 
 
-async def ring_stuck_actions() -> None:
-    """Queue the job that settles stuck actions from their providers (the recovery sweep rings it).
-    Best effort: the next sweep rings it again."""
+async def ring_stuck_operations() -> None:
+    """Queue the job that settles the dental systems' and CRMs' stuck actions from them (the
+    recovery sweep rings it). Best effort: the next sweep rings it again."""
+    await _ring_stuck(STUCK_OPERATIONS_JOB, "Could not queue the stuck operations job")
+
+
+async def ring_wallet_checks() -> None:
+    """Queue the job that settles the wallets' stuck actions from ToroForge: funding starts and
+    top-ups nobody finished paying (the recovery sweep rings it). Best effort: the next sweep rings
+    it again."""
+    await _ring_stuck(WALLET_CHECKS_JOB, "Could not queue the wallet checks job")
+
+
+async def ring_resend_writes() -> None:
+    """Queue the job that sends again what the installed dental systems did not write (the
+    recovery sweep rings it while one is due). Best effort: the next sweep rings it again."""
+    await _ring_stuck(RESEND_WRITES_JOB, "Could not queue the job that sends unwritten changes again",
+                      timeout=RESEND_WRITES_TIMEOUT)
+
+
+async def _ring_stuck(job: str, trouble: str, *, timeout: int = STUCK_TIMEOUT) -> None:
     try:
-        await asyncio.to_thread(appointments_queue.enqueue, STUCK_ACTIONS_JOB, job_timeout=STUCK_ACTIONS_TIMEOUT,
+        await asyncio.to_thread(appointments_queue.enqueue, job, job_timeout=timeout,
                                 result_ttl=SWEEP_EVERY, failure_ttl=24 * 60 * 60)
     except Exception:
-        logger.exception("Could not queue the stuck actions job")
+        logger.exception(trouble)
 
 
 def queue_sweep() -> bool:

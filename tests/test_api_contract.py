@@ -108,6 +108,12 @@ class ApiContractTests(unittest.TestCase):
         installed = additions["installed_dental_systems"]  # reviewed 2026-12-16: systems installed on the clinic's server
         expected["routes"].extend(installed["contract_routes"])
         expected["schemas"].update(installed["contract_schemas"])
+        mine = additions["my_password"]  # reviewed 2026-12-16: the signed-in account changes its own password
+        expected["routes"].extend(mine["contract_routes"])
+        expected["schemas"].update(mine["contract_schemas"])
+        unconfirmed = additions["unconfirmed_writes"]  # reviewed 2026-12-16: the bell's booking_unconfirmed kind
+        assert not unconfirmed["contract_routes"]
+        expected["schemas"].update(unconfirmed["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

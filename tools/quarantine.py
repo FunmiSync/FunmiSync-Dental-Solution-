@@ -80,7 +80,7 @@ async def run_replay(args) -> int:
         failed = 0
         for row_id in ids:
             outcome = await quarantine.replay(db, row_id, whose, by=args.by, note=args.note or "")
-            failed += outcome in ("still unreadable", "failed", "not held") or outcome.startswith("not now")
+            failed += outcome in ("still unreadable", "failed", "not held", "expired") or outcome.startswith("not now")
             print(f"  {row_id}: {outcome}")
     return 1 if failed else 0
 

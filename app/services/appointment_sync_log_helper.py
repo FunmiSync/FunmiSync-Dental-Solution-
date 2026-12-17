@@ -85,6 +85,22 @@ class AppointmentSyncLogService:
         await self.publish_change(sync_log)
         return sync_log
 
+    async def mark_write_superseded(self, sync_log: AppointmentSyncLog, *, reason: str) -> AppointmentSyncLog:
+        """A change the dental system did not write, not sent again: a newer change of the appointment
+        stands (practice_writes). Pending no more, and done, as mark_superseded; not through it,
+        which keeps the success recorded when it was accepted, and so the Pending."""
+        sync_log.sync_status = SyncStatus.PROCESSED
+        sync_log.write_state = None
+        sync_log.operation = "superseded"
+        sync_log.reason = reason
+        sync_log.failure_source = SyncFailureSource.NONE
+        sync_log.counts_toward_usage = False
+        sync_log.is_billable = False
+        sync_log.completed_at = datetime.now(timezone.utc)
+        await self.db.commit()
+        await self.publish_change(sync_log)
+        return sync_log
+
     async def publish_change(self, sync_log: AppointmentSyncLog) -> None:
         clinic_id = sync_log.clinic_id
         if clinic_id is None:

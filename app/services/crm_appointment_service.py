@@ -475,7 +475,15 @@ async def worth_queueing(db, clinic: RegisteredClinics, change: PracticeChange) 
     older one and the newest wins; a dead one is closed as superseded once it goes through.
 
     The change as this clinic sees it (seen_by): the webhook turns a move to another clinic into
-    the appointment leaving this one before asking."""
+    the appointment leaving this one before asking.
+
+    FumiSync's own cancel of a booking the dental system did not write, made to book it again
+    (practice_writes.cancelled_to_book_again), never joins: the CRM's visit is still on (review,
+    2026-12-16: it cancelled the patient's visit in the CRM). Only one the system confirmed: a
+    cancel FumiSync asked for and never heard back about joins as any other (review, 2026-12-17)."""
+    from app.services import practice_writes  # it reaches this module through the clinic line
+    if await practice_writes.cancelled_to_book_again(db, clinic, change):
+        return False
     if await _older_change_open(db, clinic, change.appointment_id):
         return True
     row = await linked_row(db, clinic, change.appointment_id)

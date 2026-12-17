@@ -431,7 +431,8 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000024"])
+        self.assertEqual(script.get_heads(),["f4a100000025"])
+        self.assertEqual(script.get_revision("f4a100000025").down_revision,"f4a100000024")
         self.assertEqual(script.get_revision("f4a100000024").down_revision,"f4a100000023")
         self.assertEqual(script.get_revision("f4a100000023").down_revision,"f4a100000022")
         self.assertEqual(script.get_revision("f4a100000022").down_revision,"f4a100000021")
@@ -792,12 +793,15 @@ class MigrationPreparationTests(unittest.TestCase):
         uniques=lambda t:{tuple(col.name for col in c.columns) for c in t.constraints if isinstance(c,sa.UniqueConstraint)}
         created={call.args[0]:sa.Table(call.args[0],sa.MetaData(),*call.args[1:]) for call in fake.create_table.call_args_list}
         self.assertEqual(set(created),{"practice_installs","practice_writes"})
-        later={"answered_at"}  # practice_writes.answered_at: added by f4a100000023
+        later={"answered_at","older_unanswered","turn_at","doubt_until"}  # added by f4a100000023 and f4a100000025
         for model in (PracticeInstall.__table__,PracticeWrite.__table__):
             table=created[model.name]
             self.assertEqual({c.name:described(c) for c in table.columns},
                              {c.name:described(c) for c in model.columns if c.name not in later})
-            self.assertEqual(checks(table),checks(model))
+            expected=checks(model)
+            if model.name=="practice_writes":  # f4a100000025 adds 'check' (its own test checks it)
+                expected["ck_practice_write_state"]="state IN ('pending', 'resend', 'written', 'failed')"
+            self.assertEqual(checks(table),expected)
             self.assertEqual(uniques(table),uniques(model))
         self.assertEqual(uniques(created["practice_installs"]),{("clinic_id",),("subdomain","location_id")})  # one install per clinic, one clinic per location
         indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False)) for c in fake.create_index.call_args_list}
@@ -883,6 +887,51 @@ class MigrationPreparationTests(unittest.TestCase):
         with patch.object(module,"op",MagicMock()) as down:module.downgrade()
         self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["quarantined_rows"])
         self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},{i.name for i in model.indexes})
+    def test_write_turns_migration_adds_what_the_model_declares(self):
+        # f4a100000025: older writes whose word may still come (and until when, once sent again), a
+        # write's last turn at being sent again, and when a stuck action or a top-up is asked about
+        # again (review, 2026-12-16). Three columns on practice_writes, two on external_operations,
+        # two on payment_transactions; nothing else changes.
+        import importlib.util
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ExternalOperation, PaymentTransaction, PracticeWrite
+        spec=importlib.util.spec_from_file_location("write_turns","alembic/versions/f4a100000025_practice_write_turns.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        self.assertEqual((module.revision,module.down_revision),("f4a100000025","f4a100000024"))
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect();model=PracticeWrite.__table__;stuck=ExternalOperation.__table__
+        payments=PaymentTransaction.__table__
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    bool(column.foreign_keys))
+        added={(c.args[0],c.args[1].name):described(c.args[1]) for c in fake.add_column.call_args_list}
+        self.assertEqual(added,{("practice_writes","older_unanswered"):described(model.c.older_unanswered),
+                                ("practice_writes","turn_at"):described(model.c.turn_at),
+                                ("practice_writes","doubt_until"):described(model.c.doubt_until),
+                                ("external_operations","checked_at"):described(stuck.c.checked_at),
+                                ("external_operations","next_check_at"):described(stuck.c.next_check_at),
+                                ("payment_transactions","checked_at"):described(payments.c.checked_at),
+                                ("payment_transactions","next_check_at"):described(payments.c.next_check_at)})
+        self.assertEqual(described(model.c.older_unanswered),("INTEGER",False,"0",False))  # saved writes: 0
+        import sqlalchemy as sa
+        [state]=[c for c in model.constraints if isinstance(c,sa.CheckConstraint) and c.name=="ck_practice_write_state"]
+        fake.drop_constraint.assert_called_once_with("ck_practice_write_state","practice_writes",type_="check")
+        fake.create_check_constraint.assert_called_once_with("ck_practice_write_state","practice_writes",
+                                                             str(state.sqltext))
+        self.assertIn("'check'",str(state.sqltext))
+        self.assertIn("'review'",str(state.sqltext))
+        self.assertFalse(fake.create_table.called or fake.create_index.called or fake.alter_column.called)
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual(down.execute.call_args.args,("UPDATE practice_writes SET state = 'pending' WHERE state IN ('check', 'review')",))
+        down.create_check_constraint.assert_called_once_with("ck_practice_write_state","practice_writes",
+                                                             "state IN ('pending', 'resend', 'written', 'failed')")
+        self.assertEqual([c.args for c in down.drop_column.call_args_list],
+                         [("payment_transactions","next_check_at"),("payment_transactions","checked_at"),
+                          ("practice_writes","doubt_until"),
+                          ("external_operations","next_check_at"),("external_operations","checked_at"),
+                          ("practice_writes","turn_at"),("practice_writes","older_unanswered")])
     def test_agreements_migration_adds_what_the_model_declares(self):
         # f4a100000021: who accepted which version of FumiSync's agreements (owner, 2026-12-15).
         import importlib.util
@@ -993,7 +1042,8 @@ class MigrationPreparationTests(unittest.TestCase):
         args=fake.create_table.call_args.args
         table=sa.Table(args[0],sa.MetaData(),*args[1:])
         expected=ExternalOperation.__table__
-        self.assertEqual(set(table.columns.keys()),set(expected.columns.keys()))
+        later={"checked_at","next_check_at"}  # added by f4a100000025 (its own test checks them)
+        self.assertEqual(set(table.columns.keys()),set(expected.columns.keys())-later)
         for column in table.columns:
             self.assertEqual(column.nullable,expected.c[column.name].nullable,column.name)
             self.assertEqual(type(column.type),type(expected.c[column.name].type),column.name)
