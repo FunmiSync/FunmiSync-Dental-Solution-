@@ -14307,5 +14307,4135 @@
         "description": "What came of cancelling a top-up from ToroForge's checkout page (owner, 2026-12-10).\n\noutcome \"cancelled\": closed, no money taken (now, or before: cancelled, expired or failed).\n\"added\": ToroForge already had the payment, so it went into the wallet instead. \"pending\":\nnot cancelled. Either ToroForge may have it (paid but not yet in the wallet, or a record\nFumiSync must check), or ToroForge could not be reached to say whether it was paid (review,\n2026-12-17: never \"cancelled, no money was taken\" without its answer); `message` says which.\nFumiSync keeps checking it: added if the money came, closed with no money taken if not."
       }
     }
+  },
+  "eligibility_settings": {
+    "reviewed": "2026-12-17: Settings > Eligibility (eligibility steps 4 and 6; the owner's approved settings design of 2026-12-15). New routes only, under /clinics/{clinic_id}/settings/eligibility; no existing route changes. GET (the clinic's whole team) answers eligibility_settings_out: whether eligibility is on, how checks run (automatic, check_hour of 6, 7 or 8), who hears about a visit to fix (bell, morning_email), whether the day of a covered check is written to the patient's plan in the dental system (write_back, and write_back_available: FumiSync can write to this clinic's system), the NPI with what the national registry showed for it, and the admin's permission (who, when, which NPI, which terms version). GET /npi/{npi} reads the national NPI registry for a number someone typed (npi_lookup_out: found, active, name, kind, speciality, address, and whether the clinic already allowed it). POST /switch-on {npi, automatic, terms_version} and PUT /npi {npi, terms_version} are for the clinic's admin only (403 otherwise): 400 for a number that is no NPI, that the registry does not hold or holds as deactivated; 409 when permission is needed and terms_version is missing or out of date; 500 with plain words when the registry cannot be reached. POST /switch-off (admin only) keeps the NPI, the choices and the permission. PATCH {automatic, check_hour, bell, morning_email, write_back} is for admins and managers, each field optional; write_back true is refused (409) for a dental system FumiSync cannot write to. GET /insurers lists the insurers met in the clinic's dental system and which of the clearinghouse's each is (clinic_insurers_out); GET /insurers/search?query= searches the clearinghouse's dental insurers (insurer_choices_out); PUT /insurers/{insurer_id} {payer_ref, payer_id} records a person's choice and answers insurer_chosen_out with visits_checked, the coming visits now being checked because of it. notification_out.kind gains eligibility_to_fix: one bell notice per visit whose insurance needs fixing, naming no patient, taken out by FumiSync once the visit no longer needs it.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/settings/eligibility",
+        "options": {
+          "response_model": "eligibility_settings_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PATCH",
+        "path": "/clinics/{clinic_id}/settings/eligibility",
+        "options": {
+          "response_model": "eligibility_settings_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "eligibility_settings_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/settings/eligibility/insurers",
+        "options": {
+          "response_model": "clinic_insurers_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/settings/eligibility/insurers/search",
+        "options": {
+          "response_model": "insurer_choices_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "query",
+            "type": "str",
+            "default": "Query(max_length=100)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/eligibility/insurers/{insurer_id}",
+        "options": {
+          "response_model": "insurer_chosen_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "insurer_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "insurer_choice_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "PUT",
+        "path": "/clinics/{clinic_id}/settings/eligibility/npi",
+        "options": {
+          "response_model": "eligibility_settings_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "eligibility_npi_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/settings/eligibility/npi/{npi}",
+        "options": {
+          "response_model": "npi_lookup_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "npi",
+            "type": "str"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/settings/eligibility/switch-off",
+        "options": {
+          "response_model": "eligibility_settings_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/settings/eligibility/switch-on",
+        "options": {
+          "response_model": "eligibility_settings_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "eligibility_switch_on_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "notification_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['sync_alert', 'clinic_switched_off', 'clinic_switched_on', 'transfer_update', 'wallet_topped_up', 'top_up_expired', 'dental_server_connected', 'booking_not_written', 'booking_unconfirmed', 'eligibility_to_fix']",
+            "required": false,
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "clinic_name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "problem": {
+            "type": "str",
+            "required": true
+          },
+          "message": {
+            "type": "str",
+            "required": true
+          },
+          "created_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "read_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          },
+          "resolved_at": {
+            "type": "Optional[datetime]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "npi_registered_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['organisation', 'individual']",
+            "required": true
+          },
+          "speciality": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "address": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_permission_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "given_by": {
+            "type": "str",
+            "required": true
+          },
+          "role": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "given_at": {
+            "type": "datetime",
+            "required": true
+          },
+          "npi": {
+            "type": "str",
+            "required": true
+          },
+          "npi_name": {
+            "type": "str",
+            "required": true
+          },
+          "terms_version": {
+            "type": "str",
+            "required": true
+          }
+        }
+      },
+      "eligibility_settings_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "available": {
+            "type": "bool",
+            "required": true
+          },
+          "enabled": {
+            "type": "bool",
+            "required": true
+          },
+          "can_switch": {
+            "type": "bool",
+            "required": true
+          },
+          "can_edit": {
+            "type": "bool",
+            "required": true
+          },
+          "dental_system": {
+            "type": "str",
+            "required": true
+          },
+          "terms_version": {
+            "type": "str",
+            "required": true
+          },
+          "automatic": {
+            "type": "bool",
+            "required": true
+          },
+          "check_hour": {
+            "type": "int",
+            "required": true
+          },
+          "check_hours": {
+            "type": "List[int]",
+            "required": true
+          },
+          "bell": {
+            "type": "bool",
+            "required": true
+          },
+          "morning_email": {
+            "type": "bool",
+            "required": true
+          },
+          "write_back": {
+            "type": "bool",
+            "required": true
+          },
+          "write_back_available": {
+            "type": "bool",
+            "required": true
+          },
+          "npi": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "registered": {
+            "type": "Optional[npi_registered_out]",
+            "required": false,
+            "default": null
+          },
+          "permission": {
+            "type": "Optional[eligibility_permission_out]",
+            "required": false,
+            "default": null
+          },
+          "insurers_to_choose": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "npi_lookup_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "npi": {
+            "type": "str",
+            "required": true
+          },
+          "found": {
+            "type": "bool",
+            "required": true
+          },
+          "active": {
+            "type": "bool",
+            "required": true
+          },
+          "name": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "kind": {
+            "type": "Optional[Literal['organisation', 'individual']]",
+            "required": false,
+            "default": null
+          },
+          "speciality": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "address": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "permission_on_record": {
+            "type": "bool",
+            "required": true
+          }
+        }
+      },
+      "eligibility_switch_on_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "npi": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=1, max_length=20)"
+          },
+          "automatic": {
+            "type": "bool",
+            "required": false,
+            "default": true
+          },
+          "terms_version": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": "Field(default=None, max_length=20)"
+          }
+        }
+      },
+      "eligibility_npi_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "npi": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=1, max_length=20)"
+          },
+          "terms_version": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": "Field(default=None, max_length=20)"
+          }
+        }
+      },
+      "eligibility_settings_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "automatic": {
+            "type": "Optional[bool]",
+            "required": false,
+            "default": null
+          },
+          "check_hour": {
+            "type": "Optional[Literal[6, 7, 8]]",
+            "required": false,
+            "default": null
+          },
+          "bell": {
+            "type": "Optional[bool]",
+            "required": false,
+            "default": null
+          },
+          "morning_email": {
+            "type": "Optional[bool]",
+            "required": false,
+            "default": null
+          },
+          "write_back": {
+            "type": "Optional[bool]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "insurer_choice_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "ref": {
+            "type": "str",
+            "required": true
+          },
+          "payer_id": {
+            "type": "str",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "checks": {
+            "type": "Literal['supported', 'needs_enrolment', 'not_supported']",
+            "required": true
+          }
+        }
+      },
+      "clinic_insurer_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "electronic_id": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "state": {
+            "type": "Literal['matched', 'to_choose', 'not_found']",
+            "required": true
+          },
+          "matched_by": {
+            "type": "Optional[Literal['id', 'name', 'person']]",
+            "required": false,
+            "default": null
+          },
+          "insurer": {
+            "type": "Optional[insurer_choice_out]",
+            "required": false,
+            "default": null
+          },
+          "offered": {
+            "type": "List[insurer_choice_out]",
+            "required": false,
+            "default": []
+          }
+        }
+      },
+      "clinic_insurers_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "items": {
+            "type": "List[clinic_insurer_out]",
+            "required": true
+          }
+        }
+      },
+      "insurer_choices_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "items": {
+            "type": "List[insurer_choice_out]",
+            "required": true
+          }
+        }
+      },
+      "insurer_choice_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "payer_ref": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=1, max_length=40)"
+          },
+          "payer_id": {
+            "type": "str",
+            "required": false,
+            "default": "Field(default='', max_length=40)"
+          }
+        }
+      },
+      "insurer_chosen_out": {
+        "bases": [
+          "clinic_insurer_out"
+        ],
+        "fields": {
+          "visits_checked": {
+            "type": "int",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/clinics/{clinic_id}/settings/eligibility": {
+        "get": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Get Eligibility Settings",
+          "operationId": "get_eligibility_settings_clinics__clinic_id__settings_eligibility_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_settings_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "patch": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Change Eligibility Settings",
+          "operationId": "change_eligibility_settings_clinics__clinic_id__settings_eligibility_patch",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/eligibility_settings_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_settings_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/npi/{npi}": {
+        "get": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Look Up Npi",
+          "operationId": "look_up_npi_clinics__clinic_id__settings_eligibility_npi__npi__get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "npi",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "title": "Npi"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/npi_lookup_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/switch-on": {
+        "post": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Switch Eligibility On",
+          "operationId": "switch_eligibility_on_clinics__clinic_id__settings_eligibility_switch_on_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/eligibility_switch_on_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_settings_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/npi": {
+        "put": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Change Eligibility Npi",
+          "operationId": "change_eligibility_npi_clinics__clinic_id__settings_eligibility_npi_put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/eligibility_npi_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_settings_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/switch-off": {
+        "post": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Switch Eligibility Off",
+          "operationId": "switch_eligibility_off_clinics__clinic_id__settings_eligibility_switch_off_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_settings_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/insurers": {
+        "get": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "List Clinic Insurers",
+          "operationId": "list_clinic_insurers_clinics__clinic_id__settings_eligibility_insurers_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/clinic_insurers_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/insurers/search": {
+        "get": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Search Insurers",
+          "operationId": "search_insurers_clinics__clinic_id__settings_eligibility_insurers_search_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "query",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "maxLength": 100,
+                "title": "Query"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/insurer_choices_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/settings/eligibility/insurers/{insurer_id}": {
+        "put": {
+          "tags": [
+            "Eligibility Settings"
+          ],
+          "summary": "Choose Insurer",
+          "operationId": "choose_insurer_clinics__clinic_id__settings_eligibility_insurers__insurer_id__put",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "insurer_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Insurer Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/insurer_choice_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/insurer_chosen_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "clinic_insurer_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "electronic_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Electronic Id"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "matched",
+              "to_choose",
+              "not_found"
+            ],
+            "title": "State"
+          },
+          "matched_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "id",
+                  "name",
+                  "person"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched By"
+          },
+          "insurer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/insurer_choice_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offered": {
+            "items": {
+              "$ref": "#/components/schemas/insurer_choice_out"
+            },
+            "type": "array",
+            "title": "Offered",
+            "default": []
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "state"
+        ],
+        "title": "clinic_insurer_out",
+        "description": "An insurer as the clinic's dental system has it (name, electronic_id), and which of the\nclearinghouse's it is. state to_choose or not_found: a person has to say; offered holds the\nnearest FumiSync found. matched_by person: someone chose it."
+      },
+      "clinic_insurers_out": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/clinic_insurer_out"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "clinic_insurers_out",
+        "description": "Those waiting for a choice first."
+      },
+      "eligibility_npi_in": {
+        "properties": {
+          "npi": {
+            "type": "string",
+            "maxLength": 20,
+            "minLength": 1,
+            "title": "Npi"
+          },
+          "terms_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terms Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "npi"
+        ],
+        "title": "eligibility_npi_in"
+      },
+      "eligibility_permission_out": {
+        "properties": {
+          "given_by": {
+            "type": "string",
+            "title": "Given By"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Role"
+          },
+          "given_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Given At"
+          },
+          "npi": {
+            "type": "string",
+            "title": "Npi"
+          },
+          "npi_name": {
+            "type": "string",
+            "title": "Npi Name"
+          },
+          "terms_version": {
+            "type": "string",
+            "title": "Terms Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "given_by",
+          "given_at",
+          "npi",
+          "npi_name",
+          "terms_version"
+        ],
+        "title": "eligibility_permission_out",
+        "description": "The admin's permission the clinic's checks run under: kept for good."
+      },
+      "eligibility_settings_in": {
+        "properties": {
+          "automatic": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Automatic"
+          },
+          "check_hour": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "enum": [
+                  6,
+                  7,
+                  8
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check Hour"
+          },
+          "bell": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bell"
+          },
+          "morning_email": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Morning Email"
+          },
+          "write_back": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Write Back"
+          }
+        },
+        "type": "object",
+        "title": "eligibility_settings_in",
+        "description": "Leave out what does not change."
+      },
+      "eligibility_settings_out": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "can_switch": {
+            "type": "boolean",
+            "title": "Can Switch"
+          },
+          "can_edit": {
+            "type": "boolean",
+            "title": "Can Edit"
+          },
+          "dental_system": {
+            "type": "string",
+            "title": "Dental System"
+          },
+          "terms_version": {
+            "type": "string",
+            "title": "Terms Version"
+          },
+          "automatic": {
+            "type": "boolean",
+            "title": "Automatic"
+          },
+          "check_hour": {
+            "type": "integer",
+            "title": "Check Hour"
+          },
+          "check_hours": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "title": "Check Hours"
+          },
+          "bell": {
+            "type": "boolean",
+            "title": "Bell"
+          },
+          "morning_email": {
+            "type": "boolean",
+            "title": "Morning Email"
+          },
+          "write_back": {
+            "type": "boolean",
+            "title": "Write Back"
+          },
+          "write_back_available": {
+            "type": "boolean",
+            "title": "Write Back Available"
+          },
+          "npi": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Npi"
+          },
+          "registered": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/npi_registered_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "permission": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/eligibility_permission_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "insurers_to_choose": {
+            "type": "integer",
+            "title": "Insurers To Choose"
+          }
+        },
+        "type": "object",
+        "required": [
+          "available",
+          "enabled",
+          "can_switch",
+          "can_edit",
+          "dental_system",
+          "terms_version",
+          "automatic",
+          "check_hour",
+          "check_hours",
+          "bell",
+          "morning_email",
+          "write_back",
+          "write_back_available",
+          "insurers_to_choose"
+        ],
+        "title": "eligibility_settings_out",
+        "description": "A clinic's Settings, Eligibility (services.eligibility.settings). enabled false with no npi:\nnever switched on (show the switch-on card); enabled false with an npi: switched off, with the\nnumber and the permission kept.\n\navailable: FumiSync can read insurance from the clinic's dental system (false: say so, offer\nnothing). can_switch: the reader is the clinic's admin, who alone switches eligibility on or\noff and changes the NPI. can_edit: the reader may change the other settings and choose\ninsurers (admins and managers). terms_version: the eligibility terms to show and to send back\nas agreed. registered: what the national registry showed for the NPI when it was allowed.\ninsurers_to_choose: how many of the clinic's insurers wait for a person to say which they are.\nwrite_back: the day an insurer confirms a patient's coverage is also written to the patient's\nplan in the dental system. write_back_available: FumiSync can write it to this clinic's system\n(false: show the switch as not available for dental_system; write_back is then false)."
+      },
+      "eligibility_switch_on_in": {
+        "properties": {
+          "npi": {
+            "type": "string",
+            "maxLength": 20,
+            "minLength": 1,
+            "title": "Npi"
+          },
+          "automatic": {
+            "type": "boolean",
+            "title": "Automatic",
+            "default": true
+          },
+          "terms_version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 20
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Terms Version"
+          }
+        },
+        "type": "object",
+        "required": [
+          "npi"
+        ],
+        "title": "eligibility_switch_on_in",
+        "description": "terms_version: the version of the eligibility terms the admin ticked the box for; leave it\nout only when the clinic already allowed this NPI (npi_lookup_out.permission_on_record)."
+      },
+      "insurer_choice_in": {
+        "properties": {
+          "payer_ref": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Payer Ref"
+          },
+          "payer_id": {
+            "type": "string",
+            "maxLength": 40,
+            "title": "Payer Id",
+            "default": ""
+          }
+        },
+        "type": "object",
+        "required": [
+          "payer_ref"
+        ],
+        "title": "insurer_choice_in",
+        "description": "The insurer chosen: ref and payer_id as an insurer_choice_out gave them."
+      },
+      "insurer_choice_out": {
+        "properties": {
+          "ref": {
+            "type": "string",
+            "title": "Ref"
+          },
+          "payer_id": {
+            "type": "string",
+            "title": "Payer Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "checks": {
+            "type": "string",
+            "enum": [
+              "supported",
+              "needs_enrolment",
+              "not_supported"
+            ],
+            "title": "Checks"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ref",
+          "payer_id",
+          "name",
+          "checks"
+        ],
+        "title": "insurer_choice_out",
+        "description": "An insurer as the clearinghouse knows it. checks: whether it can carry eligibility checks\nthere (needs_enrolment and not_supported: FumiSync cannot check with it yet)."
+      },
+      "insurer_choices_out": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/insurer_choice_out"
+            },
+            "type": "array",
+            "title": "Items"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "insurer_choices_out",
+        "description": "The clearinghouse's insurers nearest to what was searched for, nearest first."
+      },
+      "insurer_chosen_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "electronic_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Electronic Id"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "matched",
+              "to_choose",
+              "not_found"
+            ],
+            "title": "State"
+          },
+          "matched_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "id",
+                  "name",
+                  "person"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Matched By"
+          },
+          "insurer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/insurer_choice_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "offered": {
+            "items": {
+              "$ref": "#/components/schemas/insurer_choice_out"
+            },
+            "type": "array",
+            "title": "Offered",
+            "default": []
+          },
+          "visits_checked": {
+            "type": "integer",
+            "title": "Visits Checked"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "state",
+          "visits_checked"
+        ],
+        "title": "insurer_chosen_out",
+        "description": "visits_checked: how many coming visits that waited on this choice are being checked now."
+      },
+      "notification_out": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "sync_alert",
+              "clinic_switched_off",
+              "clinic_switched_on",
+              "transfer_update",
+              "wallet_topped_up",
+              "top_up_expired",
+              "dental_server_connected",
+              "booking_not_written",
+              "booking_unconfirmed",
+              "eligibility_to_fix"
+            ],
+            "title": "Kind",
+            "default": "sync_alert"
+          },
+          "dso_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dso Id"
+          },
+          "clinic_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Id"
+          },
+          "clinic_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Clinic Name"
+          },
+          "problem": {
+            "type": "string",
+            "title": "Problem"
+          },
+          "message": {
+            "type": "string",
+            "title": "Message"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Created At"
+          },
+          "read_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Read At"
+          },
+          "resolved_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "problem",
+          "message",
+          "created_at"
+        ],
+        "title": "notification_out",
+        "description": "One notification in the bell, as one person sees it.\n\nkind \"sync_alert\": a clinic's sync alert. problem is its code, message says what to fix,\nresolved_at is set once the problem is gone (the waiting CRM changes then went through).\nkind \"clinic_switched_off\": the clinic's DSO switched it off. message says who did it (and,\nto the DSO's team, where the DSO's shared sending goes); problem repeats the kind; never\nresolved. dso_id is set when it was sent to the DSO's team (link to the DSO's page), absent\nwhen sent to the clinic's own team (link to the clinic's page).\nkind \"clinic_switched_on\": the clinic's DSO switched it back on (same people, same links as\nclinic_switched_off). message says who, what happens to its appointments, and that what the\nCRM sent while it was off must be saved again there; never resolved.\nkind \"transfer_update\": older notices only (until 2026-12-10, when a transfer went through\nToroForge): to the DSO's team, about a transfer ToroForge did not confirm at once. A transfer\nis now done the moment it is saved, so no new ones are written; never resolved.\nkind \"wallet_topped_up\": money came into a wallet the reader can see: someone else topped it up\n(the one who paid gets the receipt by email instead), or, to a DSO clinic's team, its DSO sent\nit (\"Your DSO (Tola Adeyemi) sent $250.00 to Harbour's wallet.\"). message says which wallet, how\nmuch and from whom.\nkind \"top_up_expired\": to whoever started a top-up, when nobody paid it within an hour: it was\nclosed and no money was taken (billing.top_up_confirmation). message says how much and which\nwallet; never resolved.\nkind \"dental_server_connected\": to the clinic's team, when FumiSync's team connected the server\nits dental system runs on (services.installed_settings): its chairs are to be matched to\ncalendars on the clinic's settings (link there). Never resolved.\nkind \"booking_not_written\": to the clinic's team, when its dental system (Dentrix and the\nothers, written by the program on the clinic's server) did not write a booking or change it had\naccepted, even once sent again (services.practice_writes). message says when the visit is and\nwhat to do; the sync log shows the patient (link there). Never resolved.\nkind \"booking_unconfirmed\": to the clinic's team, when whether its dental system wrote a booking\nor change it had accepted is still not known a day after the visit's time: the system never\nsaid, and reading it could not tell (services.practice_writes). Neither written nor failed: the\nsync log stays Pending, saying so. message says when the visit is and what to check; the sync\nlog shows the patient (link there). Never resolved.\nkind \"eligibility_to_fix\": to the clinic's team, when a visit's insurance check ended needing a\nfix before the patient arrives (services.eligibility.notices): one notice per visit. message\nsays when the visit is and what is wrong, never who the patient is; the clinic's Eligibility\npage shows that (link there). Never resolved: FumiSync takes it out of the bell by itself once\nthe visit no longer needs fixing, is cancelled, or has passed.\nAbout the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the\nDSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).\nEvery other notification has a clinic_id and clinic_name."
+      },
+      "npi_lookup_out": {
+        "properties": {
+          "npi": {
+            "type": "string",
+            "title": "Npi"
+          },
+          "found": {
+            "type": "boolean",
+            "title": "Found"
+          },
+          "active": {
+            "type": "boolean",
+            "title": "Active"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "organisation",
+                  "individual"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "speciality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speciality"
+          },
+          "address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          },
+          "permission_on_record": {
+            "type": "boolean",
+            "title": "Permission On Record"
+          }
+        },
+        "type": "object",
+        "required": [
+          "npi",
+          "found",
+          "active",
+          "permission_on_record"
+        ],
+        "title": "npi_lookup_out",
+        "description": "The national registry's answer for a number someone typed. found false: it holds no such\nnumber. active false: it holds it as deactivated; insurers refuse it. permission_on_record:\nthe clinic already allowed this number on the current terms, so nothing is asked again."
+      },
+      "npi_registered_out": {
+        "properties": {
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "organisation",
+              "individual"
+            ],
+            "title": "Kind"
+          },
+          "speciality": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speciality"
+          },
+          "address": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Address"
+          }
+        },
+        "type": "object",
+        "required": [
+          "name",
+          "kind"
+        ],
+        "title": "npi_registered_out",
+        "description": "What the national NPI registry showed for a number: the name insurers know it by."
+      }
+    }
+  },
+  "eligibility_page": {
+    "reviewed": "2026-12-17: the Eligibility page (eligibility step 5; the owner's approved card design of 2026-12-15). New routes only, under /clinics/{clinic_id}/eligibility; no existing route changes. Every route is for the clinic's whole team, staff included (the front desk works here), and for nobody else: no DSO role opens it, because it names patients. GET answers eligibility_page_out: whether eligibility is on, the strip of days (six working days from today or from start, a weekend day only when the clinic has visits on it) with how many visits stand where, the visits of one day (day; the next day after today when left out) in the order they start, the coming visits that need fixing soonest first whichever day they are on, and the newest Quick checks. A clinic that has not switched eligibility on gets the frame and nothing in it. Where a visit stands (eligibility_result_out.status) is its newest check that was not dropped, as the bell and the morning email read it: covered, fix, waiting, no_answer, not_checked, checking, no_insurance, self_pay, unchecked; headline, detail and steps are FumiSync's own words for it, naming the clinic's dental system by its own name and no patient detail. Every time on the page is the clinic's own wall-clock time as text, with no timezone. POST visits/{appointment_id}/check is Check and Check again (the person's check, asked at once by the worker; another clinic's visit is 404, a clinic not switched on 409); POST visits/{appointment_id}/self-pay is Paying themselves; POST days/{day}/check asks for every visit of the day that has no check yet (a day already past is 409). Quick check of someone in the dental system: GET people searches it by last name and optional birth date (nothing found is kept; too many to list is 409, a dental system not answering 500), and POST people/{patient_ref}/quick-check makes the check, reading the person's name from the dental system, never from the browser; GET quick-checks/{check_id} reads it again until it is answered. Quick check of someone new: GET insurers searches the clearinghouse's list, and POST quick-checks takes what a person typed from the insurance card (eligibility_quick_check_in), finds the insurer again in that list by the ids the search showed (400 when it no longer holds it, 409 when FumiSync cannot check with it yet), asks inside the request and keeps only the result: no member ID, no date of birth. GET checks lists every check that was asked for, newest first, in pages (next: before and after_id, sent back together). Reviewed against tests/test_eligibility_page.py. Added 2026-12-18 with the page's frontend: GET /to-fix answers eligibility_to_fix_out, the count of coming visits that need fixing (the page's to_fix_total; 0 while eligibility is off), for the badge beside the page's name in the menu; and eligibility_quick_check_out gains patient_ref, the dental system's own id for someone on file (so the page can check them again) and null for someone typed from a card, whose headline, detail and steps now speak of the card and of what was typed, never of the dental system.",
+    "contract_routes": [
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/eligibility",
+        "options": {
+          "response_model": "eligibility_page_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "day",
+            "type": "Optional[date]",
+            "default": null
+          },
+          {
+            "name": "start",
+            "type": "Optional[date]",
+            "default": null
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/eligibility/checks",
+        "options": {
+          "response_model": "eligibility_history_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "before",
+            "type": "Optional[datetime]",
+            "default": null
+          },
+          {
+            "name": "after_id",
+            "type": "Optional[UUID]",
+            "default": null
+          },
+          {
+            "name": "limit",
+            "type": "int",
+            "default": "Query(default=page.HISTORY_PAGE, ge=1, le=page.HISTORY_MOST)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/eligibility/days/{day}/check",
+        "options": {
+          "response_model": "eligibility_day_checked_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "day",
+            "type": "date"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/eligibility/insurers",
+        "options": {
+          "response_model": "insurer_choices_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "query",
+            "type": "str",
+            "default": "Query(max_length=100)"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/eligibility/people",
+        "options": {
+          "response_model": "eligibility_people_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "last_name",
+            "type": "str",
+            "default": "Query(min_length=2, max_length=60)"
+          },
+          {
+            "name": "birth_date",
+            "type": "Optional[date]",
+            "default": null
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/eligibility/people/{patient_ref}/quick-check",
+        "options": {
+          "response_model": "eligibility_quick_check_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "patient_ref",
+            "type": "str",
+            "default": "Path(pattern='^[0-9]{1,18}$')"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/eligibility/quick-checks",
+        "options": {
+          "response_model": "eligibility_quick_check_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "payload",
+            "type": "eligibility_quick_check_in"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/eligibility/quick-checks/{check_id}",
+        "options": {
+          "response_model": "eligibility_quick_check_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "check_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "GET",
+        "path": "/clinics/{clinic_id}/eligibility/to-fix",
+        "options": {
+          "response_model": "eligibility_to_fix_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/eligibility/visits/{appointment_id}/check",
+        "options": {
+          "response_model": "eligibility_visit_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "appointment_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      },
+      {
+        "method": "POST",
+        "path": "/clinics/{clinic_id}/eligibility/visits/{appointment_id}/self-pay",
+        "options": {
+          "response_model": "eligibility_visit_out"
+        },
+        "parameters": [
+          {
+            "name": "clinic_id",
+            "type": "UUID"
+          },
+          {
+            "name": "appointment_id",
+            "type": "UUID"
+          },
+          {
+            "name": "current_user",
+            "type": "Users",
+            "default": "Depends(get_current_user)",
+            "dependency": "get_current_user"
+          }
+        ]
+      }
+    ],
+    "contract_schemas": {
+      "eligibility_result_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "status": {
+            "type": "EligibilityStatus",
+            "required": true
+          },
+          "check_id": {
+            "type": "Optional[UUID]",
+            "required": false,
+            "default": null
+          },
+          "insurer": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "holder": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "headline": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "detail": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "steps": {
+            "type": "List[str]",
+            "required": false,
+            "default": []
+          },
+          "fixed_by": {
+            "type": "Optional[Literal['front_desk', 'admin']]",
+            "required": false,
+            "default": null
+          },
+          "checked_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "checked_by": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "retry_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_visit_out": {
+        "bases": [
+          "eligibility_result_out"
+        ],
+        "fields": {
+          "appointment_id": {
+            "type": "UUID",
+            "required": true
+          },
+          "patient_name": {
+            "type": "str",
+            "required": true
+          },
+          "new_patient": {
+            "type": "bool",
+            "required": true
+          },
+          "day": {
+            "type": "date",
+            "required": true
+          },
+          "starts_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "check_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_quick_check_out": {
+        "bases": [
+          "eligibility_result_out"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "asked_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          },
+          "patient_ref": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_day_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "day": {
+            "type": "date",
+            "required": true
+          },
+          "visits": {
+            "type": "int",
+            "required": true
+          },
+          "counts": {
+            "type": "Dict[str, int]",
+            "required": true
+          },
+          "checks_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_page_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "available": {
+            "type": "bool",
+            "required": true
+          },
+          "enabled": {
+            "type": "bool",
+            "required": true
+          },
+          "dental_system": {
+            "type": "str",
+            "required": true
+          },
+          "automatic": {
+            "type": "bool",
+            "required": true
+          },
+          "check_hour": {
+            "type": "int",
+            "required": true
+          },
+          "today": {
+            "type": "date",
+            "required": true
+          },
+          "now": {
+            "type": "str",
+            "required": true
+          },
+          "day": {
+            "type": "date",
+            "required": true
+          },
+          "days": {
+            "type": "List[eligibility_day_out]",
+            "required": true
+          },
+          "can_go_back": {
+            "type": "bool",
+            "required": true
+          },
+          "to_fix": {
+            "type": "List[eligibility_visit_out]",
+            "required": true
+          },
+          "to_fix_total": {
+            "type": "int",
+            "required": true
+          },
+          "visits": {
+            "type": "List[eligibility_visit_out]",
+            "required": true
+          },
+          "recent": {
+            "type": "List[eligibility_quick_check_out]",
+            "required": true
+          }
+        }
+      },
+      "eligibility_day_checked_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "asked": {
+            "type": "int",
+            "required": true
+          }
+        }
+      },
+      "eligibility_person_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "patient_ref": {
+            "type": "str",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "birth_date": {
+            "type": "Optional[date]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_people_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "items": {
+            "type": "List[eligibility_person_out]",
+            "required": true
+          },
+          "more": {
+            "type": "bool",
+            "required": true
+          }
+        }
+      },
+      "eligibility_card_person_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "first_name": {
+            "type": "str",
+            "required": true
+          },
+          "last_name": {
+            "type": "str",
+            "required": true
+          },
+          "birth_date": {
+            "type": "date",
+            "required": true
+          }
+        }
+      },
+      "eligibility_quick_check_in": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "patient": {
+            "type": "eligibility_card_person_in",
+            "required": true
+          },
+          "member_id": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=2, max_length=40)"
+          },
+          "payer_ref": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=1, max_length=40)"
+          },
+          "payer_id": {
+            "type": "str",
+            "required": true,
+            "default": "Field(min_length=1, max_length=40)"
+          },
+          "policyholder": {
+            "type": "Optional[eligibility_card_person_in]",
+            "required": false,
+            "default": null
+          },
+          "relationship": {
+            "type": "Optional[Literal['SPOUSE', 'CHILD', 'OTHER_ADULT']]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_history_item_out": {
+        "bases": [
+          "eligibility_result_out"
+        ],
+        "fields": {
+          "id": {
+            "type": "UUID",
+            "required": true
+          },
+          "kind": {
+            "type": "Literal['visit', 'quick']",
+            "required": true
+          },
+          "name": {
+            "type": "str",
+            "required": true
+          },
+          "visit_on": {
+            "type": "Optional[date]",
+            "required": false,
+            "default": null
+          },
+          "asked_at": {
+            "type": "Optional[str]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_history_next_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "before": {
+            "type": "datetime",
+            "required": true
+          },
+          "after_id": {
+            "type": "UUID",
+            "required": true
+          }
+        }
+      },
+      "eligibility_history_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "items": {
+            "type": "List[eligibility_history_item_out]",
+            "required": true
+          },
+          "next": {
+            "type": "Optional[eligibility_history_next_out]",
+            "required": false,
+            "default": null
+          }
+        }
+      },
+      "eligibility_to_fix_out": {
+        "bases": [
+          "BaseModel"
+        ],
+        "fields": {
+          "count": {
+            "type": "int",
+            "required": true
+          }
+        }
+      }
+    },
+    "openapi_paths": {
+      "/clinics/{clinic_id}/eligibility": {
+        "get": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Get Eligibility Page",
+          "operationId": "get_eligibility_page_clinics__clinic_id__eligibility_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "day",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Day"
+              }
+            },
+            {
+              "name": "start",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Start"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_page_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/visits/{appointment_id}/check": {
+        "post": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Check Visit",
+          "operationId": "check_visit_clinics__clinic_id__eligibility_visits__appointment_id__check_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "appointment_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Appointment Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_visit_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/visits/{appointment_id}/self-pay": {
+        "post": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Visit Pays Themselves",
+          "operationId": "visit_pays_themselves_clinics__clinic_id__eligibility_visits__appointment_id__self_pay_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "appointment_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Appointment Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_visit_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/days/{day}/check": {
+        "post": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Check Day",
+          "operationId": "check_day_clinics__clinic_id__eligibility_days__day__check_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "day",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "date",
+                "title": "Day"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_day_checked_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/people": {
+        "get": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Find People",
+          "operationId": "find_people_clinics__clinic_id__eligibility_people_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "last_name",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 60,
+                "title": "Last Name"
+              }
+            },
+            {
+              "name": "birth_date",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Birth Date"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_people_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/people/{patient_ref}/quick-check": {
+        "post": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Quick Check Person",
+          "operationId": "quick_check_person_clinics__clinic_id__eligibility_people__patient_ref__quick_check_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "patient_ref",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "pattern": "^[0-9]{1,18}$",
+                "title": "Patient Ref"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_quick_check_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/insurers": {
+        "get": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Search Insurers",
+          "operationId": "search_insurers_clinics__clinic_id__eligibility_insurers_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "query",
+              "in": "query",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "maxLength": 100,
+                "title": "Query"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/insurer_choices_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/quick-checks": {
+        "post": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Quick Check Typed",
+          "operationId": "quick_check_typed_clinics__clinic_id__eligibility_quick_checks_post",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "requestBody": {
+            "required": true,
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/eligibility_quick_check_in"
+                }
+              }
+            }
+          },
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_quick_check_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/quick-checks/{check_id}": {
+        "get": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Get Quick Check",
+          "operationId": "get_quick_check_clinics__clinic_id__eligibility_quick_checks__check_id__get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "check_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Check Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_quick_check_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/checks": {
+        "get": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "List Checks",
+          "operationId": "list_checks_clinics__clinic_id__eligibility_checks_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            },
+            {
+              "name": "before",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Before"
+              }
+            },
+            {
+              "name": "after_id",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "After Id"
+              }
+            },
+            {
+              "name": "limit",
+              "in": "query",
+              "required": false,
+              "schema": {
+                "type": "integer",
+                "maximum": 100,
+                "minimum": 1,
+                "default": 30,
+                "title": "Limit"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_history_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/clinics/{clinic_id}/eligibility/to-fix": {
+        "get": {
+          "tags": [
+            "Eligibility"
+          ],
+          "summary": "Count Visits To Fix",
+          "operationId": "count_visits_to_fix_clinics__clinic_id__eligibility_to_fix_get",
+          "security": [
+            {
+              "OAuth2PasswordBearer": []
+            }
+          ],
+          "parameters": [
+            {
+              "name": "clinic_id",
+              "in": "path",
+              "required": true,
+              "schema": {
+                "type": "string",
+                "format": "uuid",
+                "title": "Clinic Id"
+              }
+            }
+          ],
+          "responses": {
+            "200": {
+              "description": "Successful Response",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/eligibility_to_fix_out"
+                  }
+                }
+              }
+            },
+            "422": {
+              "description": "Validation Error",
+              "content": {
+                "application/json": {
+                  "schema": {
+                    "$ref": "#/components/schemas/HTTPValidationError"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "openapi_schemas": {
+      "eligibility_card_person_in": {
+        "properties": {
+          "first_name": {
+            "type": "string",
+            "title": "First Name"
+          },
+          "last_name": {
+            "type": "string",
+            "title": "Last Name"
+          },
+          "birth_date": {
+            "type": "string",
+            "format": "date",
+            "title": "Birth Date"
+          }
+        },
+        "type": "object",
+        "required": [
+          "first_name",
+          "last_name",
+          "birth_date"
+        ],
+        "title": "eligibility_card_person_in",
+        "description": "A person as their insurance card names them."
+      },
+      "eligibility_day_checked_out": {
+        "properties": {
+          "asked": {
+            "type": "integer",
+            "title": "Asked"
+          }
+        },
+        "type": "object",
+        "required": [
+          "asked"
+        ],
+        "title": "eligibility_day_checked_out",
+        "description": "asked: how many of the day's visits had no check and are being checked now."
+      },
+      "eligibility_day_out": {
+        "properties": {
+          "day": {
+            "type": "string",
+            "format": "date",
+            "title": "Day"
+          },
+          "visits": {
+            "type": "integer",
+            "title": "Visits"
+          },
+          "counts": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object",
+            "title": "Counts"
+          },
+          "checks_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checks At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "day",
+          "visits",
+          "counts"
+        ],
+        "title": "eligibility_day_out",
+        "description": "One day of the strip: how many booked visits, and how many stand where (counts, by\neligibility_result_out.status). checks_at: when FumiSync checks the day's unchecked visits by\nitself, while that is still to come."
+      },
+      "eligibility_history_item_out": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "covered",
+              "fix",
+              "waiting",
+              "no_answer",
+              "not_checked",
+              "checking",
+              "no_insurance",
+              "self_pay",
+              "unchecked"
+            ],
+            "title": "Status"
+          },
+          "check_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check Id"
+          },
+          "insurer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Insurer"
+          },
+          "holder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holder"
+          },
+          "headline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Headline"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "steps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Steps",
+            "default": []
+          },
+          "fixed_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "front_desk",
+                  "admin"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fixed By"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "checked_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked By"
+          },
+          "retry_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry At"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "visit",
+              "quick"
+            ],
+            "title": "Kind"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "visit_on": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Visit On"
+          },
+          "asked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asked At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "id",
+          "kind",
+          "name"
+        ],
+        "title": "eligibility_history_item_out",
+        "description": "One check that was asked for. kind visit: about a booked visit on visit_on; quick: someone\nwith no visit."
+      },
+      "eligibility_history_next_out": {
+        "properties": {
+          "before": {
+            "type": "string",
+            "format": "date-time",
+            "title": "Before"
+          },
+          "after_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "After Id"
+          }
+        },
+        "type": "object",
+        "required": [
+          "before",
+          "after_id"
+        ],
+        "title": "eligibility_history_next_out",
+        "description": "Where a page of checks ended: send both back to read on."
+      },
+      "eligibility_history_out": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/eligibility_history_item_out"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "next": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/eligibility_history_next_out"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "title": "eligibility_history_out",
+        "description": "The clinic's checks, the newest first. next: empty on the last page."
+      },
+      "eligibility_page_out": {
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "title": "Available"
+          },
+          "enabled": {
+            "type": "boolean",
+            "title": "Enabled"
+          },
+          "dental_system": {
+            "type": "string",
+            "title": "Dental System"
+          },
+          "automatic": {
+            "type": "boolean",
+            "title": "Automatic"
+          },
+          "check_hour": {
+            "type": "integer",
+            "title": "Check Hour"
+          },
+          "today": {
+            "type": "string",
+            "format": "date",
+            "title": "Today"
+          },
+          "now": {
+            "type": "string",
+            "title": "Now"
+          },
+          "day": {
+            "type": "string",
+            "format": "date",
+            "title": "Day"
+          },
+          "days": {
+            "items": {
+              "$ref": "#/components/schemas/eligibility_day_out"
+            },
+            "type": "array",
+            "title": "Days"
+          },
+          "can_go_back": {
+            "type": "boolean",
+            "title": "Can Go Back"
+          },
+          "to_fix": {
+            "items": {
+              "$ref": "#/components/schemas/eligibility_visit_out"
+            },
+            "type": "array",
+            "title": "To Fix"
+          },
+          "to_fix_total": {
+            "type": "integer",
+            "title": "To Fix Total"
+          },
+          "visits": {
+            "items": {
+              "$ref": "#/components/schemas/eligibility_visit_out"
+            },
+            "type": "array",
+            "title": "Visits"
+          },
+          "recent": {
+            "items": {
+              "$ref": "#/components/schemas/eligibility_quick_check_out"
+            },
+            "type": "array",
+            "title": "Recent"
+          }
+        },
+        "type": "object",
+        "required": [
+          "available",
+          "enabled",
+          "dental_system",
+          "automatic",
+          "check_hour",
+          "today",
+          "now",
+          "day",
+          "days",
+          "can_go_back",
+          "to_fix",
+          "to_fix_total",
+          "visits",
+          "recent"
+        ],
+        "title": "eligibility_page_out",
+        "description": "The Eligibility page, for the clinic's own team. enabled false: eligibility is not switched\non (Settings, Eligibility), and nothing else is filled. available false: FumiSync cannot read\ninsurance from the clinic's dental system.\n\ndays: the strip, from today or from start. day: the day whose visits are listed. to_fix: the\ncoming visits that need fixing, soonest first, whichever day they are on (to_fix_total: all\nof them, when more than are sent). recent: the newest Quick checks. now, today: the clinic's\nown clock."
+      },
+      "eligibility_people_out": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/eligibility_person_out"
+            },
+            "type": "array",
+            "title": "Items"
+          },
+          "more": {
+            "type": "boolean",
+            "title": "More"
+          }
+        },
+        "type": "object",
+        "required": [
+          "items",
+          "more"
+        ],
+        "title": "eligibility_people_out",
+        "description": "more: the dental system has more people than are listed; narrow the search."
+      },
+      "eligibility_person_out": {
+        "properties": {
+          "patient_ref": {
+            "type": "string",
+            "title": "Patient Ref"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "birth_date": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Birth Date"
+          }
+        },
+        "type": "object",
+        "required": [
+          "patient_ref",
+          "name"
+        ],
+        "title": "eligibility_person_out",
+        "description": "Someone in the clinic's dental system. patient_ref: the system's own id for them, as text."
+      },
+      "eligibility_quick_check_in": {
+        "properties": {
+          "patient": {
+            "$ref": "#/components/schemas/eligibility_card_person_in"
+          },
+          "member_id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 2,
+            "title": "Member Id"
+          },
+          "payer_ref": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Payer Ref"
+          },
+          "payer_id": {
+            "type": "string",
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Payer Id"
+          },
+          "policyholder": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/eligibility_card_person_in"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "relationship": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "SPOUSE",
+                  "CHILD",
+                  "OTHER_ADULT"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Relationship"
+          }
+        },
+        "type": "object",
+        "required": [
+          "patient",
+          "member_id",
+          "payer_ref",
+          "payer_id"
+        ],
+        "title": "eligibility_quick_check_in",
+        "description": "A Quick check of someone who is not in the dental system, typed from their insurance card.\npayer_ref, payer_id: the insurer, as an insurer_choice_out gave it (ref, payer_id).\npolicyholder and relationship: only when the plan is someone else's; relationship is how the\npatient is related to them. Nothing typed here is kept: only the result is."
+      },
+      "eligibility_quick_check_out": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "covered",
+              "fix",
+              "waiting",
+              "no_answer",
+              "not_checked",
+              "checking",
+              "no_insurance",
+              "self_pay",
+              "unchecked"
+            ],
+            "title": "Status"
+          },
+          "check_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check Id"
+          },
+          "insurer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Insurer"
+          },
+          "holder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holder"
+          },
+          "headline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Headline"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "steps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Steps",
+            "default": []
+          },
+          "fixed_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "front_desk",
+                  "admin"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fixed By"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "checked_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked By"
+          },
+          "retry_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry At"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "asked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Asked At"
+          },
+          "patient_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Patient Ref"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "id",
+          "name"
+        ],
+        "title": "eligibility_quick_check_out",
+        "description": "A Quick check: someone with no visit. status checking: read it again in a few seconds\n(GET quick-checks/{id}) until it is anything else. patient_ref: the dental system's own id\nfor someone on file (POST people/{patient_ref}/quick-check checks them again); null for\nsomeone typed from a card, whose words speak of the card and not of the dental system."
+      },
+      "eligibility_visit_out": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "covered",
+              "fix",
+              "waiting",
+              "no_answer",
+              "not_checked",
+              "checking",
+              "no_insurance",
+              "self_pay",
+              "unchecked"
+            ],
+            "title": "Status"
+          },
+          "check_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check Id"
+          },
+          "insurer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Insurer"
+          },
+          "holder": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Holder"
+          },
+          "headline": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Headline"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "steps": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Steps",
+            "default": []
+          },
+          "fixed_by": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "front_desk",
+                  "admin"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fixed By"
+          },
+          "checked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked At"
+          },
+          "checked_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked By"
+          },
+          "retry_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retry At"
+          },
+          "appointment_id": {
+            "type": "string",
+            "format": "uuid",
+            "title": "Appointment Id"
+          },
+          "patient_name": {
+            "type": "string",
+            "title": "Patient Name"
+          },
+          "new_patient": {
+            "type": "boolean",
+            "title": "New Patient"
+          },
+          "day": {
+            "type": "string",
+            "format": "date",
+            "title": "Day"
+          },
+          "starts_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Starts At"
+          },
+          "check_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check At"
+          }
+        },
+        "type": "object",
+        "required": [
+          "status",
+          "appointment_id",
+          "patient_name",
+          "new_patient",
+          "day"
+        ],
+        "title": "eligibility_visit_out",
+        "description": "One booked visit and where its check stands. check_at: when FumiSync checks it by itself,\nfor a visit with no check yet at a clinic with automatic checks (a time already past: at its\nnext look, minutes away)."
+      },
+      "eligibility_to_fix_out": {
+        "properties": {
+          "count": {
+            "type": "integer",
+            "title": "Count"
+          }
+        },
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "title": "eligibility_to_fix_out",
+        "description": "count: how many coming visits need fixing before the patient arrives (the page's to_fix_total)."
+      }
+    }
   }
 }

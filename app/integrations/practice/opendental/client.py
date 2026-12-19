@@ -149,6 +149,24 @@ class openDentalApi:
         """One patient (GET /patients/{PatNum}, API 21.1+): LName, FName, Birthdate, WirelessPhone, Email..."""
         return await self._request("GET", f"/patients/{PatNum}")
 
+    async def get_patient_insurance(self, PatNum: int | str):
+        """The plans on a patient's Family Module (GET /familymodules/{PatNum}/Insurance, API 21.4+):
+        one row per plan, usually none to two, with the subscriber, the member ID and the carrier's
+        name. The carrier's electronic id is not in it (get_carrier)."""
+        return await self._request("GET", f"/familymodules/{PatNum}/Insurance")
+
+    async def get_carrier(self, CarrierNum: int | str):
+        """One insurance carrier (GET /carriers/{CarrierNum}, API 24.4.5+): CarrierName, ElectID..."""
+        return await self._request("GET", f"/carriers/{CarrierNum}")
+
+    async def set_eligibility_verified(self, PatPlanNum: int | str, DateLastVerified: str):
+        """PUT /insverifies (API 21.1+): the "Eligibility Last Verified" date on one patient's plan
+        (VerifyType PatientEnrollment, FKey the PatPlanNum), as yyyy-MM-dd. OpenDental keeps every
+        earlier date in its own history (insverifyhist). 400 when it has no such PatPlanNum.
+        The body is exactly the documented one: an insurance verification has no ClinicNum."""
+        return await self._request("PUT", "/insverifies", for_clinic=False, json={
+            "DateLastVerified": DateLastVerified, "VerifyType": "PatientEnrollment", "FKey": int(PatPlanNum)})
+
     async def get_procedurelogs(self, *, AptNum: int | None = None, PatNum: int | None = None,
                                 ProcDate: str | None = None, offset: int = 0):
         """Procedures charted (GET /procedurelogs). Filters: AptNum (22.3.32+), PatNum, ProcDate

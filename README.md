@@ -113,7 +113,7 @@ the current secret works: a rotation stops the old one at once. A dental system'
 |   |-- services/                   # Application workflows and billing services
 |   |-- security/                   # JWT, CSRF, encryption, RBAC, webhook verification
 |   |-- domain/                     # The core's own vocabulary (shared failure kinds)
-|   |-- integrations/               # One folder per vendor: crm/ghl, practice/opendental; ports, registries
+|   |-- integrations/               # One folder per vendor: crm/ghl, practice/opendental, eligibility/stedi, npi/nppes; ports, registries
 |   |-- infrastructure/             # Database, Redis/cache, queue, email, HTTP client, workers
 |-- alembic/                        # Database migrations
 |-- tests/                          # Contract, behavior and MVC compatibility checks
@@ -1042,7 +1042,8 @@ When a DSO's owner or manager switches one of its clinics off
   clinic's team, exactly as sync alerts. They come back, as left, if the person rejoins.
   `GET /notifications` items now have `kind` (`sync_alert`, `clinic_switched_off`,
   `clinic_switched_on`, `transfer_update` (older notices only: a transfer ToroForge was slow
-  to confirm, before wallets became FumiSync's own), or `wallet_topped_up`, see "A top-up's receipt") and `dso_id`
+  to confirm, before wallets became FumiSync's own), `wallet_topped_up`, see "A top-up's receipt",
+  or `eligibility_to_fix`, see "Switching on, and the settings (step 4)") and `dso_id`
   (set: link to the DSO's page; absent: the clinic's). A notice's `problem` repeats its kind and
   it is never resolved. **The frontend must show the new kind**; a sync alert reads exactly as
   before.
@@ -1198,6 +1199,10 @@ What each log shows:
 | Timezone changed (old and new), or refused | `clinic_timezone_changed` | | yes |
 | New webhook secret (the old one stopped at once) | `webhook_secret_rotated` | | yes |
 | Syncing restarted after new OpenDental keys | `practice_keys_resumed` | | yes |
+| Insurance eligibility switched on (under which NPI, by itself or by hand) or off | `eligibility_switched_on`, `eligibility_switched_off` | | yes |
+| NPI for eligibility checks changed (old and new) | `eligibility_npi_changed` | | yes |
+| Eligibility settings changed (by itself or by hand, check time, bell, morning email, writing the day to the dental system) | `eligibility_settings_changed` | | yes |
+| Insurer chosen for one of the clinic's carriers | `insurer_chosen` | | yes |
 | Failed changes resent to OpenDental (our team) | `changes_resent` | | yes |
 
 Money is in the log of whoever runs it: the DSO for its own wallet and its clinics, a
@@ -1412,6 +1417,757 @@ people's inboxes ("{name} invited you").
 `pending_signups`, `email_codes` and `outbound_emails`; apply it with the new code (the old code reads
 `username`). The worker must run, or no code arrives. Only the worker needs the SMTP key.
 
+### Insurance eligibility: asking the insurer (steps 1 to 6 of 7)
+
+Six parts are built so far. Step 1 asks one question and reads the answer: *is this patient's
+dental insurance active on the day of the visit?* Step 2 makes that question from what the
+clinic's dental system already holds: the patient's insurance on file, and which insurer it is.
+Step 3 is the saved check: when a visit is checked, the worker job that asks, and what is kept.
+Step 4 is the switch: a clinic's admin switches eligibility on under the clinic's NPI, and the
+team chooses how checks run and who hears about a visit that needs fixing. Step 5 is the
+Eligibility page and its Quick check: the routes the front desk's page calls. Step 6 writes the
+day of a covered check to the patient's plan in the dental system. The code is released with
+migrations `f4a100000026` to `29` (apply them before deploying: readiness needs them). No clinic
+is checked until its admin switches eligibility on, and no insurer is asked until `STEDI_API_KEY`
+is set where the server and the worker run: empty, each check says FumiSync is not connected
+yet. The next step is the first real check (step 7).
+The research behind it is `docs/eligibility_stedi.md`.
+
+**The parts**
+
+| File | Its job |
+|---|---|
+| `app/domain/eligibility.py` | The rule, with no vendor in it: the question (`Question`), the insurer's answer in the insurers' own standard terms (`InsurerAnswer`), what FumiSync makes of it (`read` → `Finding`), and the words staff read (`words`) |
+| `app/integrations/eligibility/ports.py`, `registry.py` | What the core needs from a clearinghouse (`EligibilitySource`), and which one FumiSync uses |
+| `app/integrations/eligibility/stedi/` | Stedi: `client.py` sends the request, `adapter.py` turns a `Question` into Stedi's JSON and Stedi's answer into an `InsurerAnswer` |
+| `app/services/eligibility/checking.py` | One check from question to finding: `await check(question, today=clinic_today)` |
+| `app/integrations/practice/ports.py` (`PracticeInsurance`, `PracticeCarriers`) | What the core needs from a dental system to read insurance: a patient's plans (`coverages`). All four systems' adapters have it. A system that keeps each insurer as a record of its own (Open Dental) also has `carrier`; the others give the insurer's electronic id with the plan |
+| `app/domain/insurers.py` | The rule that decides which of the clearinghouse's insurers a clinic's carrier is (`match`), with no vendor in it |
+| `app/services/eligibility/insurers.py` | Each clinic's carriers, matched once and remembered (`clinic_insurers`): `await placed(db, clinic_id, carrier)` |
+| `app/services/eligibility/insurance.py` | A patient's insurance on file as a ready question: `await prepare(db, clinic, patient_id, npi=..., visit_on=...)` |
+| `app/domain/check_timing.py` | When a visit's one check is asked, how long an answer counts for the same question, and when an insurer that did not answer is asked again; no vendor and no timezone in it |
+| `app/domain/check_standing.py` | The one rule that reads a visit's checks: who a check is about (`is_about`), which day an answer speaks for (`reaches`), where the visit stands and whether FumiSync still owes it a check (`standing`), and whether an earlier answer may be counted instead of asking again (`counted`). No database and no clock in it. The page, the menu count, the bell, the morning email, the planning and the worker all read a visit through it |
+| `app/services/eligibility/checks.py` | The saved check (`eligibility_checks`): FumiSync's own (`plan`), a person's (`ask`, `quick_check`, `quick_check_typed`, `paying_themselves`), and running one (`run`, `run_due`) |
+| `app/infrastructure/workers/eligibility.py` | The worker job that asks the insurers the checks that are due |
+| `app/domain/npi.py` | A clinic's NPI: whether ten digits can be one at all (`is_npi`), and the national registry's record of one (`Registered`) |
+| `app/integrations/npi/ports.py`, `registry.py`, `nppes/` | What the core needs from an NPI registry (`NpiRegistry.find`), and the US national one (NPPES: public, no key) |
+| `app/services/eligibility/settings.py` | A clinic's eligibility settings: `switch_on`, `switch_off`, `change_npi`, `change` (how checks run), `look_up_npi`, and choosing an insurer (`insurers_page`, `search_insurers`, `choose_insurer`) |
+| `app/services/eligibility/notices.py` | Who hears about a visit that needs fixing: the bell (`to_fix`, `clear`, `clear_stale`) and the morning email (`morning_emails`) |
+| `app/controllers/workspaces/eligibility_settings.py` | The settings' routes |
+| `app/services/eligibility/page.py` | The Eligibility page: a day's visits and where each stands (`page`), the count for the menu (`to_fix`), what a person asks for (`check_visit`, `pays_themselves`, `check_day`), Quick checks (`find_people`, `quick_check_person`, `quick_check_typed`, `quick_check`), and every check (`history`) |
+| `app/controllers/workspaces/eligibility.py` | The page's routes |
+| `app/integrations/practice/ports.py` (`PracticeVerification`) | What the core needs from a dental system to be told a coverage was verified: `mark_verified(coverage_id, on)`. Only Open Dental's adapter has it |
+| `app/services/eligibility/write_back.py` | The day a covered check owes the dental system: marked with the result (`owed`), written by the job (`write_due`, `write`) |
+| `tools/eligibility.py` | Stedi's mock patients through the real path, with a test key; and which insurer a carrier is taken for |
+
+One Stedi account serves every clinic (owner, 2026-12-15): a clinic has no key of its own, and
+each question names the clinic by its NPI. Changing clearinghouse means writing another adapter
+and returning it from the registry.
+
+**What a check answers.** Every check ends in one of six outcomes, each with a reason:
+
+| Outcome | Means | Example reasons |
+|---|---|---|
+| `covered` | Dental coverage is active on the visit's day | `covered` |
+| `not_covered` | The insurer answered: no coverage that day | `inactive`, `coverage_ends`, `starts_later`, `dental_not_covered` |
+| `to_fix` | The insurer could not match what was sent, or something is missing before it can be sent; someone fixes it, then checks again. `fixed_by` says who: the front desk (in the dental system) or the clinic's admin (the NPI, choosing an insurer) | `member_id`, `name`, `birth_date`, `member_not_found`, `patient_not_on_plan`, `details_missing`, `npi_missing`, `clinic_not_recognised`, `insurer_not_matched`, `call_insurer` |
+| `unsure` | The insurer answered without a yes or a no | `insurer_checking`, `not_said` |
+| `no_answer` | Nobody answered this time; worth asking again (`retry`) | `insurer_not_answering`, `check_delayed` |
+| `not_checked` | It could not be asked, for a reason that is FumiSync's to fix | `insurer_unknown`, `insurer_unreachable`, `not_connected`, `request_problem` |
+
+**How an answer is read**
+
+1. A rejection is read first. The insurer not answering (reject codes 42 and 80) is never shown as
+   a problem with the patient: it is asked again. A rejection of the member's details is the front
+   desk's to fix; one about the clinic is its admin's; when the plan is held by someone other than
+   the patient, the finding says whose detail it is (`whose`).
+2. Otherwise the dental lines decide: "Dental Care" (service type 35) when the insurer answered
+   for it, else any dental service, else the plan's general line. A plan whose general line is
+   active but which lists Dental Care as not covered is **not** covered (a medical plan entered as
+   the dental one).
+3. Dates: the dental line's own dates go before the plan's. Of several plan dates, the latest
+   start and the earliest end count. A missing end date means none was sent, not that coverage
+   ended. An end before the visit, or a start after it, is not covered, and the reason carries
+   the date.
+4. A status FumiSync does not know, a "pending" status and "cannot process" are `unsure`, never
+   `not_covered`. An answer in a shape Stedi does not document is `not_checked`, never an empty
+   answer.
+
+**What is sent.** One request per check, for one service (Dental Care): the insurer's id, the
+clinic's NPI, the policyholder's member ID, name and date of birth, the patient as a dependent
+when the plan is someone else's, and FumiSync's own opaque reference. The visit's day is named
+only when it is in the current month; insurers may reject a later day, and a rejection is still
+paid for, so a visit next month is asked about as of today and the dates in the answer decide.
+A question that is sure to be rejected (no member ID, no date of birth, an NPI that fails its
+check digit) is not sent at all.
+
+**When Stedi does not answer**
+
+| What happened | Finding | Asked again by itself |
+|---|---|---|
+| Too many of FumiSync's checks open at once (429), no connection, our breaker open | `no_answer` / `check_delayed` (nothing was sent) | Yes |
+| Outage or no answer in time (5xx, timeout) | `no_answer` / `check_delayed` (the insurer may have been asked) | Yes |
+| The key is missing or refused (401, 403) | `not_checked` / `not_connected` | No |
+| Stedi does not know the insurer's id, or does not carry its checks (400) | `not_checked` / `insurer_unreachable` | No |
+| Stedi refused the question (other 4xx) | `not_checked` / `request_problem` | No |
+
+The request waits 125 seconds: Stedi keeps a question open for 120 while it asks the insurer again
+itself, and giving up sooner would leave two questions running for one answer. A check is sent
+once, never retried inside one call; asking again is the caller's (`Finding.retry`), so the
+one-paid-check-per-visit rule can be kept in one place.
+
+**Privacy.** A request and an answer carry a name, a date of birth and a member ID. Neither is
+ever logged or stored: the logs get the kind of failure, the HTTP status and the insurers' reject
+codes, nothing else (`tests/test_stedi_eligibility.py` checks the log records themselves).
+`CheckResult` holds the finding, Stedi's id for the check, whether it was sent, whether an answer
+came back, and whether it is billed.
+
+**Trying it against Stedi's sandbox.** Put a **test** key in `.env` as `STEDI_API_KEY` (never in
+code), then:
+
+```bash
+.venv/bin/python -m tools.eligibility sandbox                     # read as of today
+.venv/bin/python -m tools.eligibility sandbox --as-of 2024-06-15  # read on a day inside the mock plans
+```
+
+(`tools.eligibility insurer` is described under step 2 below.)
+
+It sends Stedi's documented mock patients (five dental ones, then a medical insurer's inactive and
+error mocks) and prints the outcome, the words staff would read, and the answer as FumiSync read
+it. With a production key the mock patients would go to real insurers as paid checks: so nothing
+is sent unless the key starts with `test_`, as Stedi's test keys do, and the run stops after the
+first mock if the insurer does not find that patient.
+
+Run live on 2026-12-17: all twelve were answered and read as Stedi documents them (active, inactive,
+and the 42, 43, 72, 73, 75 and 79 rejections; the 79 one is an HTTP 400). Stedi's mock plans are
+frozen in 2024, so the dental ones read "coverage ended on Dec 31, 2024" today and "covered" with
+`--as-of 2024-06-15`.
+
+Tests: `tests/test_eligibility_rule.py` (the rule and the words), `tests/test_stedi_eligibility.py`
+(the request, reading answers, every way of failing, the logs, the tool).
+
+#### Insurance on file, and which insurer it is (step 2)
+
+A question needs five things the clinic never types into FumiSync: the insurer, the member ID,
+the policyholder's name and date of birth, and whether the patient is the policyholder or someone
+on their plan. All of it is read from the clinic's dental system at the moment of the check, used
+once, and never stored or logged.
+
+`insurance.prepare()` returns one of three things:
+
+| Returned | Means | What the visit will show |
+|---|---|---|
+| `question` | Everything needed is on file | The check's own answer |
+| `finding` | Something stops the question before it is paid for | "To fix" or "Not checked", with the reason |
+| neither (`no_insurance`) | No dental plan is on file | "No insurance on file": nothing to fix, nothing sent |
+
+**Which plan.** The patient's primary dental plan only: the lowest order among the plans not
+marked medical. A secondary plan is not checked: one paid check per visit (owner, 2026-12-15).
+
+**Who is asked about.** When the patient holds the plan, or has a member ID of their own (Open
+Dental's "Patient ID" on the plan), the patient is asked about by that ID. Otherwise the plan is
+someone else's: the policyholder is read from the dental system and named with their member ID,
+and the patient goes as someone on their plan, with the relationship when it is one insurers have
+a word for (spouse, child, other adult). A policyholder the dental system does not have is the
+front desk's to fix (`details_missing`, `whose` = policyholder), found before anything is paid for.
+A patient who is the plan's policyholder holds the plan, whatever the relationship field says.
+
+**Which insurer.** A dental system keeps each insurer the clinic's own way: a name staff typed,
+and sometimes the electronic id their claims go by. Stedi's question must name the insurer by
+Stedi's id. `app/domain/insurers.py` decides, from Stedi's insurer search:
+
+1. The carrier's electronic id is exactly one of an insurer's ids (Stedi keeps old ids as
+   aliases), and one dental insurer has it. When several share it, the one that goes by the
+   carrier's name.
+2. Else the carrier's name is exactly an insurer's name or one of its other names, once case,
+   punctuation and spacing are put aside ("&" reads as "and"). When several go by it, the one
+   whose own name it is: Loyal American lists "Cigna" among its other names, and a clinic that
+   typed "Cigna" means Cigna.
+3. Anything else is **not guessed**. Stedi's search is loose (a name it has never heard of still
+   returns its nearest hundred), and a wrong guess would send a paid question to the wrong company
+   and tell the front desk their patient "cannot be found". The nearest five are kept, and the
+   visit shows `to_fix` / `insurer_not_matched` for the clinic's admin to choose once (the page
+   for choosing is step 4).
+
+An insurer Stedi lists but cannot carry checks to (`needs_enrolment`, `not_supported`) is
+`not_checked` / `insurer_unreachable`: no paid question is sent to find that out.
+
+**Remembered once per clinic (`clinic_insurers`, migration `f4a100000026`).** One row per clinic
+and carrier, written the first time a patient with that insurer is checked. The next patient with
+the same insurer costs no search and no extra read. The row holds the carrier's name and id as
+the dental system had them, the insurer matched (or the five offered), and when it was looked at.
+No patient is named in it. It is looked up again when:
+
+| When | Why |
+|---|---|
+| The carrier's name or electronic id changed in the dental system (capitals, spacing and punctuation aside) | What was decided was about another spelling or id |
+| It was not matched, and a day has passed | Stedi adds insurers every day |
+| A person asked for the check ("Check again", a quick check) | They may have just corrected the carrier in the dental system; the carrier is read again so the correction is seen at once. The search runs only if something changed |
+
+A matched carrier is otherwise kept as it is: a check FumiSync makes by itself reads only the
+plans and the patient (two requests to the dental system, three with a policyholder).
+
+**Which dental systems.** All four (`reads_insurance(provider)`), by two readers:
+
+| | Open Dental | Dentrix, Dentrix Enterprise, Eaglesoft (through NexHealth) |
+|---|---|---|
+| A patient's plans | `GET /familymodules/{PatNum}/Insurance` | `GET /insurance_coverages?patient_id=` (active ones; the lowest `priority` is the primary) |
+| The insurer's name and electronic id | The name is on the plan; the id is on the carrier's own record, `GET /carriers/{CarrierNum}` | Both are on the plan the coverage subscribes to, `GET /insurance_plans/{id}` (`name`, `payer_id`) |
+| Who holds the plan | `Subscriber` on the plan row | `GET /insurance_coverages/{id}` → `subscriber.id`, read only when the patient is not marked as its holder |
+| What one insurer is, to a clinic | One carrier record (`CarrierNum`) | The same name under the same id (`insurer_ref`): these systems repeat the insurer on every employer's plan, so a clinic is asked about an insurer once, not once per employer |
+| A correction in the dental system | Seen at the next check a person asks for, or within a day | Seen at the next check, once the program on the clinic's server has synced (10 to 15 minutes) |
+| Proven on | Its documentation only | A real read of NexHealth's sandbox (a Dentrix practice), 2026-12-17 |
+
+An older Open Dental that cannot show one carrier is matched by the name on the plan.
+
+Three things about the second reader:
+
+1. **NexHealth reads insurance from a practice only on request.** Its documentation: financial
+   data is off for an API key until asked for (developers@nexhealth.com); sandbox locations have
+   it on. Until it is on for the production key, real Dentrix and Eaglesoft clinics would show no
+   insurance on file.
+2. **Nothing can be written back.** NexHealth has no way to write a "last verified" date into
+   those systems, so for them step 6 does not apply: the result lives in FumiSync.
+3. **Not proven yet:** a patient on someone else's plan. Every plan in the sandbox is held by its
+   own patient, so that path is built from the documentation (the policyholder is the patient
+   record `subscriber.id` names) and tested with made-up rows.
+
+**Trying the matching.** The search costs nothing and names no patient, so any key works:
+
+```bash
+.venv/bin/python -m tools.eligibility insurer "Delta Dental of California"
+.venv/bin/python -m tools.eligibility insurer "Metlife" --id 65978
+```
+
+It prints the insurer FumiSync would take the carrier for, or the five an admin would choose from.
+Run live on 2026-12-17: "Delta Dental of California" and "Cigna" matched by their exact names,
+"Metlife" with id 65978 matched by its id (10134), and plain "Delta Dental" and "DentaQuest"
+(three companies go by it) were offered to choose from. A clinic whose insurers carry their
+electronic ids is matched without anyone choosing; one that typed short names only ("MetLife",
+"Anthem", "Delta Dental") is asked once per insurer.
+
+**Not built yet.** The page where an admin chooses an insurer (step 4; the row's `chosen_by` is
+ready for it). A matched carrier whose insurer Stedi later refuses is searched again by itself
+(`insurers.look_again`, called by step 3's check); a person's own choice is kept.
+
+Tests: `tests/test_eligibility_insurance.py` (the matching rule, Stedi's insurer search, Open
+Dental's insurance rows, the server systems' insurance rows, what is remembered and when it is
+looked up again, preparing a question from either kind of system, the tool).
+
+#### The saved check: when it runs, and what is kept (step 3)
+
+One paid check per visit, never two (owner, 2026-12-15 and 2026-12-17). Step 3 is the record of
+each check, the rule for when one is made, and the worker job that asks the insurers.
+
+**A clinic is checked only once it is switched on.** That is a row in `clinic_eligibility` with
+`enabled` set, written when the clinic's admin switches eligibility on (step 4, below). The
+page's routes (step 5, below) call the functions described here.
+
+**When a visit is checked** (`app/domain/check_timing.py`; everything on the clinic's own clock)
+
+| The visit was booked | Its check |
+|---|---|
+| More than 2 days ahead | Once, on the last working day before it, at the clinic's check hour (6, 7 or 8 in the morning; 7 unless the clinic chooses). A Monday visit is checked on Friday morning |
+| 2 days or less ahead | At booking: at the worker's next sweep, so within five minutes |
+| Nobody knows when (both systems already had it at the clinic's first load) | As if long ago: the last working day before |
+
+- **An answer from the last 2 days counts.** A Quick check before the person booked, or the same
+  patient's other visit: the insurer is not asked, or paid, again. The earlier answer is read
+  again for this visit's own day (`eligibility.on_day`), so a plan that ends on the 31st does not
+  cover a visit on the 2nd. Only an insurer's own word counts (`covered`, `not_covered`, `to_fix`,
+  `unsure`); "nobody answered" and "FumiSync could not ask" are asked anew. An answer that was
+  itself counted from an earlier one does not stretch the two days. This is for a visit's
+  **first** check only; a visit that already had its answer is read by the day rule below.
+- **What makes two questions the same** (`check_timing.same_question`): the insurer, the clinic's
+  NPI, the member ID, and the names and dates of birth sent, capitals and spaces around them aside.
+  Nothing else is read as alike: a member ID with a dash added is another question, because the
+  front desk may have just corrected it.
+- **A visit moved to another day** gets a check for the new day when that one comes due, and
+  that check asks the insurer about the new day (review, 2026-12-19). The answer it had for the
+  old day is not counted again, however recent, unless the insurer's own dates speak for the
+  new day: see "Where a visit stands" below.
+- Working days are Monday to Friday. FumiSync keeps no holiday calendar: a check that falls on a
+  holiday still runs.
+
+**Who makes a check** (`app/services/eligibility/checks.py`)
+
+| Who | Function | What happens |
+|---|---|---|
+| FumiSync, by itself | `plan(db)` | For clinics with automatic checks on: every visit that is owed a check (`check_standing.standing(...).owed`) and whose check has come due gets a row. Once per visit, day, patient and turn (`own_turn`); the database refuses a second (`uq_eligibility_checks_own`) |
+| A person, for a visit ("Check", "Check again") | `ask(db, clinic, appointment_id, by=...)` | Always asked of the insurer, at once: they may have just fixed what the last answer was about. It is the visit's check from then on. A check already waiting for the visit becomes theirs instead of a second one beside it (`uq_eligibility_checks_waiting`) |
+| A person, for someone in the dental system with no visit ("Quick check") | `quick_check(db, clinic, patient_ref, name=..., by=...)` | Their insurance is read from the dental system; asked once, about today |
+| A person, for someone new ("Quick check") | `quick_check_typed(db, clinic, typed, by=...)` | Asked inside the person's own request, waiting up to 60 seconds. What was typed is never stored, not even while the insurer is asked: only the result is saved |
+| A person, saying the patient pays themselves | `paying_themselves(db, clinic, appointment_id, by=...)` | Kept as the visit's result. A check still waiting is dropped, and FumiSync makes none by itself for that visit afterwards, wherever it moves, until a person asks for one |
+
+`ask`, `quick_check` and `paying_themselves` only save a row; the caller commits and rings the
+worker (`line_queue.ring_eligibility_checks()`).
+
+**Who a check is about** (`eligibility_checks.patient_id`; review, 2026-12-19). A visit can go to
+another patient: a booking that has not reached the dental system yet takes the new one
+(`appointment_service.book`). So every visit check keeps the patient it was made for, and one
+rule decides whether a check speaks for a visit as it is now (`check_standing.is_about`): it is
+still waiting to be asked, or it was made for the patient the visit is for today. The page, the
+count in the menu, the bell, the morning email and FumiSync's own planning all use it. The first
+patient's "covered" is never shown for the second, the second gets a check of their own, and
+every earlier check stays in the history under the patient it was about. Given back to the
+first patient, their answer stands again.
+
+**Where a visit stands** (`app/domain/check_standing.py`; review, 2026-12-19). One rule reads a
+visit's checks, for everything that asks: the page and the count beside its name, the bell and
+the morning email, FumiSync's planning, and the worker when it decides whether an earlier answer
+may be counted. They used to decide each for themselves, and disagreed: a visit moved away and
+back was shown as unchecked while nothing planned its check, and a visit shown as "not checked
+for its new day" became covered again from the answer the page had just set aside.
+
+- **Which day an answer speaks for** (`reaches`). The day that was asked about. "Covered" says
+  the plan was active on that day; of another day it says only what the insurer's own dates say:
+  an end date on or after a later day, a start date on or before an earlier one. With no such
+  date it says nothing of the other day. What is wrong on file is wrong on any day (a member the
+  insurer cannot find, an inactive plan, an answer without a yes or a no, no dental plan on
+  file). Nobody answering says nothing of any day.
+- **Where the visit stands** (`standing`). A check still waiting decides. Otherwise its checks
+  are read from the newest back, until one speaks for the day the visit is on now.
+
+| The visit's checks, oldest first | Where it stands today | Does FumiSync owe a check? |
+|---|---|---|
+| Covered for Friday; the visit is on Friday | Covered | No |
+| Covered for Friday, no dates; moved to Monday | Unchecked ("not checked for its new day") | Yes, and it asks the insurer about Monday |
+| Covered for Friday, "until the 31st"; moved to Monday | Covered, by the insurer's dates | No |
+| Covered for Friday, "until Friday"; moved to Monday | To fix: coverage ends before the visit | Yes (Monday was never asked about); the check takes the insurer's date and asks nobody again inside two days |
+| Member not found for Friday; moved to Monday | To fix | Yes, when Monday's check comes due. If nothing on file changed and the answer is under two days old, that check takes the same answer and nobody is paid again; a corrected member ID is a new question and is asked |
+| Covered for Friday, covered for Monday; moved back to Friday | Covered, by Friday's own answer | No |
+| Covered for Friday, member not found for Monday; moved back to Friday | To fix | No: a person fixes it and presses Check again |
+| Member not found for Friday, covered for Monday; moved back to Friday | Unchecked: the old problem is no longer known to be there, and Monday's answer says nothing of Friday | Yes: a new check of FumiSync's own, the next turn (`own_turn` 1) |
+| Any of these, then "paying themselves" | Paying themselves | No, wherever the visit moves |
+
+- **Counting an earlier answer** (`counted`, used by the worker). By the same reading of days.
+  The one allowance is the 2-day rule above, for a visit that has no answer of its own yet.
+- **The turn** (`own_turn`). FumiSync's own check of a visit is one per day, patient and turn.
+  The turn is 0 for the first, and one more than the last when a check is owed again for a day
+  that already had one (the last row but one of the table). Two runs planning the same check
+  give it the same turn, and the database keeps one.
+
+**How a check is run** (`checks.run`, in the worker)
+
+1. *Is it still wanted?* A clinic that switched eligibility off, a visit that was cancelled, a
+   visit moved to another day or a visit given to another patient drops FumiSync's own check
+   before anything is read or asked (the next sweep plans the right one). A person's check
+   follows the visit: to its new day, and to the patient it is for now. FumiSync's own check that
+   was never tried before the visit started is dropped too (`visit_started`): nobody is paid for
+   an answer that comes after the patient sat down. A person's check is always asked.
+2. *The insurance on file is read* from the dental system (step 2's `prepare`). No dental plan:
+   the result is `no_insurance`. Something a person has to fix first (an insurer to choose, a
+   policyholder missing): that finding is saved and nobody is asked.
+3. *FumiSync's own check looks for an answer that counts* (above: the newest answer to the same
+   question from the last 2 days, when `check_standing.counted` says it speaks for this check's
+   day). A person's check always asks.
+4. *The insurer is asked once*, outside any database transaction, and the result is saved.
+
+A check is taken by one worker at a time: taking it sets `asking_until` ten minutes ahead, so no
+other job finds it due, and the result is saved only if the check is still as it was taken (a
+person may have dropped it meanwhile). A worker that dies mid-check leaves it to be taken again
+after those ten minutes.
+
+**When nobody answers.** An insurer not answering is never shown as a problem with the patient.
+For a visit, the check stays due and is asked again after 1, 2, 5 and 15 minutes, then every 30,
+for 8 hours from the first try or until the visit starts; after that it ends as `no_answer` and
+only a person's "Check" starts it again. The same waits apply when the dental system cannot be
+read, or when the patient is not in the dental system yet (a booking still on its way there). A
+Quick check is tried once: the person is at the page and can press again.
+
+The 8 hours and the visit's start are looked at twice: when a try is put off, and again when it
+comes up (`check_timing.too_late`; review, 2026-12-19). A try put off for 11:30 that the worker
+only reaches the next morning (it was down overnight) is not sent to the insurer: the check
+ends as `no_answer` with the reason it was waiting for, and nothing is paid.
+
+**What is kept, and what never is** (`eligibility_checks`)
+
+| Kept | Never kept |
+|---|---|
+| Which visit, or for a Quick check the dental system's patient id or the name typed | The member ID |
+| The result and its reason (`outcome`, `reason`, `whose`), and the plan's start and end dates when the insurer gave them | The date of birth |
+| The insurer's name as the clinic typed it, and who holds the plan (`self`, `spouse`, `child`, ...) | Any benefit, amount or plan detail |
+| Who asked (`asked_by`; empty when FumiSync did), when the insurer answered, the tries | The question and the answer themselves |
+| Stedi's id for the check, and whether it was billed (`charged`) | |
+| A keyed hash of the question (`fingerprint`), only where the insurer itself answered | |
+
+The hash is an HMAC with the app's key (`hash_lookup`): it says whether a later question is the
+same one, and cannot be turned back into a member ID. Results other than a finding: `no_insurance`
+(no dental plan on file) and `self_pay` (a person said so). A check that was never asked is kept
+as `dropped`, with why (`switched_off`, `by_hand`, `visit_off`, `visit_moved`, `patient_changed`,
+`visit_started`, `pays_themselves`).
+
+**The worker.** No new process: the clinics' worker does it.
+
+- The recovery sweep (every 5 minutes) calls `plan`, then rings the job while any check is due: a
+  new one, a retry that came due, or a person's whose ring Redis lost.
+- The job (`app/infrastructure/workers/eligibility.py`) runs due checks one at a time, people's
+  first, then the longest due. It starts new ones for 60 seconds and rings itself again for the
+  rest, behind whatever else is waiting, so checks and bookings take turns.
+
+**Database.** Migration `f4a100000027` adds `clinic_eligibility` (a clinic's switch: `enabled`,
+`automatic`, `npi`, `check_hour`) and `eligibility_checks` (with `patient_id`, who a visit's check
+is about, and `own_turn`, which of FumiSync's own checks of a day it is). `/health/ready` now needs
+both, and
+`clinic_insurers` (f4a100000026): apply every eligibility migration (`f4a100000026` to `29`) before
+deploying this code.
+
+**Things to know**
+
+1. **One insurer can hold the clinics' worker for two minutes.** Checks run one at a time on the
+   worker that also syncs bookings, and Stedi keeps a question open for up to 120 seconds. Fine
+   for the first clinics; when the morning's checks grow, they get a worker process of their own.
+2. **A check interrupted between asking and saving is asked again** (a deploy that stops the
+   worker, a crash), exactly like a timeout. Stedi has no way to say "the same question again",
+   so in that rare case the insurer may be paid twice.
+3. **Early January.** A plan whose dates end on December 31 makes a visit in the first days of
+   January, checked in late December, read "Coverage ends on Dec 31, before the visit". That is
+   the approved end-date rule; calendar-year plans that renew will show it until the insurer
+   sends the new year's dates.
+4. **Not built yet:** how a clinic is charged for a check.
+
+Tests: `tests/test_eligibility_timing.py` (the timing rule, an answer read for another day),
+`tests/test_check_standing.py` (the one rule: who, which day, where a visit stands, moved away
+and back, counting an earlier answer; and every history of up to three checks over two days,
+to show the page and the planning never part),
+`tests/test_eligibility_checks.py` (planning, running, nobody answering, a try that comes up too
+late, checks no longer wanted, a visit given to another patient, a visit that moved, an answer
+that counts, what a person asks for, a Quick check of someone new, the worker).
+
+#### Switching on, and the settings (step 4)
+
+A clinic is checked only after its own admin switches eligibility on. Step 4 is that switch, the
+settings beside it, and how the team hears about a visit that needs fixing. These are the routes
+the settings page calls.
+
+```
+GET    /clinics/{clinic_id}/settings/eligibility                   the page (can_switch, can_edit: what this person may do)
+GET    /clinics/{clinic_id}/settings/eligibility/npi/{npi}         what the national registry shows for a number
+POST   /clinics/{clinic_id}/settings/eligibility/switch-on         {"npi", "automatic"?, "terms_version"?}
+PUT    /clinics/{clinic_id}/settings/eligibility/npi               {"npi", "terms_version"?}
+POST   /clinics/{clinic_id}/settings/eligibility/switch-off        (no body)
+PATCH  /clinics/{clinic_id}/settings/eligibility                   {"automatic"?, "check_hour"?, "bell"?, "morning_email"?, "write_back"?}
+GET    /clinics/{clinic_id}/settings/eligibility/insurers          the clinic's insurers, those waiting for a choice first
+GET    /clinics/{clinic_id}/settings/eligibility/insurers/search   ?query= (a name or an id, 2 letters or more)
+PUT    /clinics/{clinic_id}/settings/eligibility/insurers/{id}     {"payer_ref", "payer_id"?}
+```
+
+**Who may do what**
+
+| Who | What |
+|---|---|
+| The clinic's whole team | Sees the page and the list of insurers |
+| Its admins and managers | Choose how checks run (by itself or by hand, the check time, the bell, the morning email, writing the day to the dental system), look a number up, and choose which insurer a carrier is |
+| Its admin only | Switches eligibility on or off, and changes the NPI: each of these is the clinic's word to the insurers |
+
+No DSO role opens any of it, as for the clinic's other settings, and a switched-off clinic
+changes nothing (403).
+
+**Switching on takes three things**
+
+1. **The clinic's NPI**, the 10-digit number US insurers know a practice by. Every question is
+   asked under it. Its last digit checks the other nine (`is_npi`), so a slip of the finger is
+   refused before anything is asked. Then the national registry is read once
+   (`GET https://npiregistry.cms.hhs.gov/api/?version=2.1&number=...`, public, no key, no patient
+   in it): a number it does not hold, or holds as deactivated, is refused (400), because every
+   insurer would reject every check under it. The page shows the admin what the registry holds
+   (name, a practice or one dentist, speciality, address) before they agree: "is this your
+   clinic?". If the registry cannot be reached, nothing is switched on, and the answer says to
+   try again in a few minutes.
+2. **The admin's permission** to check insurance under that NPI, on the current eligibility
+   terms (`ELIGIBILITY_TERMS_VERSION` in `app/domain/agreements.py`; the request sends the
+   version the admin ticked as `terms_version`). Without it: 409.
+3. **By itself or by hand** (`automatic`): whether FumiSync checks each visit by itself (step 3's
+   timing), or only when a person presses Check.
+
+**The permission is kept for good** (`eligibility_permissions`): who gave it (name, email,
+role), when, from which address and browser, for which clinic and number, on which version of
+the terms, and what the registry showed for the number at that moment. The row is final: the
+app refuses to change or delete it, and so does a database trigger, exactly like the accepted
+agreements. There is one per clinic, number and terms version, so:
+
+- switching off and on again asks nothing new, and needs no registry;
+- another NPI (`PUT .../npi`) asks again, and going back to a number already allowed does not;
+- new terms (a new version) ask again.
+
+**Switching off** stops every check: none is planned, and one already waiting is dropped when
+its turn comes. The NPI, the choices and the permission are kept.
+
+**The registry is never asked inside a database transaction.** The read ends first; afterwards
+the clinic is read again and locked, so a clinic its DSO switched off meanwhile is refused, and
+two admins pressing at once take turns.
+
+**The bell** (`notices.to_fix`; kind `eligibility_to_fix`). When a visit's check ends with
+something the front desk can fix (the insurer says not covered, the details on file need
+fixing, or the insurer is unsure), the clinic's whole team gets one notice per visit:
+
+> A visit on 18 Dec 08:30 needs its insurance fixed before the patient arrives: Metlife Dental
+> can't find this member. The Eligibility page shows which patient, and what to do.
+
+- It names no patient, like every other notice in the bell: the page does.
+- It is written in the same commit as the check's result. Trouble writing it never loses the
+  result: it is logged and the result is saved.
+- The same problem found again adds nothing; a different problem replaces the notice.
+- It is taken out when the visit no longer needs fixing: a later check says covered, the patient
+  pays themselves, the visit is cancelled or moved, it was given to another patient, its day has
+  passed (the sweep, `notices.clear_stale`), or the clinic switches the bell or eligibility off.
+  The sweep keeps a coming visit's notice only while the visit still needs fixing as the page
+  reads it (`check_standing.standing`, step 3), from its answered checks.
+- Nobody is told about what they cannot fix: an insurer that does not answer, a patient with no
+  insurance on file, or trouble on FumiSync's side. A Quick check rings nobody: whoever asked is
+  looking at the answer.
+
+**The morning email** (`notices.morning_emails`, off until the clinic asks for it). On a morning
+with something to fix, the clinic's managers (its admins when it has no manager) get one email:
+how many visits today and in the next two days need their insurance fixed, per day, with a
+button to the Eligibility page. No patient and no insurer is named. The visits counted are the
+ones the page lists under "Fix before they arrive": the same rule reads them
+(`check_standing.standing`), so a visit given to another patient since its check, or one whose
+problem a later answer undid, is not counted.
+
+- The sweep decides it, on the clinic's own clock: from the clinic's check time, once the
+  morning's own checks have been asked (it waits for them for up to an hour), and never after
+  noon. A morning the worker was down for is skipped, not sent in the afternoon.
+- Each morning is decided once per clinic (`clinic_eligibility.emailed_on`), also when two
+  sweeps run at once. A morning with nothing to fix sends nothing.
+- One clinic's trouble never stops the others' emails.
+
+**Which insurer a carrier is.** Step 2 matches each of the clinic's carriers to one of the
+clearinghouse's insurers by itself where the name or the electronic id is clear. Where it is
+not, the visit's check ends "this insurer needs choosing" and the carrier waits in the list
+(`GET .../insurers`) with the nearest insurers offered. An admin or manager picks one of those,
+or searches the clearinghouse's list. The insurer is always taken from what FumiSync offered or
+from the clearinghouse's own list, never from the name or id the browser sends. The coming
+visits that waited on that choice are then checked at once, as that person's checks
+(`visits_checked` in the answer), and the choice stands for every later patient of that carrier.
+
+**The log.** Each change is one row in the clinic's own log (see "What each log shows"):
+`eligibility_switched_on`, `eligibility_switched_off`, `eligibility_npi_changed`,
+`eligibility_settings_changed`, `insurer_chosen`.
+
+**Database.** Migration `f4a100000028` adds to `clinic_eligibility` the columns `write_back`,
+`bell`, `morning_email` and `emailed_on`; creates `eligibility_permissions` with its
+final-rows trigger; and adds `user_notifications.subject_key` (the visit a notice is about).
+`/health/ready` needs all of it: apply `f4a100000026` to `29` before deploying this code.
+
+**Things to know**
+
+1. **The eligibility terms are a draft.** The backend only knows their version ("1"). The text
+   the admin reads and ticks is in the frontend (`src/pages/legal/documents/eligibility.tsx`,
+   shown at `/legal/eligibility`), and is the owner's to approve before any clinic switches on.
+   The frontend's version (`ELIGIBILITY_TERMS` in `src/lib/agreements.ts`) and the backend's
+   (`ELIGIBILITY_TERMS_VERSION`) change together.
+2. **The email's button** opens `/clinic/{clinic_id}/eligibility`, which the frontend turns into
+   that clinic's Eligibility page.
+3. **The bell kind** `eligibility_to_fix` links to the page.
+
+Tests: `tests/test_npi_registry.py` (the number itself, reading the registry's answer, asking
+it), `tests/test_eligibility_settings.py` (the page, switching on and off, the permission, the
+NPI, how checks run, the bell, the morning email, choosing an insurer).
+
+#### The page and Quick check (step 5)
+
+The Eligibility page is where the front desk works: the coming visits with what their check
+found, the ones to fix before the patient arrives, and a Quick check for anyone who is not
+booked. It follows the owner's approved card design of 2026-12-15. The page itself is in the
+frontend repo (`src/pages/dashboard/eligibility/`, and `src/pages/dashboard/settings/eligibility/`
+for step 4's settings); these are the routes it calls.
+
+```
+GET    /clinics/{clinic_id}/eligibility                                    the page: ?day= whose visits are listed, ?start= the first day of the strip
+GET    /clinics/{clinic_id}/eligibility/to-fix                             {"count"}: coming visits to fix, for the count beside the page's name in the menu
+POST   /clinics/{clinic_id}/eligibility/visits/{appointment_id}/check      "Check" and "Check again": the visit's card, being checked
+POST   /clinics/{clinic_id}/eligibility/visits/{appointment_id}/self-pay   "Paying themselves": the visit's card afterwards
+POST   /clinics/{clinic_id}/eligibility/days/{day}/check                   "Check all": {"asked"}, how many visits had no check
+GET    /clinics/{clinic_id}/eligibility/people                             ?last_name= (2 letters or more) &birth_date= (optional)
+POST   /clinics/{clinic_id}/eligibility/people/{patient_ref}/quick-check   a Quick check of someone in the dental system
+GET    /clinics/{clinic_id}/eligibility/insurers                           ?query= the insurers a typed Quick check chooses from
+POST   /clinics/{clinic_id}/eligibility/quick-checks                       a Quick check typed from an insurance card
+GET    /clinics/{clinic_id}/eligibility/quick-checks/{check_id}            one Quick check as it stands now
+GET    /clinics/{clinic_id}/eligibility/checks                             every check, newest first: ?before= &after_id= (the last page's "next") &limit=
+```
+
+**Who opens it.** The clinic's whole team, staff included: the front desk works here. Nobody
+else, and no DSO role (`rbac.on_clinic_team`), because the page names patients. A clinic that
+has not switched eligibility on gets the page's frame with nothing in it (`enabled` false) and
+a count of 0. The routes that ask for a check or search for one (Check, Paying themselves, Check
+all, both Quick checks and their two searches) answer 409; the list of every check still reads.
+
+**Where a visit stands** (`status`; a visit's newest check that was not dropped decides)
+
+| Status | What it means |
+|---|---|
+| `covered` | The insurer shows active dental coverage on the visit's day |
+| `fix` | The insurer said no, could not match what is on file, or did not say. The card carries a headline, a detail and numbered steps, and `fixed_by` (`front_desk` or `admin`) |
+| `waiting` | Nobody answered yet. FumiSync asks again by itself, at `retry_at` |
+| `no_answer` | Nobody answered for as long as FumiSync kept asking. A person can press Check again |
+| `not_checked` | FumiSync could not ask, for a reason that is its own to fix |
+| `checking` | Asked for, and not answered yet |
+| `no_insurance` | The dental system has no dental plan for the patient |
+| `self_pay` | A person said the patient pays themselves |
+| `unchecked` | No check yet for this patient on this day. `check_at` says when FumiSync makes one by itself (automatic checks only) |
+
+Only a check about the patient the visit is for now counts (`check_standing.is_about`, step 3). A visit
+given to another patient shows `unchecked` under the new patient's name, with nothing of the
+first patient's check on the card.
+
+**A visit that moved to another day** (review, 2026-12-19). Its answer was taken for the day it
+was on, so it is read again for the day it is on now, by the rule everything else reads a visit
+with (`check_standing.standing`, step 3: the table there has every case, moved back included):
+
+| The earlier answer | The card on the new day |
+|---|---|
+| Covered, and the insurer gave an end date that reaches the new day | `covered`, saying it was checked for the earlier day and that the plan's dates reach the new one |
+| Covered, with an end date before the new day | `fix`: "Coverage ends on ..., before the visit" |
+| Covered, with no date that reaches the new day | `unchecked`, with the headline "Not checked for its new day yet" and a detail naming the insurer and the day that was checked. FumiSync asks the insurer about the new day when its check comes due; a person can press Check sooner. Where the clinic checks by hand only, the card says "Press Check to ask about its new day" instead of promising a check |
+| Moved back to a day it was found covered for | `covered`, by that day's own answer |
+| Something to fix (member not found, not covered, ...) | Stays `fix`: what is wrong on file is wrong on any day |
+
+So a card never shows a plain "covered" for a day nobody asked the insurer about, and what a
+card shows as waiting for FumiSync's check is exactly what FumiSync plans.
+
+**The page for one day** (`page.page`)
+
+- **The strip** is six days from today (or from `start`): working days, and a weekend day only
+  when the clinic has visits on it. Each day carries how many visits stand where (`counts`), and
+  `checks_at`, when FumiSync checks its unchecked visits by itself.
+- **The day listed** is `day`. Left out, it is the next day of the strip after today: the day
+  the front desk prepares for.
+- **"Fix before they arrive"** (`to_fix`) is every coming visit that needs fixing, soonest first,
+  whichever day is listed: up to 30 days ahead, at most 50 sent, with `to_fix_total` for the
+  rest. `GET /to-fix` counts the same visits for the menu, and answers 0 while eligibility is off.
+- **`recent`** is the clinic's 5 newest Quick checks.
+- **Every time is the clinic's own wall clock**, as text with no timezone (`"2026-12-16T08:30"`):
+  the page shows the clinic's day, wherever the person reading it sits. `today` and `now` come
+  with the page so the browser's clock is never used.
+
+**What a person asks for**
+
+| Press | What happens |
+|---|---|
+| Check, Check again | `checks.ask`: the visit's check is asked for as this person's, the worker is rung, and the card comes back `checking`. The page reads again until the answer is in |
+| Paying themselves | The visit needs no check. It leaves the list of visits to fix |
+| Check all | Every visit of that day with no check yet is asked for (at most 300 at one press). Visits already checked, being checked or paying themselves are left as they are. A day already past answers 409 |
+
+**Quick check: two kinds**
+
+| Who | How |
+|---|---|
+| Someone in the dental system | Found by last name, and date of birth to narrow it (at most 20 shown; nothing of them is kept). Their name is read from the dental system, never taken from the browser. The worker reads their insurance on file and asks; the page reads `GET /quick-checks/{id}` until the status is no longer `checking`. `patient_ref` comes back with the result, so the page can check them again |
+| Someone new | Typed from the insurance card: name, date of birth, member ID, the insurer, and the policyholder with the relationship when someone else holds the plan. The insurer is found again in the clearinghouse's list by the id the search showed: its name and id are never taken from the browser, and an insurer FumiSync cannot check with yet is refused (409). It is asked inside the person's own request and only the result is saved: the member ID and the date of birth are never stored. `patient_ref` is null |
+
+**The words for a typed check speak of the card** (`eligibility.words(..., typed=True)`). A
+person typed from a card is not in the dental system, so nothing can be fixed there: the detail
+says what was *typed* does not match, the steps end with correcting it and checking again, and a
+card typed as the patient's own is told that a parent or spouse may hold the plan ("choose
+Someone else"). A Quick check has no visit, so its words never mention one.
+
+**Every check** (`page.history`) lists the clinic's visit checks and Quick checks together,
+newest first, 30 to a page (100 at most). The next page is asked for with the last row's time
+*and* id, because one press of "Check all" makes many checks at the same moment. A visit's
+check is named after the patient it was about (`patient_id`), not after whoever has the visit
+today, and keeps that name when the visit is deleted.
+
+**Nothing waits on another system inside a database transaction.** The read ends before the
+dental system, the clearinghouse or its list of insurers is asked. Nothing of a patient is
+logged: a dental system that fails is logged by the kind of error only.
+
+**Things to know**
+
+1. **How often the page reads again is the frontend's choice:** every 5 seconds while a check is
+   `checking` (for 2 minutes after the last press), otherwise once a minute. The list of every
+   check does the same while it is open, and is read again when a Quick check's answer comes in.
+   The search of people in the dental system shows its results only for what is typed now: change
+   a field and the earlier list is gone until the search is pressed again.
+2. **Recalled Quick checks.** Someone on file can be checked again from the list of recent
+   checks. Someone typed cannot be retried from there: nothing typed was kept, by design.
+
+Tests: `tests/test_eligibility_page.py` (the page, where a visit stands, the days, the visits to
+fix and their count, Check, Check all, both Quick checks, recent checks, every check, the
+routes), and `tests/test_eligibility_rule.py` for the words of a typed check.
+
+#### Writing the day back to the dental system (step 6)
+
+When an insurer confirms a patient's coverage, FumiSync writes that day to the patient's plan in
+the clinic's dental system, so the front desk reads it there without opening FumiSync (the
+approved settings design: "Write the result to the dental system"). In Open Dental it is
+**Eligibility Last Verified** on the plan.
+
+**What is written, and what is not**
+
+| | |
+|---|---|
+| Which answers | Only "covered", as the insurer itself just answered it. To whoever reads the date it says "this patient's coverage was checked and is fine", so a plan the insurer calls inactive, a member it cannot find or a question it did not answer writes nothing |
+| Which day | The day the insurer answered, on the clinic's own calendar. A write that succeeds on a later try still writes that day |
+| Which systems | Open Dental (`PUT /insverifies` with `VerifyType` `PatientEnrollment` and `FKey` the plan's `PatPlanNum`, API 21.1+; Open Dental keeps every earlier date in its own history). Dentrix, Dentrix Enterprise and Eaglesoft offer no way to write it: their settings show the switch as not available (`write_back_available` false) |
+| Which clinics | Those that left the switch on (`write_back`, on by default; its admins and managers change it with `PATCH .../settings/eligibility {"write_back": false}`) |
+| Counted answers | A visit whose check counts an earlier answer (a Quick check of the same person) writes nothing again: that answer wrote its day |
+
+**How** (`app/services/eligibility/write_back.py`)
+
+1. **Owed with the result.** `checks.run` saves a covered result and, in the same commit, that
+   its day is owed (`write_back = owed`, due at once). A result is never saved without what it
+   owes, and the dental system is never in the way of a result.
+2. **Written by the job.** After the checks it ran, the eligibility job writes what is owed, in a
+   short turn of its own (20 seconds), so a long morning of checks never holds the writes back.
+   The dental system is never asked inside a database transaction. One worker has a write at a
+   time (it holds it for 2 minutes); a worker that was overtaken leaves the other's outcome.
+3. **Tried again.** A dental system that does not answer is tried again after 5 minutes, 30
+   minutes, 2 hours and 6 hours (the sweep rings the job while a day is owed and due). After
+   that the day is left (`not_written`) with an error in the log for our team. A refusal (the
+   plan was dropped or replaced since) is not tried again.
+4. **No longer wanted.** If the clinic, eligibility or the writing was switched off since, the
+   day is left unwritten when its turn comes.
+5. **Never an older day after a newer one** (review, 2026-12-19). Thursday's write fails because
+   the dental system is down, and waits. On Friday the patient is checked again and Friday is
+   written. When Thursday's turn comes again it is left (`not_written`): written then, the
+   dental system would show Thursday as the last day the plan was verified. The rule: a day is
+   left when the same dental database has a later covered answer for the same plan
+   (`coverage_ref`) whose day is written or still owed. A later day that was itself left
+   unwritten holds nothing back: the older day is then the newest FumiSync has to write.
+6. **One write at a time for a plan** (review, 2026-12-19). Rule 5 looked before the request
+   went out, so two workers could still cross: Thursday's day on its way to a slow dental system,
+   Friday's sent beside it and arriving first, Thursday's arriving last. Each write now holds
+   the plan's turn while its request is out (`work_lock.alone`, a PostgreSQL advisory lock on a
+   connection of its own, named by the dental database and the plan), and looks at rule 5 only
+   once it holds it. A worker that finds the plan taken waits 30 seconds (`PLAN_BUSY_FOR`); the
+   wait is not a failed try and uses up no retry.
+7. **The newest day is sent once more where an older one may have arrived last.** Two cases: an
+   older day that is left under rule 5 after an earlier try of it was never answered (a dental
+   system that was only slow may have taken that request after the newer day went in), and an
+   older day that turns out to have been on its way while a newer one was written (the lock's
+   connection was lost). The newest written day goes back to `owed` and is written again; the
+   same date twice changes nothing in the dental system.
+8. **Clinics that share one dental database** (a DSO with `shares_practice_database`) are one
+   plan's writers together: rules 5 to 7 look at every clinic of the DSO, because a plan's id is
+   the database's. Two clinics with a database each are never compared.
+
+**What is kept** (`eligibility_checks`): `coverage_ref`, the dental system's own id for the
+patient on that plan (not the member ID); `write_back` (`owed`, `written`, `not_written`),
+`write_due_at`, `write_tries`, `written_at`. The log lines carry the check's id and the kind of
+failure only.
+
+**Database.** Migration `f4a100000029` adds those five columns, two rules and one index.
+`/health/ready` needs them: apply `f4a100000026` to `29` before deploying this code.
+
+**Things to know**
+
+1. **Not yet seen on a real Open Dental database.** The request is exactly the documented one
+   (no `ClinicNum` in the body, unlike FumiSync's other writes). The first real check (step 7)
+   should confirm the date appears in the patient's Insurance Plan window.
+2. **Nobody is told when a day could not be written.** The check's result on FumiSync's page is
+   the same either way; the failure is in the log for our team.
+
+3. **One gap left in the write order.** If an older day's *last* retry is never answered, and
+   that request still reaches the dental system after a newer day was written, nothing sends the
+   newer day again: the older day has no later turn to notice it. It needs five failed tries
+   over nine hours and a request that arrives long after it timed out.
+
+Tests: `tests/test_eligibility_write_back.py` (what is owed, the write and its retries, an older
+day never written after a newer one, two workers on one plan, a try that was never answered, a
+lost lock, clinics sharing one database, the job and the sweep, the Open Dental request, the
+switch).
+
 ## Prerequisites
 
 - Python 3.11 or newer
@@ -1537,6 +2293,7 @@ Core groups:
 - Google auth: `GOOGLE_CLIENT_ID`
 - ToroForge/Toronet: `TOROFORGE_NETWORK`, `TOROFORGE_BASE_URL`, `TOROFORGE_CONNECTW_URL`, `TOROFORGE_DEPLOYER_URL`, `TOROFORGE_ADMIN`, `TOROFORGE_ADMINPWD`, `TOROFORGE_PROJECT_ADDRESS`
 - FumiSync's top-up fee (optional, off until set): `FUNDING_CARD_FEE_RATE`, `FUNDING_BANK_FEE_USD`
+- Insurance eligibility (optional until the feature is switched on): `STEDI_API_KEY`
 
 Required values:
 
@@ -1574,6 +2331,7 @@ Required values:
 | `FRONTEND_BASE_URL` | No | The app's address in emails (invite links, settings links); defaults to `https://www.fumisync.com` |
 | `FUNDING_CARD_FEE_RATE` | No | FumiSync's fee on a card top-up, as a fraction of the amount: `0.003` is 0.3%. Defaults to `0` (no fee). See "FumiSync's fee on a top-up" |
 | `FUNDING_BANK_FEE_USD` | No | FumiSync's flat fee on a USD bank-transfer top-up, in dollars: `1.00`. Defaults to `0` (no fee) |
+| `STEDI_API_KEY` | No | FumiSync's one key at Stedi, which carries eligibility checks to the insurers. A **test** key (Stedi's portal, Test mode on; it starts `test_`) takes only Stedi's mock patients and is free; a **production** key reaches real insurers and every answer is paid for, so it goes only where real clinics run. Empty: no check is sent. See "Insurance eligibility" |
 | `OPENDENTAL_PACE_SECONDS` | No | Seconds between two calls to one OpenDental database, across every FumiSync process; defaults to `1` (OpenDental's limit; `0.5` with its Enterprise plan). `0` is for the tests only |
 
 ## ToroForge / Toronet Usage

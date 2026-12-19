@@ -17,20 +17,27 @@ never sends an appointment that has already started.
 A new appointment needs its dentist (provider_id). The clinic chooses one per CRM calendar on its
 settings page (clinic_integrations.dentists); a chair books with the dentist of the calendar it is
 mapped to.
+
+A patient's insurance is read too (coverages): NexHealth copies it from the dental system once
+that is switched on for FumiSync's key (its "financial data"; on in the sandbox). Nothing about
+insurance is ever written.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 
+from app.domain import eligibility, insurers
 from app.domain.appointment_status import BROKEN, CANCELLED, COMPLETE, NO_SHOW, SCHEDULED
 from app.domain.errors import IncompleteAnswer, NotFound, RequestRefused, UnexpectedAnswer
 from app.domain.ids import exact_id
 from app.integrations.practice.nexhealth.client import NexHealthApi
 from app.integrations.practice.ports import (
-    ChairBooking, NewAppointment, PatientDetails, PracticeAppointment, PracticePatient,
+    OTHER_RELATIONSHIP, ChairBooking, CoverageOnFile, NewAppointment, PatientDetails, PracticeAppointment,
+    PracticePatient,
 )
 from app.schemas.api import patient_model
 from app.services.clinic_connections import PRACTICE
@@ -47,6 +54,15 @@ FIRST_LOAD_PAGES = 30   # 30,000 appointments in a clinic's 60 days
 PATIENT_PAST = timedelta(days=365)
 PATIENT_FUTURE = timedelta(days=2 * 365)
 NOTE_LIMIT = 128        # NexHealth writes at most 128 characters of a note
+# A plan whose priority NexHealth left empty comes after every plan that has one.
+NO_PRIORITY = 1_000_000
+# NexHealth's subscription_relation, in the insurers' words. "self" is not here: the patient holds
+# the plan. The rest (employee, handicap_dep, injured_plaintiff, dependent, other) have no word
+# insurers take in an eligibility question.
+RELATIONSHIPS = {"spouse": eligibility.SPOUSE, "child": eligibility.CHILD,
+                 "life_partner": eligibility.OTHER_ADULT, "signif_other": eligibility.OTHER_ADULT}
+HOLDS_THE_PLAN = "self"
+DENTAL = "dental"
 
 
 @dataclass(frozen=True)
@@ -274,6 +290,74 @@ class NexHealthPractice:
                               mobile_phone=_text(bio.get("cell_phone_number")) or _text(bio.get("phone_number")),
                               email=_text(row.get("email")))
 
+    # -------------------------------------------------- insurance on file (read only)
+
+    async def coverages(self, patient_id: int) -> list[CoverageOnFile]:
+        """The patient's active plans, the primary first (the lowest priority). NexHealth answers
+        a patient it does not have with 404: no plans, as for one with none.
+
+        The list names each plan by its id and leaves out who holds it. So for a dental plan two
+        more things are read: the plan itself (the insurer's name and electronic id), and, when
+        the patient is not marked as its holder, the patient's own row on it (the policyholder).
+        A plan that is not dental is returned as listed: nobody asks about it."""
+        try:
+            rows = await self.client.insurance_coverages(patient_id)
+        except NotFound:
+            return []
+        plans: dict[int, dict | None] = {}  # two of a patient's plans may be the same one: read once
+        mine = [row for row in rows if exact_id(row.get("patient_id")) == patient_id and row.get("active") is not False]
+        coverages = [await self._coverage(row, patient_id, plans) for row in mine]
+        return sorted(coverages, key=lambda coverage: coverage.order)
+
+    async def _coverage(self, row: dict, patient_id: int, plans: dict[int, dict | None]) -> CoverageOnFile:
+        coverage_id = _exact_id(row.get("id"), "a patient's insurance", self.name)
+        priority = row.get("priority")
+        relation = _text(row.get("subscription_relation")).lower()
+        listed = dict(coverage_id=coverage_id, member_id=_text(row.get("subscriber_num")),
+                      order=priority if isinstance(priority, int) and not isinstance(priority, bool) else NO_PRIORITY)
+        if _text(row.get("insurance_type")).lower() not in ("", DENTAL):
+            own = relation == HOLDS_THE_PLAN
+            return CoverageOnFile(medical=True, carrier_id=None, carrier_name="", own_member_id=own,
+                                  policyholder_id=patient_id if own else None,
+                                  relationship=None if own else RELATIONSHIPS.get(relation, OTHER_RELATIONSHIP), **listed)
+        plan = await self._plan(exact_id(row.get("plan_id")), plans) or {}
+        name, payer_id = _text(plan.get("name")), _text(plan.get("payer_id"))
+        holder = patient_id if relation == HOLDS_THE_PLAN else await self._policyholder(coverage_id)
+        own = holder == patient_id  # whatever the relationship says: the patient is the policyholder
+        return CoverageOnFile(
+            medical=False, carrier_id=insurer_ref(name, payer_id) if name or payer_id else None, carrier_name=name,
+            carrier_payer_id=payer_id,
+            # The policyholder's id for the plan: NexHealth keeps no separate one for a dependent.
+            own_member_id=own, policyholder_id=holder,
+            relationship=None if own else RELATIONSHIPS.get(relation, OTHER_RELATIONSHIP),
+            group_number=_text(plan.get("group_num")), **listed)
+
+    async def _plan(self, plan_id: int | None, plans: dict[int, dict | None]) -> dict | None:
+        """The plan a coverage subscribes to; None when the coverage names none, or it is gone."""
+        if plan_id is None:
+            return None
+        if plan_id not in plans:
+            try:
+                plan = await self.client.insurance_plan(plan_id)
+            except NotFound:
+                plan = None
+            if plan is not None and exact_id(plan.get("id")) != plan_id:
+                raise UnexpectedAnswer(f"{self.name} answered an insurance plan read with another plan")
+            plans[plan_id] = plan
+        return plans[plan_id]
+
+    async def _policyholder(self, coverage_id: int) -> int | None:
+        """Who holds the plan: the patient record of the coverage's subscriber. None when
+        NexHealth does not say."""
+        try:
+            row = await self.client.insurance_coverage(coverage_id)
+        except NotFound:
+            return None
+        if exact_id(row.get("id")) != coverage_id:
+            raise UnexpectedAnswer(f"{self.name} answered a patient's plan read with another plan")
+        subscriber = row.get("subscriber")
+        return exact_id(subscriber.get("id")) if isinstance(subscriber, dict) else None
+
     # -------------------------------------------------- appointments
 
     async def broken_kind(self, appointment_id: int, patient_id: int, *, broken_on: date | None) -> str | None:
@@ -411,6 +495,17 @@ class DentrixEnterprisePractice(NexHealthPractice):
 
 
 INSTALLED_SYSTEMS = (DentrixPractice, EaglesoftPractice, DentrixEnterprisePractice)
+
+
+def insurer_ref(name: str, payer_id: str) -> str:
+    """One reference for an insurer across a practice's plans.
+
+    These dental systems keep no record of an insurer apart from its plans: every employer's plan
+    repeats the insurer's name and electronic id. The same name under the same id is one
+    reference, however it is capitalised or spaced, so a clinic is asked about an insurer once,
+    not once for every employer's plan."""
+    compared = f"{insurers.same_id(payer_id)}\n{insurers.same_name(name)}"
+    return hashlib.sha256(compared.encode()).hexdigest()[:32]
 
 
 def as_event(row: dict, tz) -> dict:

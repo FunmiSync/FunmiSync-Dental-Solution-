@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from runtime_support import configure_test_environment, guarded_local_services
 configure_test_environment()
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from local_database import close_local_session, local_session, local_sync_session
 from app.models.entities import RegisteredClinics, Patients, Dso, RoleAssignment, Audit_logs, ExternalOperation, Users
 from app.schemas.api import patient_model, AppointmentRequest, usercreate, cliniccreate, Webhook_requests
@@ -180,6 +180,34 @@ class DataPrivacyTests(unittest.TestCase):
             db.commit();self.assertEqual(plan(db)[0],[])
             self.assertEqual(decode_secret(row.FName),"Test")
         finally:db.close();engine.dispose()
+
+
+class LocalDatabaseTests(unittest.TestCase):
+    """The SQLite stand-in keeps an id as an id, whatever characters it happens to be made of."""
+
+    def test_an_id_that_reads_as_a_number_comes_back_as_the_same_id(self):
+        from uuid import UUID
+        # A random id is 32 characters, each one of 0-9 or a-f. About one id in a million is
+        # all digits, or digits around a single "e" (which reads as "times ten to the power
+        # of"). SQLite kept such an id as a number, and the test that drew it failed reading
+        # it back: one failing test, now and then, in a full run.
+        all_digits = UUID("12345678-9012-4345-8789-012345678901")
+        digits_around_an_e = UUID("12345678-9012-4345-8789-0123456789e1")
+        db, engine = local_sync_session()
+        try:
+            clinic = clinic_row()
+            clinic.id, clinic.owner_id = all_digits, digits_around_an_e
+            db.add(clinic)
+            db.commit()
+            db.expire_all()
+
+            back = db.scalars(select(RegisteredClinics)).one()
+            self.assertEqual((back.id, back.owner_id), (all_digits, digits_around_an_e))
+            kept_as = db.execute(text("select typeof(id), typeof(owner_id) from registered_clinics")).one()
+            self.assertEqual(tuple(kept_as), ("text", "text"))
+        finally:
+            db.close()
+            engine.dispose()
 
 
 class RegistrationAndValidationTests(unittest.IsolatedAsyncioTestCase):
@@ -431,7 +459,11 @@ class MigrationPreparationTests(unittest.TestCase):
         from alembic.config import Config
         from alembic.script import ScriptDirectory
         script=ScriptDirectory.from_config(Config("alembic.ini"))
-        self.assertEqual(script.get_heads(),["f4a100000025"])
+        self.assertEqual(script.get_heads(),["f4a100000029"])
+        self.assertEqual(script.get_revision("f4a100000029").down_revision,"f4a100000028")
+        self.assertEqual(script.get_revision("f4a100000028").down_revision,"f4a100000027")
+        self.assertEqual(script.get_revision("f4a100000027").down_revision,"f4a100000026")
+        self.assertEqual(script.get_revision("f4a100000026").down_revision,"f4a100000025")
         self.assertEqual(script.get_revision("f4a100000025").down_revision,"f4a100000024")
         self.assertEqual(script.get_revision("f4a100000024").down_revision,"f4a100000023")
         self.assertEqual(script.get_revision("f4a100000023").down_revision,"f4a100000022")
@@ -574,7 +606,8 @@ class MigrationPreparationTests(unittest.TestCase):
         import sqlalchemy as sa
         from sqlalchemy.schema import CreateTable
         # The bell's notices came later (f4a100000012): its columns, and alert_id made optional.
-        later={"user_notifications":{"kind","clinic_id","dso_id","message"}}
+        # And what a notice is about (f4a100000028: subject_key).
+        later={"user_notifications":{"kind","clinic_id","dso_id","message","subject_key"}}
         made_optional={("user_notifications","alert_id")}
         for call in fake.create_table.call_args_list:  # the two new tables, column for column
             table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
@@ -887,6 +920,209 @@ class MigrationPreparationTests(unittest.TestCase):
         with patch.object(module,"op",MagicMock()) as down:module.downgrade()
         self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["quarantined_rows"])
         self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},{i.name for i in model.indexes})
+    def test_clinic_insurers_migration_adds_what_the_model_declares(self):
+        # f4a100000026: each clinic's insurers, matched once to the clearinghouse's (eligibility step 2,
+        # owner 2026-12-17). Its own migration: one new table, nothing else changes.
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ClinicInsurer
+        spec=importlib.util.spec_from_file_location("clinic_insurers_migration","alembic/versions/f4a100000026_clinic_insurers.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        self.assertEqual((module.revision,module.down_revision),("f4a100000026","f4a100000025"))
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect();model=ClinicInsurer.__table__
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    tuple(sorted((fk.target_fullname,fk.ondelete) for fk in column.foreign_keys)))
+        [call]=fake.create_table.call_args_list
+        table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
+        self.assertEqual(table.name,model.name)
+        self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in model.columns})
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        self.assertEqual(checks(table),checks(model))
+        self.assertEqual(set(checks(model)),{"ck_clinic_insurer_state","ck_clinic_insurer_matched"})
+        # One row per clinic and carrier: two workers placing the same carrier keep one.
+        uniques=lambda t:{c.name:tuple(col.name for col in c.columns) for c in t.constraints
+                          if isinstance(c,sa.UniqueConstraint)}
+        self.assertEqual(uniques(table),uniques(model))
+        self.assertEqual(uniques(model),{"uq_clinic_insurer_carrier":("clinic_id","carrier_ref")})
+        indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False)) for c in fake.create_index.call_args_list}
+        self.assertEqual(indexes,{i.name:(model.name,tuple(col.name for col in i.columns),bool(i.unique)) for i in model.indexes})
+        self.assertFalse(fake.add_column.called or fake.alter_column.called)  # nothing else changes
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["clinic_insurers"])
+        self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},{i.name for i in model.indexes})
+    def test_eligibility_checks_migration_adds_what_the_models_declare(self):
+        # f4a100000027: each clinic's eligibility switch, and one row per check (eligibility step 3,
+        # owner 2026-12-15 and 2026-12-17). Its own migration: two new tables, nothing else changes.
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ClinicEligibility, EligibilityCheck
+        spec=importlib.util.spec_from_file_location("eligibility_checks_migration","alembic/versions/f4a100000027_eligibility_checks.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        self.assertEqual((module.revision,module.down_revision),("f4a100000027","f4a100000026"))
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        models={model.__table__.name:model.__table__ for model in (ClinicEligibility,EligibilityCheck)}
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    tuple(sorted((fk.target_fullname,fk.ondelete) for fk in column.foreign_keys)))
+        metadata=sa.MetaData()
+        tables={call.args[0]:sa.Table(call.args[0],metadata,*call.args[1:]) for call in fake.create_table.call_args_list}
+        self.assertEqual(list(tables),["clinic_eligibility","eligibility_checks"])
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        uniques=lambda t:{c.name:tuple(col.name for col in c.columns) for c in t.constraints
+                          if isinstance(c,sa.UniqueConstraint)}
+        # The settings page's (f4a100000028), and the day owed to the dental system (f4a100000029).
+        later={"write_back","bell","morning_email","emailed_on","coverage_ref","write_due_at","write_tries","written_at"}
+        later_rules={"ck_eligibility_check_write_back","ck_eligibility_check_write_owed","ix_eligibility_checks_write_due"}
+        for name,model in models.items():
+            self.assertEqual({c.name:described(c) for c in tables[name].columns},
+                             {c.name:described(c) for c in model.columns if c.name not in later})
+            self.assertEqual(checks(tables[name]),{n:rule for n,rule in checks(model).items() if n not in later_rules})
+            self.assertEqual(uniques(tables[name]),uniques(model))
+        # One row per clinic; on only with the NPI every question is asked under.
+        self.assertEqual(uniques(models["clinic_eligibility"]),{"uq_clinic_eligibility_clinic":("clinic_id",)})
+        self.assertEqual(set(checks(models["clinic_eligibility"])),{"ck_clinic_eligibility_npi","ck_clinic_eligibility_hour"})
+        self.assertEqual(set(checks(models["eligibility_checks"]))-later_rules,
+                         {"ck_eligibility_check_kind","ck_eligibility_check_state","ck_eligibility_check_outcome",
+                          "ck_eligibility_check_due","ck_eligibility_check_done"})
+        where=lambda condition:str(condition) if condition is not None else None
+        indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False),where(c.kwargs.get("postgresql_where")))
+                 for c in fake.create_index.call_args_list}
+        self.assertEqual(indexes,{i.name:(model.name,tuple(col.name for col in i.columns),bool(i.unique),
+                                          where(i.dialect_options["postgresql"].get("where")))
+                                  for model in models.values() for i in model.indexes if i.name not in later_rules})
+        # One check waits per visit, and FumiSync's own check of a visit is one per day it is on
+        # and patient it is for (a visit given to another patient owes that one a check too).
+        self.assertEqual(indexes["uq_eligibility_checks_waiting"],("eligibility_checks",("appointment_id",),True,"state = 'due'"))
+        self.assertEqual(indexes["uq_eligibility_checks_own"],
+                         ("eligibility_checks",("appointment_id","visit_on","patient_id","own_turn"),True,
+                          "asked_by IS NULL AND state <> 'dropped'"))
+        # A check keeps who it was about when the patient's row goes: the history still lists it.
+        [about]=[fk for fk in tables["eligibility_checks"].foreign_keys if fk.parent.name=="patient_id"]
+        self.assertEqual((about.target_fullname,about.ondelete,tables["eligibility_checks"].c.patient_id.nullable),
+                         ("patients.id","SET NULL",True))
+        self.assertFalse(fake.add_column.called or fake.alter_column.called)  # nothing else changes
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        # The checks go first: they point at nothing the other table holds, but the order is the reverse of the upgrade's.
+        self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["eligibility_checks","clinic_eligibility"])
+        self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},
+                         {i.name for model in models.values() for i in model.indexes if i.name not in later_rules})
+    def test_eligibility_write_back_migration_adds_what_the_models_declare(self):
+        # f4a100000029: the day a coverage was verified, owed to the clinic's dental system
+        # (eligibility step 6, the owner's approved settings design of 2026-12-15).
+        import importlib.util
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import EligibilityCheck
+        spec=importlib.util.spec_from_file_location("eligibility_write_back_migration","alembic/versions/f4a100000029_eligibility_write_back.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        self.assertEqual((module.revision,module.down_revision),("f4a100000029","f4a100000028"))
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        check=EligibilityCheck.__table__
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None)
+        added={(c.args[0],c.args[1].name):described(c.args[1]) for c in fake.add_column.call_args_list}
+        names=("coverage_ref","write_back","write_due_at","write_tries","written_at")
+        self.assertEqual(added,{("eligibility_checks",name):described(check.c[name]) for name in names})
+        # Every check there is owes nothing: empty, and no try counted.
+        self.assertEqual([added[("eligibility_checks",name)] for name in names],
+                         [("BIGINT",True,None),("VARCHAR(12)",True,None),("TIMESTAMP WITH TIME ZONE",True,None),
+                          ("INTEGER",False,"0"),("TIMESTAMP WITH TIME ZONE",True,None)])
+        rules={c.name:str(c.sqltext) for c in check.constraints if getattr(c,"sqltext",None) is not None}
+        self.assertEqual({c.args[0]:(c.args[1],c.args[2]) for c in fake.create_check_constraint.call_args_list},
+                         {name:("eligibility_checks",rules[name])
+                          for name in ("ck_eligibility_check_write_back","ck_eligibility_check_write_owed")})
+        # An owed day always says when it is written next, and to which plan.
+        self.assertEqual(rules["ck_eligibility_check_write_owed"],
+                         "write_back IS NULL OR write_back <> 'owed' OR (write_due_at IS NOT NULL AND coverage_ref IS NOT NULL)")
+        where=lambda condition:str(condition) if condition is not None else None
+        due=next(i for i in check.indexes if i.name=="ix_eligibility_checks_write_due")
+        self.assertEqual([(c.args[0],c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False),where(c.kwargs.get("postgresql_where")))
+                          for c in fake.create_index.call_args_list],
+                         [(due.name,"eligibility_checks",("write_due_at",),False,"write_back = 'owed'")])
+        self.assertEqual(where(due.dialect_options["postgresql"].get("where")),"write_back = 'owed'")
+        self.assertFalse(fake.create_table.called or fake.alter_column.called or fake.drop_column.called)  # nothing else changes
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args for c in down.drop_column.call_args_list],
+                         [("eligibility_checks",name) for name in reversed(names)])
+        self.assertEqual([c.args[0] for c in down.drop_constraint.call_args_list],
+                         ["ck_eligibility_check_write_owed","ck_eligibility_check_write_back"])
+        self.assertEqual([c.args[0] for c in down.drop_index.call_args_list],["ix_eligibility_checks_write_due"])
+    def test_eligibility_settings_migration_adds_what_the_models_declare(self):
+        # f4a100000028: the settings page's switches, the admin's permission, and what a bell notice
+        # is about (eligibility step 4, the owner's approved settings design of 2026-12-15).
+        import importlib.util
+        import sqlalchemy as sa
+        from sqlalchemy.dialects import postgresql
+        from app.models.entities import ClinicEligibility, EligibilityPermission, UserNotification
+        spec=importlib.util.spec_from_file_location("eligibility_settings_migration","alembic/versions/f4a100000028_eligibility_settings.py")
+        module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+        self.assertEqual((module.revision,module.down_revision),("f4a100000028","f4a100000027"))
+        fake=MagicMock()
+        with patch.object(module,"op",fake):module.upgrade()
+        dialect=postgresql.dialect()
+        settings=ClinicEligibility.__table__;permission=EligibilityPermission.__table__;notice=UserNotification.__table__
+        def described(column):
+            return (column.type.compile(dialect),column.nullable,
+                    str(column.server_default.arg) if column.server_default is not None else None,
+                    tuple(sorted((fk.target_fullname,fk.ondelete) for fk in column.foreign_keys)))
+        added={(c.args[0],c.args[1].name):described(c.args[1]) for c in fake.add_column.call_args_list}
+        self.assertEqual(added,{("clinic_eligibility","write_back"):described(settings.c.write_back),
+                                ("clinic_eligibility","bell"):described(settings.c.bell),
+                                ("clinic_eligibility","morning_email"):described(settings.c.morning_email),
+                                ("clinic_eligibility","emailed_on"):described(settings.c.emailed_on),
+                                ("user_notifications","subject_key"):described(notice.c.subject_key)})
+        # A clinic that is on already keeps the bell and the write-back, and gets no email it did not ask for.
+        self.assertEqual([added[("clinic_eligibility",name)][:3] for name in ("write_back","bell","morning_email")],
+                         [("BOOLEAN",False,"true"),("BOOLEAN",False,"true"),("BOOLEAN",False,"false")])
+        self.assertEqual(added[("user_notifications","subject_key")][:3],("VARCHAR(64)",True,None))  # empty for every notice so far
+        [call]=fake.create_table.call_args_list
+        table=sa.Table(call.args[0],sa.MetaData(),*call.args[1:])
+        self.assertEqual(table.name,"eligibility_permissions")
+        self.assertEqual({c.name:described(c) for c in table.columns},{c.name:described(c) for c in permission.columns})
+        checks=lambda t:{c.name:str(c.sqltext) for c in t.constraints if isinstance(c,sa.CheckConstraint)}
+        uniques=lambda t:{c.name:tuple(col.name for col in c.columns) for c in t.constraints
+                          if isinstance(c,sa.UniqueConstraint)}
+        self.assertEqual(checks(table),checks(permission))
+        self.assertEqual(uniques(table),uniques(permission))
+        # One permission per clinic, number and version of the terms: switching off and on asks nothing new.
+        self.assertEqual(uniques(permission),{"uq_eligibility_permission":("clinic_id","npi","terms_version")})
+        # The proof outlives a removed person or clinic: its ids point at nothing.
+        self.assertFalse(any(column.foreign_keys for column in permission.columns))
+        where=lambda condition:str(condition) if condition is not None else None
+        indexes={c.args[0]:(c.args[1],tuple(c.args[2]),c.kwargs.get("unique",False),where(c.kwargs.get("postgresql_where")))
+                 for c in fake.create_index.call_args_list}
+        subject=next(i for i in notice.indexes if i.name=="ix_user_notifications_subject")
+        self.assertEqual(indexes,{"ix_eligibility_permissions_id":("eligibility_permissions",("id",),True,None),
+                                  subject.name:("user_notifications",tuple(c.name for c in subject.columns),False,
+                                                where(subject.dialect_options["postgresql"].get("where")))})
+        self.assertEqual(indexes[subject.name][1:],(("clinic_id","kind","subject_key"),False,"subject_key IS NOT NULL"))
+        # Rows are final in the database too: a trigger refuses any change or deletion.
+        function,trigger=[c.args[0] for c in fake.execute.call_args_list]
+        self.assertIn("RAISE EXCEPTION 'eligibility_permissions rows are final",function)
+        self.assertIn("BEFORE UPDATE OR DELETE ON eligibility_permissions",trigger)
+        self.assertFalse(fake.alter_column.called or fake.drop_column.called)  # nothing else changes
+        with patch.object(module,"op",MagicMock()) as down:module.downgrade()
+        self.assertEqual([c.args[0] for c in down.drop_table.call_args_list],["eligibility_permissions"])
+        self.assertEqual([c.args for c in down.drop_column.call_args_list],
+                         [("user_notifications","subject_key"),("clinic_eligibility","emailed_on"),
+                          ("clinic_eligibility","morning_email"),("clinic_eligibility","bell"),
+                          ("clinic_eligibility","write_back")])
+        self.assertEqual([c.args[0] for c in down.execute.call_args_list],
+                         ["DROP TRIGGER IF EXISTS eligibility_permissions_are_final ON eligibility_permissions",
+                          "DROP FUNCTION IF EXISTS eligibility_permissions_are_final()"])
+        self.assertEqual({c.args[0] for c in down.drop_index.call_args_list},
+                         {"ix_user_notifications_subject","ix_eligibility_permissions_id"})
     def test_write_turns_migration_adds_what_the_model_declares(self):
         # f4a100000025: older writes whose word may still come (and until when, once sent again), a
         # write's last turn at being sent again, and when a stuck action or a top-up is asked about

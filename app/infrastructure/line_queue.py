@@ -1,7 +1,8 @@
 """The doorbell for clinic lines: queue a job that works through one clinic's CRM events.
 
 This is the only module that queues the line's jobs, the two email jobs (clinic alerts; account
-and team emails), the two stuck-action jobs (dental systems and CRMs; wallets), the jobs that stop a switched-off clinic's dental system sending its changes and
+and team emails), the two stuck-action jobs (dental systems and CRMs; wallets), the eligibility
+checks' job, the jobs that stop a switched-off clinic's dental system sending its changes and
 start it again once the clinic is switched back on, and the job that starts a new clinic (its keys
 tested, then its first load). The job is named by its dotted
 path, so code that rings the bell (the webhook, the line service) never imports the
@@ -38,6 +39,12 @@ STUCK_TIMEOUT = 5 * 60
 # own wait.
 RESEND_WRITES_JOB = "app.infrastructure.workers.appointments.resend_writes_job"
 RESEND_WRITES_TIMEOUT = 5 * 60
+# The eligibility checks that are due (workers.eligibility): the job starts new ones for a minute
+# (eligibility.BUDGET); this is that, the last one's reads of the dental system, the two minutes
+# its insurer may take to answer, and then the short turn of writes to the dental systems
+# (eligibility.WRITE_BUDGET) with the last write's own wait.
+ELIGIBILITY_JOB = "app.infrastructure.workers.eligibility.eligibility_checks_job"
+ELIGIBILITY_TIMEOUT = 6 * 60
 EMAIL_TIMEOUT = 10 * 60  # a batch of emails, each up to 15 seconds on a slow email server
 JOB_RETRY = {"max": 3, "interval": [30, 60, 120]}  # only used when a worker dies mid-job
 # RQ stops a job after 3 minutes by default; a full turn (many events, a few calls to the
@@ -151,6 +158,13 @@ async def ring_resend_writes() -> None:
     recovery sweep rings it while one is due). Best effort: the next sweep rings it again."""
     await _ring_stuck(RESEND_WRITES_JOB, "Could not queue the job that sends unwritten changes again",
                       timeout=RESEND_WRITES_TIMEOUT)
+
+
+async def ring_eligibility_checks() -> None:
+    """Queue the job that asks the insurers the eligibility checks that are due. Called after the
+    commit that saved a person's check, and by the recovery sweep while any is due. Best effort:
+    if Redis fails, the checks wait in Postgres and the next sweep rings again."""
+    await _ring_stuck(ELIGIBILITY_JOB, "Could not queue the eligibility checks job", timeout=ELIGIBILITY_TIMEOUT)
 
 
 async def _ring_stuck(job: str, trouble: str, *, timeout: int = STUCK_TIMEOUT) -> None:

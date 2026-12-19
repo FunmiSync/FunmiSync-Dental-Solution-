@@ -481,6 +481,12 @@ class ApiBehaviorTests(unittest.TestCase):
         asked = additions["top_up_cancel_unconfirmed"]  # reviewed 2026-12-17: a cancel ToroForge could not confirm
         assert not asked["openapi_paths"]
         expected["components"]["schemas"].update(asked["openapi_schemas"])
+        eligibility = additions["eligibility_settings"]  # reviewed 2026-12-17: Settings > Eligibility, and its bell kind
+        expected["paths"].update(eligibility["openapi_paths"])
+        expected["components"]["schemas"].update(eligibility["openapi_schemas"])
+        page = additions["eligibility_page"]  # reviewed 2026-12-17: the Eligibility page and its Quick checks
+        expected["paths"].update(page["openapi_paths"])
+        expected["components"]["schemas"].update(page["openapi_schemas"])
         self.assertEqual(expected, self.app.openapi())
 
     def test_my_password_routes_take_the_signed_in_account_never_an_email(self):

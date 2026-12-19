@@ -15,7 +15,9 @@ from app.integrations.practice.nexhealth.adapter import INSTALLED_SYSTEMS
 from app.integrations.practice.nexhealth.events import NexHealthEvents
 from app.integrations.practice.opendental.adapter import OpenDentalPractice
 from app.integrations.practice.opendental.events import OpenDentalEvents
-from app.integrations.practice.ports import PracticeEvents, PracticeFeed, PracticeSystem
+from app.integrations.practice.ports import (
+    PracticeEvents, PracticeFeed, PracticeInsurance, PracticeSystem, PracticeVerification,
+)
 from app.models.entities import RegisteredClinics
 from app.services.clinic_connections import CREDENTIAL_NAMES, OLD_CLINICS_DENTAL_SYSTEM, PRACTICE, credential
 
@@ -65,6 +67,18 @@ def practice_feed_for(clinic: RegisteredClinics, *, keys: Mapping[str, str | Non
     built = system.for_clinic(clinic, practice_keys(clinic) if keys is None else keys,
                               allow_switched_off=allow_switched_off)
     return built if isinstance(built, PracticeFeed) else None
+
+
+def reads_insurance(provider: str) -> bool:
+    """FumiSync can read a patient's insurance from this dental system."""
+    system = _SYSTEMS.get((provider or "").strip().lower())
+    return system is not None and issubclass(system, PracticeInsurance)
+
+
+def writes_verification(provider: str) -> bool:
+    """FumiSync can write "eligibility last verified" to a patient's plan in this dental system."""
+    system = _SYSTEMS.get((provider or "").strip().lower())
+    return system is not None and issubclass(system, PracticeVerification)
 
 
 def practice_events_for(provider: str) -> PracticeEvents | None:

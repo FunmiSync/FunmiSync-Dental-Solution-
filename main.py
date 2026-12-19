@@ -29,6 +29,7 @@ from app.controllers.billing import toroforge_funding
 from app.controllers import notifications
 from app.controllers import audit_log
 from app.controllers.workspaces import clinic_settings
+from app.controllers.workspaces import eligibility, eligibility_settings
 from app.controllers import dashboard
 from app.controllers.errors import service_error_handler
 from app.services.errors import ServiceError
@@ -87,6 +88,8 @@ app.include_router(health.router)
 app.include_router(notifications.router)
 app.include_router(audit_log.router)
 app.include_router(clinic_settings.router)
+app.include_router(eligibility_settings.router)
+app.include_router(eligibility.router)
 app.include_router(dashboard.router)
 
 

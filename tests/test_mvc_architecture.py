@@ -88,7 +88,7 @@ with patch("sqlalchemy.engine.Engine.connect", side_effect=AssertionError("No da
     from sqlalchemy.orm import configure_mappers
     configure_mappers()
     from main import app
-    assert len(app.openapi()["paths"]) == 72  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15) + an installed dental system's 5 settings paths (2026-12-16) + NexHealth's webhook (2026-12-16) + your own password, signed in: its code and the change (2026-12-16)
+    assert len(app.openapi()["paths"]) == 91  # 38 + 3 reviewed notification routes - the wallet password rotate route + 2 audit log routes + 5 settings paths (2026-12-03; 2026-12-06 removed webhook-secret/old) + the dental system's webhook + its computer on the settings page (2026-12-08) + sign-up code and password reset (4, 2026-12-08) + a DSO's shared database: its webhook and the DSO's dental-system settings (2026-12-08) + a DSO's and a clinic's team member (2026-12-09) + a top-up's fee (2026-12-09) + switch a clinic back on, change my name, clear one notice (2026-12-09) + cancel a top-up from ToroForge's page (2026-12-10) - KYC and its status (2026-12-10: wallets are FumiSync's own) + cancel a top-up with its link's key, no login (2026-12-12) + a clinic's and a DSO's Overview (2026-12-15) + accept the agreements (2026-12-15) + an installed dental system's 5 settings paths (2026-12-16) + NexHealth's webhook (2026-12-16) + your own password, signed in: its code and the change (2026-12-16) + a clinic's Settings > Eligibility: 8 paths (2026-12-17) + its Eligibility page: 10 paths (2026-12-17) + the count of visits to fix, for the menu (2026-12-18)
 '''
         pairs = [("core.models", "app.models.entities"), ("auth.login", "app.controllers.auth.login"),
                  ("workers.workers", "app.infrastructure.workers.appointments")]
@@ -137,6 +137,7 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # folder (or its old provider path) is imported only by app/integrations itself,
         # so adding a vendor never means editing the core.
         vendor_modules = ("app.integrations.practice.opendental", "app.integrations.crm.ghl",
+                          "app.integrations.eligibility.stedi", "app.integrations.npi.nppes",
                           "app.infrastructure.providers.opendental", "app.infrastructure.providers.ghl",
                           "app.infrastructure.providers.payloads")
         core = [ROOT / "app" / part for part in ("services", "controllers", "infrastructure/workers")]
@@ -192,7 +193,13 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         # + POST accept the Terms of Service, Privacy Policy and a business's BAA (2026-12-15)
         # + 6 routes of a dental system installed on the clinic's server, on its settings (2026-12-16)
         # + POST /me/password/code and POST /me/password: your own password, signed in (2026-12-16)
-        self.assertEqual(len(captured["routes"]), 80)
+        # + 9 routes of a clinic's Settings > Eligibility: the page, its switches, the NPI and its
+        #   registry lookup, on and off, and the clinic's insurers (list, search, choose) (2026-12-17)
+        # + 10 routes of a clinic's Eligibility page: the page, Check, Paying themselves, Check all, the
+        #   people and insurers a Quick check searches, the two Quick checks, one read again, and
+        #   every check (2026-12-17)
+        # + GET the count of a clinic's visits to fix, for the menu (2026-12-18)
+        self.assertEqual(len(captured["routes"]), 100)
         # 61 + 3 notification shapes - 8 vendor payloads moved to their adapters + 2 audit log shapes
         # + 10 settings shapes (all reviewed; 2026-12-06 removed webhook_secret_rotate_in and _stopped_out)
         # + practice_webhook_response + dental_changes_out, dental_computer_in, dental_computer_saved_out (2026-12-08)
@@ -214,7 +221,17 @@ class ArchitectureBoundaryTests(unittest.TestCase):
         #   it_contact_in/_out, install_ask_in, installed_chair_in/_out, installed_chairs_in/_out,
         #   installed_chairs_saved_out, installed_named_out (2026-12-16)
         # + my_password_code_out, my_password_change_request (2026-12-16)
-        self.assertEqual(len(captured["schemas"]), 119)
+        # + the 13 shapes of Settings > Eligibility: eligibility_settings_in/_out, eligibility_switch_on_in,
+        #   eligibility_npi_in, eligibility_permission_out, npi_registered_out, npi_lookup_out,
+        #   clinic_insurer_out, clinic_insurers_out, insurer_choice_in/_out, insurer_choices_out,
+        #   insurer_chosen_out (2026-12-17)
+        # + the 13 shapes of the Eligibility page: eligibility_page_out, eligibility_day_out,
+        #   eligibility_result_out, eligibility_visit_out, eligibility_quick_check_in/_out,
+        #   eligibility_card_person_in, eligibility_day_checked_out, eligibility_person_out,
+        #   eligibility_people_out, eligibility_history_out, eligibility_history_item_out,
+        #   eligibility_history_next_out (2026-12-17)
+        # + eligibility_to_fix_out: the count beside the page's name in the menu (2026-12-18)
+        self.assertEqual(len(captured["schemas"]), 146)
         self.assertEqual(len(captured["cookies"]), 3)
 
 
@@ -343,7 +360,10 @@ class ModelMetadataTests(unittest.TestCase):
         # + ClinicFirstLoad (f4a100000013) - WalletCreationRequest (f4a100000019: a wallet is made in one step)
         # + agreement_acceptances (f4a100000021), practice_installs and practice_writes (f4a100000022)
         # + practice_write_answers (f4a100000023)
-        self.assertEqual(len(Base.registry.mappers), 33)  # + quarantined_rows (f4a100000024)
+        # + quarantined_rows (f4a100000024)
+        # + clinic_insurers (f4a100000026), clinic_eligibility and eligibility_checks (f4a100000027)
+        # + eligibility_permissions (f4a100000028)
+        self.assertEqual(len(Base.registry.mappers), 37)
 
     def test_postgres_ddl_changes_are_limited_to_reviewed_phase_4_tables(self):
         from app.models.entities import Base
@@ -390,7 +410,17 @@ class ModelMetadataTests(unittest.TestCase):
                                         # the system's word on a write that came before it was saved (f4a100000023)
                                         "practice_write_answers",
                                         # rows a dental system sent that FumiSync could not read (f4a100000024)
-                                        "quarantined_rows"})
+                                        "quarantined_rows",
+                                        # each clinic's insurers, matched once to the clearinghouse's
+                                        # (f4a100000026; eligibility step 2)
+                                        "clinic_insurers",
+                                        # each clinic's eligibility switch, and one row per check
+                                        # (f4a100000027; eligibility step 3)
+                                        "clinic_eligibility", "eligibility_checks",
+                                        # the admin's permission to check under the clinic's NPI; the settings
+                                        # page's switches, and what a bell notice is about, are on
+                                        # clinic_eligibility and user_notifications (f4a100000028; step 4)
+                                        "eligibility_permissions"})
         # user_notifications also carries the bell's notices about a clinic (f4a100000012).
         # wallets: a name, FumiSync's own unique address, and no ToroForge wallet (f4a100000019).
         expected.pop("wallet_creation_requests")  # a wallet is made in one step (f4a100000019)

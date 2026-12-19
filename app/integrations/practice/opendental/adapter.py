@@ -9,13 +9,15 @@ it as the CRM workflow gives it, so it is passed through as OpenDental writes it
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from app.domain import eligibility
 from app.domain.appointment_status import CANCELLED, NO_SHOW
 from app.domain.errors import IncompleteAnswer, NotFound, UnexpectedAnswer
 from app.domain.ids import exact_id
 from app.integrations.practice.opendental.client import openDentalApi
 from app.integrations.practice.opendental.scheduling import fmt, pattern_for
 from app.integrations.practice.ports import (
-    ChairBooking, FeedState, NewAppointment, PatientDetails, PracticeAppointment, PracticePatient,
+    OTHER_RELATIONSHIP, ChairBooking, CoverageOnFile, FeedState, InsuranceCarrier, NewAppointment, PatientDetails,
+    PracticeAppointment, PracticePatient,
 )
 from app.integrations.practice.opendental.schemas import Appointments_create, Appointments_update, create_commslogs, create_pop_ups
 from app.schemas.api import patient_model
@@ -123,6 +125,34 @@ class OpenDentalPractice:
         return PatientDetails(patient_id=patient_id, first_name=_text(row.get("FName")),
                               last_name=_text(row.get("LName")), birth_date=_day(row.get("Birthdate")),
                               mobile_phone=_text(row.get("WirelessPhone")), email=_text(row.get("Email")))
+
+    # -------------------------------------------------- insurance on file (read only)
+
+    async def coverages(self, patient_id: int) -> list[CoverageOnFile]:
+        """The plans on the patient's Family Module, the primary first. OpenDental answers a
+        patient it does not have with 404: no plans, as for one with none."""
+        try:
+            rows = _records(await self.client.get_patient_insurance(patient_id), "a patient's insurance")
+        except NotFound:
+            return []
+        return sorted((_coverage(row, patient_id) for row in rows), key=lambda coverage: coverage.order)
+
+    async def mark_verified(self, coverage_id: int, on: date) -> None:
+        """Sets "Eligibility Last Verified" on the patient's plan (Family Module, Insurance Plan
+        window): the one thing eligibility writes to OpenDental."""
+        await self.client.set_eligibility_verified(coverage_id, on.isoformat())
+
+    async def carrier(self, carrier_id: int) -> InsuranceCarrier | None:
+        try:
+            row = await self.client.get_carrier(carrier_id)
+        except NotFound:
+            return None
+        if not isinstance(row, dict):
+            raise UnexpectedAnswer(f"OpenDental answered a carrier read with {type(row).__name__}, not a record")
+        if exact_id(row.get("CarrierNum")) != carrier_id:
+            raise UnexpectedAnswer("OpenDental answered a carrier read with another carrier")
+        return InsuranceCarrier(carrier_id=carrier_id, name=_text(row.get("CarrierName")),
+                                payer_id=_text(row.get("ElectID")))
 
     async def broken_kind(self, appointment_id: int, patient_id: int, *, broken_on: date | None) -> str | None:
         """OpenDental charts D9986 (missed) or D9987 (cancelled) when staff break an appointment, if
@@ -354,6 +384,42 @@ def _patient(row: dict) -> PracticePatient:
 
 def _text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _true(value) -> bool:
+    """OpenDental writes its yes/no fields as the words "true" and "false"."""
+    return value is True or _text(value).lower() == "true"
+
+
+# OpenDental's patplan.Relationship, in the insurers' words. Self is not here: the patient holds
+# the plan. The rest (Employee, HandicapDep, InjuredPlaintiff, Dependent) have no word insurers
+# take in an eligibility question.
+RELATIONSHIPS = {"spouse": eligibility.SPOUSE, "child": eligibility.CHILD,
+                 "lifepartner": eligibility.OTHER_ADULT, "signifother": eligibility.OTHER_ADULT}
+
+
+def _coverage(row: dict, patient_id: int) -> CoverageOnFile:
+    """One row of a patient's Family Module insurance.
+
+    PatID is "an optional patient ID which overrides Subscriber ID on eclaims": the patient's own
+    member ID, when the insurer gave them one. Without it the plan goes by the subscriber's."""
+    holder = exact_id(row.get("Subscriber"))
+    relationship = _text(row.get("Relationship")).lower()
+    own = holder == patient_id or relationship == "self"
+    own_id = _text(row.get("PatID"))
+    return CoverageOnFile(
+        coverage_id=_exact_id(row.get("PatPlanNum"), "a patient's insurance", "PatPlanNum"),
+        order=exact_id(row.get("Ordinal")) or 1,
+        medical=_true(row.get("IsMedical")),
+        carrier_id=exact_id(row.get("CarrierNum")) or None,
+        carrier_name=_text(row.get("CarrierName")),
+        member_id=own_id or _text(row.get("SubscriberID")),
+        own_member_id=own or bool(own_id),
+        policyholder_id=holder or None,
+        relationship=None if own else RELATIONSHIPS.get(relationship, OTHER_RELATIONSHIP),
+        group_number=_text(row.get("GroupNum")),
+        pending=_true(row.get("IsPending")),
+    )
 
 
 def _day(value) -> str:

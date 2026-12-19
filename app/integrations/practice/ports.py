@@ -143,6 +143,69 @@ class PracticeFeed(Protocol):
         """Stop everything it sends to url; how many it stopped."""
 
 
+# How a patient is related to whoever holds their insurance plan, when that is someone else:
+# SPOUSE, CHILD and OTHER_ADULT as insurers know them (app.domain.eligibility), or OTHER for a
+# relationship insurers have no word for.
+OTHER_RELATIONSHIP = "OTHER"
+
+
+@dataclass(frozen=True)
+class CoverageOnFile:
+    """One insurance plan the dental system has on file for a patient."""
+    coverage_id: int             # the system's id for this patient on this plan
+    order: int                   # the lowest is the primary plan, the next the secondary, ...
+    medical: bool                # not a dental plan (a medical or a vision one)
+    carrier_id: int | str | None  # the system's reference for the insurer; None: the plan names none
+    carrier_name: str            # as the clinic's team typed it
+    member_id: str               # the id the insurer knows this coverage by; "" when none is on file
+    own_member_id: bool          # member_id is the patient's own, not the policyholder's
+    policyholder_id: int | None  # the system's patient id of whoever holds the plan
+    relationship: str | None     # None: the patient holds the plan; else SPOUSE, CHILD, OTHER_ADULT or OTHER
+    group_number: str = ""
+    pending: bool = False        # the clinic's team marked it incomplete or unverified
+    # The insurer's electronic id ("" when the clinic entered none), when the system gives it with
+    # the plan. None: the system keeps it on the insurer's own record (PracticeCarriers.carrier).
+    carrier_payer_id: str | None = None
+
+
+@dataclass(frozen=True)
+class InsuranceCarrier:
+    """An insurer as the dental system has it."""
+    carrier_id: int | str
+    name: str
+    payer_id: str  # its electronic id, as entered for the clinic's claims; "" when none
+
+
+@runtime_checkable
+class PracticeInsurance(Protocol):
+    """A dental system FumiSync can read a patient's insurance from. Read only: nothing here
+    changes the system."""
+
+    async def coverages(self, patient_id: int) -> list[CoverageOnFile]:
+        """Every plan on file for the patient, the primary first. [] when none is: the patient
+        may pay themselves, or their insurance was not entered yet."""
+
+
+@runtime_checkable
+class PracticeCarriers(Protocol):
+    """A dental system that keeps each insurer as a record of its own, apart from the plans: the
+    insurer's electronic id is read from there. A system whose plans carry it
+    (CoverageOnFile.carrier_payer_id) has none of this."""
+
+    async def carrier(self, carrier_id: int) -> InsuranceCarrier | None:
+        """One insurer; None when the system has no such carrier."""
+
+
+@runtime_checkable
+class PracticeVerification(Protocol):
+    """A dental system FumiSync can tell that a patient's coverage was verified with the insurer:
+    the date its own team reads on the patient's plan. The one thing eligibility writes there."""
+
+    async def mark_verified(self, coverage_id: int, on: date) -> None:
+        """Set the day the patient's eligibility on this plan (CoverageOnFile.coverage_id) was
+        last verified. Raises RequestRefused when the system no longer has that plan."""
+
+
 @dataclass(frozen=True)
 class NewAppointment:
     patient_id: int

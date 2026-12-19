@@ -3,11 +3,23 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 from sqlalchemy import Boolean, MetaData, event, text
+from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import DefaultClause
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from app.models.entities import Base
+
+
+@compiles(UUID, "sqlite")
+def _id_columns_hold_text(type_, compiler, **kw):
+    """PostgreSQL has a real uuid column. SQLite has none: a column declared UUID is one it
+    reads as numeric, so an id whose 32 characters happen to be all digits (or digits around
+    a single "e") is kept as a number, and reading it back as an id fails. That is about one
+    random id in a million: one failing test, now and then, in a full run. CHAR(32) keeps
+    every id as the text it was written as."""
+    return "CHAR(32)"
 
 
 def sqlite_metadata() -> MetaData:

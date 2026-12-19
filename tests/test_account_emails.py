@@ -95,6 +95,9 @@ SAMPLES = {
                             wallet_kind="DSO wallet", amount="$500.00", fee="$1.50", processing_fee="$13.93",
                             total="$515.43", balance_after="$1,250.00", reference="TX1",
                             link="https://app.fumisync.test"),
+    "eligibility_to_fix": dict(name="Ade Bello", clinic="Harbour Dental", practice_system="Dentrix", total=3,
+                               days=[["Today, Fri 18 Dec", 2], ["Sun 20 Dec", 1]],
+                               link="https://app.fumisync.test/clinic/1/eligibility"),
 }
 
 
