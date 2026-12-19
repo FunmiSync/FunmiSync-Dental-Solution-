@@ -32,7 +32,8 @@ from uuid import UUID
 
 from app.config import settings
 from app.domain.errors import (
-    CredentialsRejected, NotFound, ProviderBusy, ProviderUnavailable, RequestRefused, UnexpectedAnswer,
+    CredentialsRejected, IncompleteAnswer, NotFound, ProviderBusy, ProviderUnavailable, RequestRefused,
+    UnexpectedAnswer,
 )
 from app.domain.operations import RequestNotSent
 from app.infrastructure.cache.resilience import decode_cached_text, encode_cache_payload, optional_cache
@@ -47,6 +48,7 @@ API_VERSION = "v3.0.0"
 # NexHealth's refusal to change what the clinic's server has not written yet (NexHealthNotWrittenError).
 NOT_WRITTEN_YET = re.compile(r"not synced with the pms|live client", re.IGNORECASE)
 PAGE_SIZE = 1000          # NexHealth's largest page
+INSURANCE_PAGE = 50       # one patient's plans: a handful at most
 TOKEN_SECONDS = 50 * 60   # kept this long: a production token lasts an hour
 
 
@@ -379,6 +381,33 @@ class NexHealthApi:
         """A patient alert: the note staff see when they open the patient."""
         return await self._record("POST", f"/patients/{patient_id}/alerts", what="a patient alert",
                                   at_location=False, json={"patient_alert": {"note": note}})
+
+    # -------------------------------------------------- insurance on file (read only)
+
+    async def insurance_coverages(self, patient_id: int) -> list[dict]:
+        """A patient's active plans (GET /insurance_coverages?patient_id=): member ID, relationship
+        to the policyholder, priority (lowest first), dental or medical, and the plan's id. A
+        patient NexHealth does not have is a 404. NexHealth reads insurance from a practice only
+        once it is switched on for FumiSync's key (its "financial data"; on in the sandbox)."""
+        data, page_info = await self._call("GET", "/insurance_coverages", what="a patient's insurance",
+                                           params={"patient_id": patient_id, "per_page": INSURANCE_PAGE},
+                                           at_location=False)
+        if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+            raise UnexpectedAnswer(f"{self.system} answered a patient's insurance with something other than a list")
+        if page_info.get("has_next_page"):
+            raise IncompleteAnswer(f"{self.system} holds more plans for one patient than FumiSync reads")
+        return data
+
+    async def insurance_coverage(self, coverage_id: int) -> dict:
+        """One plan of a patient, with its policyholder (subscriber: id, name, date_of_birth),
+        which the list leaves out."""
+        return await self._record("GET", f"/insurance_coverages/{coverage_id}", what="a patient's plan",
+                                  at_location=False)
+
+    async def insurance_plan(self, plan_id: int) -> dict:
+        """An insurance plan: the insurer's name, its electronic id (payer_id) and the group."""
+        return await self._record("GET", f"/insurance_plans/{plan_id}", what="an insurance plan",
+                                  at_location=False)
 
 
 # ------------------------------------------------------------------ FumiSync's webhook endpoint

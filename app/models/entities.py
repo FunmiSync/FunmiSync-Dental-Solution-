@@ -607,6 +607,249 @@ class QuarantinedRow(Base, Autoid):
     )
 
 
+class ClinicInsurer(Base, Autoid):
+    """An insurer as one clinic's dental system has it, and which of the clearinghouse's insurers it
+    is (f4a100000026; services.eligibility.insurers, app.domain.insurers).
+
+    An eligibility question names its insurer by the clearinghouse's id, which the dental system
+    does not hold. Each of a clinic's carriers is looked up once and kept here, so the next patient
+    with the same insurer costs no search, and a carrier FumiSync could not place is asked of the
+    clinic once, not at every visit. No patient is named in it.
+
+    carrier_ref: the dental system's own id for the carrier. carrier_name, carrier_payer_id: its
+    name and electronic id there when it was looked up; when either differs, it is looked up again.
+    state: matched; to_choose (several could be it, or none surely: offered holds the nearest for a
+    person to choose from); not_found (the clearinghouse returned nothing).
+    matched_by: id, name, or person (chosen_by: who). payer_ref: the clearinghouse's own reference,
+    which never changes; payer_id: the id a question names it by; payer_checks: whether the
+    clearinghouse can carry checks to it (supported, needs_enrolment, not_supported).
+    """
+    __tablename__ = "clinic_insurers"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    carrier_ref: Mapped[str] = mapped_column(String(40), nullable=False)
+    carrier_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    carrier_payer_id: Mapped[str] = mapped_column(String(40), nullable=False, default="", server_default="")
+    state: Mapped[str] = mapped_column(String(12), nullable=False)
+    matched_by: Mapped[Optional[str]] = mapped_column(String(8), nullable=True)
+    payer_ref: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    payer_id: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    payer_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    payer_checks: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    offered: Mapped[Optional[list[dict[str, str]]]] = mapped_column(JSON, nullable=True)
+    looked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    chosen_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("clinic_id", "carrier_ref", name="uq_clinic_insurer_carrier"),
+        CheckConstraint("state IN ('matched', 'to_choose', 'not_found')", name="ck_clinic_insurer_state"),
+        # Matched: the insurer a question names is there.
+        CheckConstraint("state <> 'matched' OR (payer_ref IS NOT NULL AND payer_id IS NOT NULL)",
+                        name="ck_clinic_insurer_matched"),
+    )
+
+
+class ClinicEligibility(Base, Autoid):
+    """A clinic's insurance eligibility checks: whether they are on, and how they run
+    (f4a100000027; services.eligibility.checks). No row: the clinic never switched them on.
+
+    enabled: checks may be made for this clinic at all, under its own NPI (npi): an insurer only
+    answers a practice it knows. automatic: FumiSync checks each visit by itself, once
+    (domain.check_timing); otherwise only when a person asks. check_hour: the hour of the clinic's
+    own morning (6, 7 or 8) at which the next working day's visits are checked.
+
+    What the team chose on the settings page (f4a100000028; services.eligibility.settings):
+    write_back: the day of a check is also written to the patient's plan in the dental system,
+    where that system takes it. bell: every team member gets a notice in the app for a visit that
+    needs fixing (services.eligibility.notices). morning_email: the clinic's managers are emailed
+    in the morning on days with something to fix; emailed_on is the clinic's own day that was
+    last decided for, so each morning is decided once.
+    """
+    __tablename__ = "clinic_eligibility"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    automatic: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    npi: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    check_hour: Mapped[int] = mapped_column(Integer, nullable=False, default=7, server_default="7")
+    write_back: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    bell: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
+    morning_email: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    emailed_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("clinic_id", name="uq_clinic_eligibility_clinic"),
+        # On: the NPI every question is asked under is there.
+        CheckConstraint("NOT enabled OR npi IS NOT NULL", name="ck_clinic_eligibility_npi"),
+        CheckConstraint("check_hour IN (6, 7, 8)", name="ck_clinic_eligibility_hour"),
+    )
+
+
+class EligibilityPermission(Base, Autoid):
+    """A clinic's admin allowed FumiSync to check its patients' insurance under one NPI: the
+    proof, kept as it was then (f4a100000028; services.eligibility.settings).
+
+    Insurers treat every check as coming from the clinic itself, so none is sent without this.
+    One row per clinic, NPI and version of the eligibility terms (app.domain.agreements):
+    switching checks off and on again asks nothing new; another NPI, or new terms, does.
+
+    npi_name, npi_kind, npi_speciality, npi_address: what the national registry showed for the
+    number when the admin agreed (app.domain.npi.Registered). clinic_name, signer_name,
+    signer_email, signer_role: copied as they were, so the proof reads the same after any rename.
+
+    Ids are kept without foreign keys, as in agreement_acceptances: the proof outlives a removed
+    person or clinic. Rows are final: the app never changes or deletes one, and neither does the
+    database."""
+    __tablename__ = "eligibility_permissions"
+
+    clinic_id = Column(UUID(as_uuid=True), nullable=False)
+    clinic_name: Mapped[str] = mapped_column(String, nullable=False)
+    npi: Mapped[str] = mapped_column(String(10), nullable=False)
+    npi_name: Mapped[str] = mapped_column(String, nullable=False)
+    npi_kind: Mapped[str] = mapped_column(String(12), nullable=False)  # organisation | individual
+    npi_speciality: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    npi_address: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    terms_version: Mapped[str] = mapped_column(String(20), nullable=False)
+    user_id = Column(UUID(as_uuid=True), nullable=False)
+    signer_name: Mapped[str] = mapped_column(String, nullable=False)
+    signer_email: Mapped[str] = mapped_column(String, nullable=False)
+    signer_role: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    ip_address: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    user_agent: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    given_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint("npi_kind IN ('organisation', 'individual')", name="ck_eligibility_permission_kind"),
+        # The clinic allows each number once under each version of the terms.
+        UniqueConstraint("clinic_id", "npi", "terms_version", name="uq_eligibility_permission"),
+    )
+
+
+@event.listens_for(EligibilityPermission, "before_update")
+@event.listens_for(EligibilityPermission, "before_delete")
+def _permission_rows_are_final(mapper, connection, row):
+    session = object_session(row)
+    if session is None or session.is_modified(row) or row in session.deleted:
+        raise AuditRowsAreFinal("eligibility_permissions rows are final: they cannot be changed or deleted")
+
+
+class EligibilityCheck(Base, Autoid):
+    """One eligibility check: whether a patient's dental insurance covers a visit, asked of the
+    insurer once (f4a100000027; services.eligibility.checks, domain.check_timing).
+
+    Only the result is kept: no member ID, no date of birth, no benefits. A patient is named by
+    the visit (appointment_id) and FumiSync's own row for them (patient_id), by the dental system's
+    own id (patient_ref), or, for someone not in the dental system yet, by the name a person typed
+    (person_name).
+
+    patient_id: who a visit's check is about. A visit can be given to another patient (a booking
+    that had not reached the dental system yet takes the new one): what an insurer said of the
+    first says nothing of the second, so a visit only stands by the checks of the patient it is
+    for now (domain.check_standing.is_about), and the list of every check names who was asked
+    about, not who the visit went to afterwards.
+
+    kind: visit (about one appointment, on visit_on) or quick (a person asked about someone with
+    no visit; asked about today). asked_by: who pressed the button; nobody when FumiSync checked by
+    itself, which it does once per visit, day and patient. own_turn: which of its own checks of
+    that visit, day and patient this is, 0 for the first; a second is made only when the first no
+    longer speaks for the day (the visit moved away, was found fine there, and came back:
+    domain.check_standing).
+    state: due (waiting for due_at; asking_until is set while one worker is on it, so no other
+    takes it), done, or dropped (never asked: the visit was cancelled or moved first).
+    attempts, first_tried_at: the tries so far; an insurer that does not answer is asked again for
+    a while (check_timing.retry_at), and outcome then says no_answer while the row is still due.
+    outcome, reason, whose, starts_on, ends_on: the finding (domain.eligibility.Finding), or
+    no_insurance (no dental plan on file), or self_pay (a person said the patient pays themselves).
+    insurer_name: the insurer as the clinic's team typed it; holder: who holds the plan, seen from
+    the patient (self, spouse, child, other_adult, other).
+    reference: the clearinghouse's id for the check; charged: whether it billed FumiSync for it.
+    fingerprint: a keyed hash of the question, kept only where the insurer itself answered: the
+    same question inside two days counts this answer instead of being paid for again, and
+    counted_from on that later check names this one.
+    checked_at: when the insurer answered (the first answer's time on a check that counts an
+    earlier one), or when FumiSync settled a check nobody had to be asked for.
+
+    Writing the day back to the dental system (f4a100000029; services.eligibility.write_back), for
+    a check the insurer answered "covered": coverage_ref is the dental system's id for the patient
+    on the plan that was asked about (not the member ID). write_back: owed (to be written at
+    write_due_at; a worker on it moves that forward, so no other takes it), written (at
+    written_at), or not_written (the clinic switched it off, the system no longer has the plan, or
+    it did not answer for too long). Empty: nothing to write. write_tries: the tries so far.
+    """
+    __tablename__ = "eligibility_checks"
+    clinic_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("registered_clinics.id", ondelete="CASCADE"), nullable=False)
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    appointment_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("appointments.id", ondelete="SET NULL"), nullable=True)
+    patient_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("patients.id", ondelete="SET NULL"), nullable=True)
+    patient_ref: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    person_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    visit_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    asked_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    own_turn: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    state: Mapped[str] = mapped_column(String(8), nullable=False)
+    due_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    asking_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    first_tried_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    outcome: Mapped[Optional[str]] = mapped_column(String(12), nullable=True)
+    reason: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    whose: Mapped[Optional[str]] = mapped_column(String(12), nullable=True)
+    starts_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    ends_on: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    insurer_name: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)
+    holder: Mapped[Optional[str]] = mapped_column(String(12), nullable=True)
+    reference: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    charged: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    fingerprint: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    counted_from: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("eligibility_checks.id", ondelete="SET NULL"), nullable=True)
+    checked_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    coverage_ref: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
+    write_back: Mapped[Optional[str]] = mapped_column(String(12), nullable=True)
+    write_due_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    write_tries: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    written_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("kind IN ('visit', 'quick')", name="ck_eligibility_check_kind"),
+        CheckConstraint("state IN ('due', 'done', 'dropped')", name="ck_eligibility_check_state"),
+        CheckConstraint("outcome IS NULL OR outcome IN ('covered', 'not_covered', 'to_fix', 'unsure', 'no_answer', "
+                        "'not_checked', 'no_insurance', 'self_pay')", name="ck_eligibility_check_outcome"),
+        CheckConstraint("state <> 'due' OR due_at IS NOT NULL", name="ck_eligibility_check_due"),
+        CheckConstraint("state <> 'done' OR (outcome IS NOT NULL AND checked_at IS NOT NULL)",
+                        name="ck_eligibility_check_done"),
+        CheckConstraint("write_back IS NULL OR write_back IN ('owed', 'written', 'not_written')",
+                        name="ck_eligibility_check_write_back"),
+        CheckConstraint("write_back IS NULL OR write_back <> 'owed' OR "
+                        "(write_due_at IS NOT NULL AND coverage_ref IS NOT NULL)", name="ck_eligibility_check_write_owed"),
+        # The worker's question: which checks are due now.
+        Index("ix_eligibility_checks_due", "due_at", postgresql_where=text("state = 'due'")),
+        # And which days are owed to a dental system now.
+        Index("ix_eligibility_checks_write_due", "write_due_at", postgresql_where=text("write_back = 'owed'")),
+        # One check waits per visit: a second press of Check finds the first.
+        Index("uq_eligibility_checks_waiting", "appointment_id", unique=True, postgresql_where=text("state = 'due'")),
+        # FumiSync checks a visit by itself once per day it is on, for the patient it is for: two
+        # runs planning it keep one, and a visit given to another patient gets that patient's own.
+        # own_turn: a check owed again for the same day (the first one was undone) is a new one,
+        # and two runs planning that one keep one too.
+        Index("uq_eligibility_checks_own", "appointment_id", "visit_on", "patient_id", "own_turn", unique=True,
+              postgresql_where=text("asked_by IS NULL AND state <> 'dropped'")),
+        Index("ix_eligibility_checks_appointment", "appointment_id", "created_at"),
+        # An answer that counts for the same question asked again.
+        Index("ix_eligibility_checks_answer", "clinic_id", "fingerprint", "checked_at",
+              postgresql_where=text("fingerprint IS NOT NULL")),
+    )
+
+
 class Patients(Base, Autoid):
     __tablename__ = "patients"
     FName = Column(String, nullable=True)
@@ -768,7 +1011,11 @@ class UserNotification(Base, Autoid):
     notice (kind, message) about a clinic (clinic_id), e.g. that its DSO switched it off, or about
     a DSO's own wallet (dso_id, no clinic), e.g. that it was topped up. A notice with dso_id was
     sent to the DSO's team, one without to the clinic's own (services.notification_service shows
-    each only while its reader is on that team)."""
+    each only while its reader is on that team).
+
+    subject_key (f4a100000028): what in the clinic a notice is about, for a notice that is taken
+    out of the bell by itself once that thing is dealt with: a visit whose insurance needs fixing
+    is named by the visit's id (services.eligibility.notices). Empty for every other notice."""
     __tablename__ = "user_notifications"
 
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -781,6 +1028,7 @@ class UserNotification(Base, Autoid):
     dso_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("Dsos.id", ondelete="CASCADE"), nullable=True, index=True)
     message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    subject_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     read_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -789,6 +1037,9 @@ class UserNotification(Base, Autoid):
         CheckConstraint("alert_id IS NOT NULL OR ((clinic_id IS NOT NULL OR dso_id IS NOT NULL) "
                         "AND message IS NOT NULL)", name="ck_user_notification_about"),
         Index("ix_user_notifications_user_created", "user_id", "created_at"),
+        # Finding a subject's notices, to take them out once it is dealt with.
+        Index("ix_user_notifications_subject", "clinic_id", "kind", "subject_key",
+              postgresql_where=text("subject_key IS NOT NULL")),
     )
 
 

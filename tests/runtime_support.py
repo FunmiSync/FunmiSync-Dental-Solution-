@@ -34,6 +34,8 @@ def configure_test_environment():
         # Off by default (no live alerts); the alert-email tests check the sending itself.
         "ALERT_EMAILS_ENABLED": "true",
         "FRONTEND_BASE_URL": "https://app.fumisync.test",
+        # No eligibility key, even when the developer's .env holds one: a test never reaches Stedi.
+        "STEDI_API_KEY": "",
     }
     for name, value in values.items():
         os.environ[name] = value

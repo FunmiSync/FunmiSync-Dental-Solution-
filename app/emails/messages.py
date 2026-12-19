@@ -331,6 +331,26 @@ def clinic_switched_on(*, name: str, who: str | None, who_email: str | None, cli
                 small(f"Didn't expect this? Check with your team, or write to {SUPPORT}.")])
 
 
+def eligibility_to_fix(*, name: str, clinic: str, practice_system: str, total: int, days: list, link: str) -> Email:
+    """To the clinic's managers, on a morning with visits whose insurance needs fixing. days: each
+    coming day and how many of its visits do. No patient and no insurer is named: the page shows them."""
+    count = lambda number: "1 visit" if number == 1 else f"{number} visits"
+    need = f"{count(total)} {'needs its' if total == 1 else 'need their'} insurance fixed"
+    return _email(
+        subject=f"{clinic}: {need}",
+        preview="Before the patients arrive. The Eligibility page shows who, and what to do.",
+        headline="Fix before they arrive",
+        blocks=[para(f"Hi {name}, FumiSync checked the insurance of {clinic}'s coming visits. ", Strong(need),
+                     f" before the patient{'' if total == 1 else 's'} arrive{'s' if total == 1 else ''}:"),
+                table(*(Row(str(day), count(int(number))) for day, number in days)),
+                para("The ", Strong("Eligibility"), f" page shows which patients, what is wrong and what to do. Fix it "
+                     f"in {practice_system}, then press Check again."),
+                button("Open Eligibility", link),
+                link_fallback(link),
+                small("You get this email on mornings with something to fix. An admin or manager can switch it off "
+                      "in the clinic's Settings, under Eligibility.")])
+
+
 PROVIDER_FEE_NOTE = "Charged by ToroForge, our payment provider"
 PROVIDER_FEE_MISSING = "ToroForge, our payment provider, did not report its fee for this payment"
 
@@ -394,6 +414,7 @@ MESSAGES = {
     "clinic_switched_off": clinic_switched_off,
     "clinic_switched_on": clinic_switched_on,
     "funding_receipt": funding_receipt,
+    "eligibility_to_fix": eligibility_to_fix,
 }
 
 

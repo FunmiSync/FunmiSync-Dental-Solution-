@@ -114,6 +114,12 @@ class ApiContractTests(unittest.TestCase):
         unconfirmed = additions["unconfirmed_writes"]  # reviewed 2026-12-16: the bell's booking_unconfirmed kind
         assert not unconfirmed["contract_routes"]
         expected["schemas"].update(unconfirmed["contract_schemas"])
+        eligibility = additions["eligibility_settings"]  # reviewed 2026-12-17: Settings > Eligibility, and its bell kind
+        expected["routes"].extend(eligibility["contract_routes"])
+        expected["schemas"].update(eligibility["contract_schemas"])
+        page = additions["eligibility_page"]  # reviewed 2026-12-17: the Eligibility page and its Quick checks
+        expected["routes"].extend(page["contract_routes"])
+        expected["schemas"].update(page["contract_schemas"])
         expected["routes"].sort(key=lambda item:(item["path"],item["method"]))
         self.assertEqual(expected, capture_contract(),
                          "API surface changed. Review frontend compatibility; do not blindly replace the baseline.")

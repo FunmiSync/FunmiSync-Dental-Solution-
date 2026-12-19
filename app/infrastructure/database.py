@@ -161,6 +161,19 @@ REQUIRED_SCHEMA = (
     "SELECT checked_at, next_check_at FROM external_operations LIMIT 0",  # f4a100000025
     "SELECT doubt_until FROM practice_writes LIMIT 0",  # f4a100000025
     "SELECT checked_at, next_check_at FROM payment_transactions LIMIT 0",  # f4a100000025
+    "SELECT clinic_id, carrier_ref, carrier_name, carrier_payer_id, state, matched_by, payer_ref, payer_id, "
+    "payer_name, payer_checks, offered, looked_at, chosen_by FROM clinic_insurers LIMIT 0",  # f4a100000026
+    "SELECT clinic_id, enabled, automatic, npi, check_hour FROM clinic_eligibility LIMIT 0",  # f4a100000027
+    "SELECT clinic_id, kind, appointment_id, patient_id, patient_ref, person_name, visit_on, asked_by, own_turn, state, "
+    "due_at, asking_until, attempts, first_tried_at, outcome, reason, whose, starts_on, ends_on, insurer_name, holder, "
+    "reference, charged, fingerprint, counted_from, checked_at, created_at FROM eligibility_checks LIMIT 0",
+    "SELECT write_back, bell, morning_email, emailed_on FROM clinic_eligibility LIMIT 0",  # f4a100000028
+    "SELECT clinic_id, clinic_name, npi, npi_name, npi_kind, npi_speciality, npi_address, terms_version, user_id, "
+    "signer_name, signer_email, signer_role, ip_address, user_agent, given_at "
+    "FROM eligibility_permissions LIMIT 0",  # f4a100000028
+    "SELECT subject_key FROM user_notifications LIMIT 0",  # f4a100000028
+    # The day a coverage was verified, owed to the dental system (f4a100000029).
+    "SELECT coverage_ref, write_back, write_due_at, write_tries, written_at FROM eligibility_checks LIMIT 0",
 )
 
 # The database's own refusals the code relies on (f4a100000004 adds only these, no table or
@@ -170,6 +183,8 @@ REQUIRED_INDEXES = {
     "registered_clinics": ("uq_dso_clinic_number", "uq_standalone_clinic_name"),
     "member_invites": ("uq_pending_dso_invite", "uq_pending_clinic_invite"),
     "wallets": ("uq_wallet_address",),  # a wallet's address, never two alike (f4a100000019)
+    # One check waits per visit, and FumiSync's own check of a visit is one per day and patient (f4a100000027).
+    "eligibility_checks": ("uq_eligibility_checks_waiting", "uq_eligibility_checks_own"),
 }
 # Not here: the dashboard's two appointment indexes (f4a100000020) only make it faster.
 

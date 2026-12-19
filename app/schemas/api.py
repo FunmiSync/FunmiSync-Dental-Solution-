@@ -929,13 +929,18 @@ class notification_out(BaseModel):
     said, and reading it could not tell (services.practice_writes). Neither written nor failed: the
     sync log stays Pending, saying so. message says when the visit is and what to check; the sync
     log shows the patient (link there). Never resolved.
+    kind "eligibility_to_fix": to the clinic's team, when a visit's insurance check ended needing a
+    fix before the patient arrives (services.eligibility.notices): one notice per visit. message
+    says when the visit is and what is wrong, never who the patient is; the clinic's Eligibility
+    page shows that (link there). Never resolved: FumiSync takes it out of the bell by itself once
+    the visit no longer needs fixing, is cancelled, or has passed.
     About the DSO's own wallet: dso_id is set and clinic_id and clinic_name are null (link to the
     DSO's wallet). About a stand-alone clinic's wallet: clinic_id is set (link to its wallet).
     Every other notification has a clinic_id and clinic_name."""
     id: UUID
     kind: Literal["sync_alert", "clinic_switched_off", "clinic_switched_on", "transfer_update",
                   "wallet_topped_up", "top_up_expired", "dental_server_connected",
-                  "booking_not_written", "booking_unconfirmed"] = "sync_alert"
+                  "booking_not_written", "booking_unconfirmed", "eligibility_to_fix"] = "sync_alert"
     dso_id: Optional[UUID] = None
     clinic_id: Optional[UUID] = None
     clinic_name: Optional[str] = None
@@ -1436,6 +1441,320 @@ class dso_dashboard_out(BaseModel):
     clinics: List[dso_dashboard_clinic_out]
     updated_at: datetime               # when the oldest of its numbers were read
     refreshing: bool = False           # a newer copy is being made: ask again in a few seconds
+
+
+# ------------------------------------------------------------------ eligibility settings
+
+class npi_registered_out(BaseModel):
+    """What the national NPI registry showed for a number: the name insurers know it by."""
+    name: str
+    kind: Literal["organisation", "individual"]   # a practice, or one dentist in their own name
+    speciality: Optional[str] = None               # what it is registered as first
+    address: Optional[str] = None                  # where it practises
+
+
+class eligibility_permission_out(BaseModel):
+    """The admin's permission the clinic's checks run under: kept for good."""
+    given_by: str
+    role: Optional[str] = None
+    given_at: datetime
+    npi: str
+    npi_name: str
+    terms_version: str
+
+
+class eligibility_settings_out(BaseModel):
+    """A clinic's Settings, Eligibility (services.eligibility.settings). enabled false with no npi:
+    never switched on (show the switch-on card); enabled false with an npi: switched off, with the
+    number and the permission kept.
+
+    available: FumiSync can read insurance from the clinic's dental system (false: say so, offer
+    nothing). can_switch: the reader is the clinic's admin, who alone switches eligibility on or
+    off and changes the NPI. can_edit: the reader may change the other settings and choose
+    insurers (admins and managers). terms_version: the eligibility terms to show and to send back
+    as agreed. registered: what the national registry showed for the NPI when it was allowed.
+    insurers_to_choose: how many of the clinic's insurers wait for a person to say which they are.
+    write_back: the day an insurer confirms a patient's coverage is also written to the patient's
+    plan in the dental system. write_back_available: FumiSync can write it to this clinic's system
+    (false: show the switch as not available for dental_system; write_back is then false)."""
+    available: bool
+    enabled: bool
+    can_switch: bool
+    can_edit: bool
+    dental_system: str
+    terms_version: str
+    automatic: bool
+    check_hour: int
+    check_hours: List[int]
+    bell: bool
+    morning_email: bool
+    write_back: bool
+    write_back_available: bool
+    npi: Optional[str] = None
+    registered: Optional[npi_registered_out] = None
+    permission: Optional[eligibility_permission_out] = None
+    insurers_to_choose: int
+
+
+class npi_lookup_out(BaseModel):
+    """The national registry's answer for a number someone typed. found false: it holds no such
+    number. active false: it holds it as deactivated; insurers refuse it. permission_on_record:
+    the clinic already allowed this number on the current terms, so nothing is asked again."""
+    npi: str
+    found: bool
+    active: bool
+    name: Optional[str] = None
+    kind: Optional[Literal["organisation", "individual"]] = None
+    speciality: Optional[str] = None
+    address: Optional[str] = None
+    permission_on_record: bool
+
+
+class eligibility_switch_on_in(BaseModel):
+    """terms_version: the version of the eligibility terms the admin ticked the box for; leave it
+    out only when the clinic already allowed this NPI (npi_lookup_out.permission_on_record)."""
+    npi: str = Field(min_length=1, max_length=20)
+    automatic: bool = True
+    terms_version: Optional[str] = Field(default=None, max_length=20)
+
+
+class eligibility_npi_in(BaseModel):
+    npi: str = Field(min_length=1, max_length=20)
+    terms_version: Optional[str] = Field(default=None, max_length=20)
+
+
+class eligibility_settings_in(BaseModel):
+    """Leave out what does not change."""
+    automatic: Optional[bool] = None
+    check_hour: Optional[Literal[6, 7, 8]] = None   # the clinic's own morning
+    bell: Optional[bool] = None
+    morning_email: Optional[bool] = None
+    write_back: Optional[bool] = None
+
+    @model_validator(mode="after")
+    def something_to_change(self):
+        if all(value is None for value in (self.automatic, self.check_hour, self.bell, self.morning_email,
+                                           self.write_back)):
+            raise ValueError("Send automatic, check_hour, bell, morning_email or write_back")
+        return self
+
+
+class insurer_choice_out(BaseModel):
+    """An insurer as the clearinghouse knows it. checks: whether it can carry eligibility checks
+    there (needs_enrolment and not_supported: FumiSync cannot check with it yet)."""
+    ref: str
+    payer_id: str
+    name: str
+    checks: Literal["supported", "needs_enrolment", "not_supported"]
+
+
+class clinic_insurer_out(BaseModel):
+    """An insurer as the clinic's dental system has it (name, electronic_id), and which of the
+    clearinghouse's it is. state to_choose or not_found: a person has to say; offered holds the
+    nearest FumiSync found. matched_by person: someone chose it."""
+    id: UUID
+    name: str
+    electronic_id: Optional[str] = None
+    state: Literal["matched", "to_choose", "not_found"]
+    matched_by: Optional[Literal["id", "name", "person"]] = None
+    insurer: Optional[insurer_choice_out] = None
+    offered: List[insurer_choice_out] = []
+
+
+class clinic_insurers_out(BaseModel):
+    """Those waiting for a choice first."""
+    items: List[clinic_insurer_out]
+
+
+class insurer_choices_out(BaseModel):
+    """The clearinghouse's insurers nearest to what was searched for, nearest first."""
+    items: List[insurer_choice_out]
+
+
+class insurer_choice_in(BaseModel):
+    """The insurer chosen: ref and payer_id as an insurer_choice_out gave them."""
+    payer_ref: str = Field(min_length=1, max_length=40)
+    payer_id: str = Field(default="", max_length=40)
+
+
+class insurer_chosen_out(clinic_insurer_out):
+    """visits_checked: how many coming visits that waited on this choice are being checked now."""
+    visits_checked: int
+
+
+# ------------------------------------------------------------------ the Eligibility page
+
+EligibilityStatus = Literal["covered", "fix", "waiting", "no_answer", "not_checked", "checking", "no_insurance",
+                            "self_pay", "unchecked"]
+
+
+class eligibility_result_out(BaseModel):
+    """A check's result in the clinic team's words (services.eligibility.page). status: covered;
+    fix (the insurer said no, could not match what is on file, or did not say: headline, detail
+    and steps say what to do, fixed_by who can); waiting (nobody answered yet, asked again at
+    retry_at); no_answer (nobody answered, and FumiSync stopped asking); not_checked (FumiSync
+    could not ask); checking (asked for, not answered yet); no_insurance (no dental plan on file);
+    self_pay (a person said the patient pays themselves); unchecked (no check yet).
+
+    Every time is the clinic's own wall-clock time, as text ("2026-12-16T08:30"), with no
+    timezone: show it as it is. holder: who holds the plan, seen from the patient (self, spouse,
+    child, other_adult, other). checked_by: who pressed Check; nobody when FumiSync checked by
+    itself."""
+    status: EligibilityStatus
+    check_id: Optional[UUID] = None
+    insurer: Optional[str] = None
+    holder: Optional[str] = None
+    headline: Optional[str] = None
+    detail: Optional[str] = None
+    steps: List[str] = []
+    fixed_by: Optional[Literal["front_desk", "admin"]] = None
+    checked_at: Optional[str] = None
+    checked_by: Optional[str] = None
+    retry_at: Optional[str] = None
+
+
+class eligibility_visit_out(eligibility_result_out):
+    """One booked visit and where its check stands. check_at: when FumiSync checks it by itself,
+    for a visit with no check yet at a clinic with automatic checks (a time already past: at its
+    next look, minutes away)."""
+    appointment_id: UUID
+    patient_name: str
+    new_patient: bool
+    day: date
+    starts_at: Optional[str] = None
+    check_at: Optional[str] = None
+
+
+class eligibility_quick_check_out(eligibility_result_out):
+    """A Quick check: someone with no visit. status checking: read it again in a few seconds
+    (GET quick-checks/{id}) until it is anything else. patient_ref: the dental system's own id
+    for someone on file (POST people/{patient_ref}/quick-check checks them again); null for
+    someone typed from a card, whose words speak of the card and not of the dental system."""
+    id: UUID
+    name: str
+    asked_at: Optional[str] = None
+    patient_ref: Optional[str] = None
+
+
+class eligibility_day_out(BaseModel):
+    """One day of the strip: how many booked visits, and how many stand where (counts, by
+    eligibility_result_out.status). checks_at: when FumiSync checks the day's unchecked visits by
+    itself, while that is still to come."""
+    day: date
+    visits: int
+    counts: Dict[str, int]
+    checks_at: Optional[str] = None
+
+
+class eligibility_page_out(BaseModel):
+    """The Eligibility page, for the clinic's own team. enabled false: eligibility is not switched
+    on (Settings, Eligibility), and nothing else is filled. available false: FumiSync cannot read
+    insurance from the clinic's dental system.
+
+    days: the strip, from today or from start. day: the day whose visits are listed. to_fix: the
+    coming visits that need fixing, soonest first, whichever day they are on (to_fix_total: all
+    of them, when more than are sent). recent: the newest Quick checks. now, today: the clinic's
+    own clock."""
+    available: bool
+    enabled: bool
+    dental_system: str
+    automatic: bool
+    check_hour: int
+    today: date
+    now: str
+    day: date
+    days: List[eligibility_day_out]
+    can_go_back: bool
+    to_fix: List[eligibility_visit_out]
+    to_fix_total: int
+    visits: List[eligibility_visit_out]
+    recent: List[eligibility_quick_check_out]
+
+
+class eligibility_day_checked_out(BaseModel):
+    """asked: how many of the day's visits had no check and are being checked now."""
+    asked: int
+
+
+class eligibility_to_fix_out(BaseModel):
+    """count: how many coming visits need fixing before the patient arrives (the page's to_fix_total)."""
+    count: int
+
+
+class eligibility_person_out(BaseModel):
+    """Someone in the clinic's dental system. patient_ref: the system's own id for them, as text."""
+    patient_ref: str
+    name: str
+    birth_date: Optional[date] = None
+
+
+class eligibility_people_out(BaseModel):
+    """more: the dental system has more people than are listed; narrow the search."""
+    items: List[eligibility_person_out]
+    more: bool
+
+
+def _card_name(value: str) -> str:
+    """A name as printed on an insurance card: spaces tidied, 1 to 60 characters."""
+    value = " ".join(value.split())
+    if not 1 <= len(value) <= 60:
+        raise ValueError("A name must be 1 to 60 characters")
+    return value
+
+
+class eligibility_card_person_in(BaseModel):
+    """A person as their insurance card names them."""
+    first_name: str
+    last_name: str
+    birth_date: date
+
+    @model_validator(mode="after")
+    def as_on_the_card(self):
+        self.first_name, self.last_name = _card_name(self.first_name), _card_name(self.last_name)
+        if not date(1900, 1, 1) <= self.birth_date <= date.today():
+            raise ValueError("Enter the date of birth as it is on the card")
+        return self
+
+
+class eligibility_quick_check_in(BaseModel):
+    """A Quick check of someone who is not in the dental system, typed from their insurance card.
+    payer_ref, payer_id: the insurer, as an insurer_choice_out gave it (ref, payer_id).
+    policyholder and relationship: only when the plan is someone else's; relationship is how the
+    patient is related to them. Nothing typed here is kept: only the result is."""
+    patient: eligibility_card_person_in
+    member_id: str = Field(min_length=2, max_length=40)
+    payer_ref: str = Field(min_length=1, max_length=40)
+    payer_id: str = Field(min_length=1, max_length=40)
+    policyholder: Optional[eligibility_card_person_in] = None
+    relationship: Optional[Literal["SPOUSE", "CHILD", "OTHER_ADULT"]] = None
+
+    @model_validator(mode="after")
+    def whose_plan(self):
+        if (self.policyholder is None) != (self.relationship is None):
+            raise ValueError("Send policyholder and relationship together, or neither")
+        return self
+
+
+class eligibility_history_item_out(eligibility_result_out):
+    """One check that was asked for. kind visit: about a booked visit on visit_on; quick: someone
+    with no visit."""
+    id: UUID
+    kind: Literal["visit", "quick"]
+    name: str
+    visit_on: Optional[date] = None
+    asked_at: Optional[str] = None
+
+
+class eligibility_history_next_out(BaseModel):
+    """Where a page of checks ended: send both back to read on."""
+    before: datetime
+    after_id: UUID
+
+
+class eligibility_history_out(BaseModel):
+    """The clinic's checks, the newest first. next: empty on the last page."""
+    items: List[eligibility_history_item_out]
+    next: Optional[eligibility_history_next_out] = None
 
 
 # Vendor payloads live with their adapters; still importable here for older imports.

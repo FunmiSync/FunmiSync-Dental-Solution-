@@ -28,6 +28,13 @@ TITLE = {
     BAA: "Business Associate Agreement",
 }
 
+# The eligibility terms: what a clinic's admin agrees to when they allow FumiSync to check its
+# patients' insurance under the clinic's NPI (services.eligibility.settings). Not one of the
+# documents above: it is agreed per clinic and per NPI, on the clinic's settings page, and its
+# proof is kept apart (eligibility_permissions). Its text lives in the frontend under this version.
+ELIGIBILITY_TERMS = "Eligibility terms"
+ELIGIBILITY_TERMS_VERSION = "1"
+
 # Who signs a business's BAA (business_type): the DSO, or a clinic that has no DSO.
 DSO_BUSINESS = "dso"
 CLINIC_BUSINESS = "clinic"

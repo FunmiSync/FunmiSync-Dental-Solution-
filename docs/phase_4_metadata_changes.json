@@ -74,10 +74,11 @@
     ]
   },
   "user_notifications": {
-    "ddl": "\nCREATE TABLE user_notifications (\n\tuser_id UUID NOT NULL, \n\talert_id UUID, \n\tkind VARCHAR DEFAULT 'sync_alert' NOT NULL, \n\tclinic_id UUID, \n\tdso_id UUID, \n\tmessage TEXT, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_user_notification_alert UNIQUE (user_id, alert_id), \n\tCONSTRAINT ck_user_notification_about CHECK (alert_id IS NOT NULL OR ((clinic_id IS NOT NULL OR dso_id IS NOT NULL) AND message IS NOT NULL)), \n\tFOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE, \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE CASCADE, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE\n)\n\n",
+    "ddl": "\nCREATE TABLE user_notifications (\n\tuser_id UUID NOT NULL, \n\talert_id UUID, \n\tkind VARCHAR DEFAULT 'sync_alert' NOT NULL, \n\tclinic_id UUID, \n\tdso_id UUID, \n\tmessage TEXT, \n\tsubject_key VARCHAR(64), \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tread_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_user_notification_alert UNIQUE (user_id, alert_id), \n\tCONSTRAINT ck_user_notification_about CHECK (alert_id IS NOT NULL OR ((clinic_id IS NOT NULL OR dso_id IS NOT NULL) AND message IS NOT NULL)), \n\tFOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE, \n\tFOREIGN KEY(alert_id) REFERENCES sync_alerts (id) ON DELETE CASCADE, \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(dso_id) REFERENCES \"Dsos\" (id) ON DELETE CASCADE\n)\n\n",
     "indexes": [
       "CREATE INDEX ix_user_notifications_clinic_id ON user_notifications (clinic_id)",
       "CREATE INDEX ix_user_notifications_dso_id ON user_notifications (dso_id)",
+      "CREATE INDEX ix_user_notifications_subject ON user_notifications (clinic_id, kind, subject_key) WHERE subject_key IS NOT NULL",
       "CREATE INDEX ix_user_notifications_user_created ON user_notifications (user_id, created_at)",
       "CREATE UNIQUE INDEX ix_user_notifications_id ON user_notifications (id)"
     ]
@@ -244,6 +245,36 @@
       "CREATE INDEX ix_quarantined_rows_state_expires ON quarantined_rows (state, expires_at)",
       "CREATE UNIQUE INDEX ix_quarantined_rows_id ON quarantined_rows (id)",
       "CREATE UNIQUE INDEX uq_quarantined_rows_open_fingerprint ON quarantined_rows (fingerprint) WHERE state IN ('held', 'replaying')"
+    ]
+  },
+  "clinic_insurers": {
+    "ddl": "\nCREATE TABLE clinic_insurers (\n\tclinic_id UUID NOT NULL, \n\tcarrier_ref VARCHAR(40) NOT NULL, \n\tcarrier_name VARCHAR(200) NOT NULL, \n\tcarrier_payer_id VARCHAR(40) DEFAULT '' NOT NULL, \n\tstate VARCHAR(12) NOT NULL, \n\tmatched_by VARCHAR(8), \n\tpayer_ref VARCHAR(40), \n\tpayer_id VARCHAR(40), \n\tpayer_name VARCHAR(200), \n\tpayer_checks VARCHAR(16), \n\toffered JSON, \n\tlooked_at TIMESTAMP WITH TIME ZONE NOT NULL, \n\tchosen_by UUID, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_insurer_carrier UNIQUE (clinic_id, carrier_ref), \n\tCONSTRAINT ck_clinic_insurer_state CHECK (state IN ('matched', 'to_choose', 'not_found')), \n\tCONSTRAINT ck_clinic_insurer_matched CHECK (state <> 'matched' OR (payer_ref IS NOT NULL AND payer_id IS NOT NULL)), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(chosen_by) REFERENCES users (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_clinic_insurers_id ON clinic_insurers (id)"
+    ]
+  },
+  "clinic_eligibility": {
+    "ddl": "\nCREATE TABLE clinic_eligibility (\n\tclinic_id UUID NOT NULL, \n\tenabled BOOLEAN DEFAULT 'false' NOT NULL, \n\tautomatic BOOLEAN DEFAULT 'true' NOT NULL, \n\tnpi VARCHAR(10), \n\tcheck_hour INTEGER DEFAULT '7' NOT NULL, \n\twrite_back BOOLEAN DEFAULT 'true' NOT NULL, \n\tbell BOOLEAN DEFAULT 'true' NOT NULL, \n\tmorning_email BOOLEAN DEFAULT 'false' NOT NULL, \n\temailed_on DATE, \n\tupdated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT uq_clinic_eligibility_clinic UNIQUE (clinic_id), \n\tCONSTRAINT ck_clinic_eligibility_npi CHECK (NOT enabled OR npi IS NOT NULL), \n\tCONSTRAINT ck_clinic_eligibility_hour CHECK (check_hour IN (6, 7, 8)), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_clinic_eligibility_id ON clinic_eligibility (id)"
+    ]
+  },
+  "eligibility_checks": {
+    "ddl": "\nCREATE TABLE eligibility_checks (\n\tclinic_id UUID NOT NULL, \n\tkind VARCHAR(8) NOT NULL, \n\tappointment_id UUID, \n\tpatient_id UUID, \n\tpatient_ref BIGINT, \n\tperson_name VARCHAR(200), \n\tvisit_on DATE, \n\tasked_by UUID, \n\town_turn INTEGER DEFAULT '0' NOT NULL, \n\tstate VARCHAR(8) NOT NULL, \n\tdue_at TIMESTAMP WITH TIME ZONE, \n\tasking_until TIMESTAMP WITH TIME ZONE, \n\tattempts INTEGER DEFAULT '0' NOT NULL, \n\tfirst_tried_at TIMESTAMP WITH TIME ZONE, \n\toutcome VARCHAR(12), \n\treason VARCHAR(32), \n\twhose VARCHAR(12), \n\tstarts_on DATE, \n\tends_on DATE, \n\tinsurer_name VARCHAR(200), \n\tholder VARCHAR(12), \n\treference VARCHAR(64), \n\tcharged BOOLEAN DEFAULT 'false' NOT NULL, \n\tfingerprint VARCHAR(64), \n\tcounted_from UUID, \n\tchecked_at TIMESTAMP WITH TIME ZONE, \n\tcreated_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tcoverage_ref BIGINT, \n\twrite_back VARCHAR(12), \n\twrite_due_at TIMESTAMP WITH TIME ZONE, \n\twrite_tries INTEGER DEFAULT '0' NOT NULL, \n\twritten_at TIMESTAMP WITH TIME ZONE, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_eligibility_check_kind CHECK (kind IN ('visit', 'quick')), \n\tCONSTRAINT ck_eligibility_check_state CHECK (state IN ('due', 'done', 'dropped')), \n\tCONSTRAINT ck_eligibility_check_outcome CHECK (outcome IS NULL OR outcome IN ('covered', 'not_covered', 'to_fix', 'unsure', 'no_answer', 'not_checked', 'no_insurance', 'self_pay')), \n\tCONSTRAINT ck_eligibility_check_due CHECK (state <> 'due' OR due_at IS NOT NULL), \n\tCONSTRAINT ck_eligibility_check_done CHECK (state <> 'done' OR (outcome IS NOT NULL AND checked_at IS NOT NULL)), \n\tCONSTRAINT ck_eligibility_check_write_back CHECK (write_back IS NULL OR write_back IN ('owed', 'written', 'not_written')), \n\tCONSTRAINT ck_eligibility_check_write_owed CHECK (write_back IS NULL OR write_back <> 'owed' OR (write_due_at IS NOT NULL AND coverage_ref IS NOT NULL)), \n\tFOREIGN KEY(clinic_id) REFERENCES registered_clinics (id) ON DELETE CASCADE, \n\tFOREIGN KEY(appointment_id) REFERENCES appointments (id) ON DELETE SET NULL, \n\tFOREIGN KEY(patient_id) REFERENCES patients (id) ON DELETE SET NULL, \n\tFOREIGN KEY(asked_by) REFERENCES users (id) ON DELETE SET NULL, \n\tFOREIGN KEY(counted_from) REFERENCES eligibility_checks (id) ON DELETE SET NULL\n)\n\n",
+    "indexes": [
+      "CREATE INDEX ix_eligibility_checks_answer ON eligibility_checks (clinic_id, fingerprint, checked_at) WHERE fingerprint IS NOT NULL",
+      "CREATE INDEX ix_eligibility_checks_appointment ON eligibility_checks (appointment_id, created_at)",
+      "CREATE INDEX ix_eligibility_checks_due ON eligibility_checks (due_at) WHERE state = 'due'",
+      "CREATE INDEX ix_eligibility_checks_write_due ON eligibility_checks (write_due_at) WHERE write_back = 'owed'",
+      "CREATE UNIQUE INDEX ix_eligibility_checks_id ON eligibility_checks (id)",
+      "CREATE UNIQUE INDEX uq_eligibility_checks_own ON eligibility_checks (appointment_id, visit_on, patient_id, own_turn) WHERE asked_by IS NULL AND state <> 'dropped'",
+      "CREATE UNIQUE INDEX uq_eligibility_checks_waiting ON eligibility_checks (appointment_id) WHERE state = 'due'"
+    ]
+  },
+  "eligibility_permissions": {
+    "ddl": "\nCREATE TABLE eligibility_permissions (\n\tclinic_id UUID NOT NULL, \n\tclinic_name VARCHAR NOT NULL, \n\tnpi VARCHAR(10) NOT NULL, \n\tnpi_name VARCHAR NOT NULL, \n\tnpi_kind VARCHAR(12) NOT NULL, \n\tnpi_speciality VARCHAR, \n\tnpi_address VARCHAR, \n\tterms_version VARCHAR(20) NOT NULL, \n\tuser_id UUID NOT NULL, \n\tsigner_name VARCHAR NOT NULL, \n\tsigner_email VARCHAR NOT NULL, \n\tsigner_role VARCHAR(20), \n\tip_address VARCHAR, \n\tuser_agent VARCHAR, \n\tgiven_at TIMESTAMP WITH TIME ZONE DEFAULT now() NOT NULL, \n\tid UUID DEFAULT gen_random_uuid() NOT NULL, \n\tPRIMARY KEY (id), \n\tCONSTRAINT ck_eligibility_permission_kind CHECK (npi_kind IN ('organisation', 'individual')), \n\tCONSTRAINT uq_eligibility_permission UNIQUE (clinic_id, npi, terms_version)\n)\n\n",
+    "indexes": [
+      "CREATE UNIQUE INDEX ix_eligibility_permissions_id ON eligibility_permissions (id)"
     ]
   }
 }

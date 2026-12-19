@@ -71,6 +71,18 @@ class Settings(BaseSettings):
     # turned away and no practice is subscribed; the 30-minute read still brings the changes.
     nexhealth_webhook_endpoint_id: str = Field(default="")
     nexhealth_webhook_secret: str = Field(default="")
+    # Stedi, the clearinghouse that carries FumiSync's insurance eligibility checks to the insurers
+    # (integrations.eligibility.stedi). One key for FumiSync, for every clinic (owner, 2026-12-15).
+    # A test key (it starts "test_") takes only Stedi's own mock patients and costs nothing; a
+    # production key reaches real insurers and every answer is paid for, so it goes only where real
+    # clinics run. Empty: no check is sent, and each one says FumiSync is not connected yet.
+    stedi_api_key: str = Field(default="")
+    stedi_base_url: str = Field(default="https://healthcare.us.stedi.com/2026-06-01")
+    # Stedi's list of the insurers it reaches (its Payer Network), an older part of the same API.
+    stedi_payers_url: str = Field(default="https://healthcare.us.stedi.com/2024-04-01")
+    # The US national NPI registry's public API (integrations.npi.nppes): read when a clinic's admin
+    # types the clinic's NPI, to show the name insurers know it by. No key: it is a public list.
+    npi_registry_url: str = Field(default="https://npiregistry.cms.hhs.gov/api/")
     # How long a row a dental system sent that FumiSync could not read is kept for our team, at
     # most (services.quarantine; owner, 2026-12-16: 14 days). Our team is told before it goes.
     quarantine_keep_days: int = Field(default=14, ge=1, le=90)

@@ -24,6 +24,9 @@ from app.services import account_emails, alert_emails, clinic_line, first_load, 
     practice_writes, quarantine, signup
 from app.services import reconciliation_service as reconciliation
 from app.services.billing import project_wallet, top_up_confirmation
+from app.services.eligibility import checks as eligibility_checks
+from app.services.eligibility import notices as eligibility_notices
+from app.services.eligibility import write_back as eligibility_write_back
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,8 @@ async def sweep() -> dict:
     await _look_after_held_rows()
     await _ring_first_loads()
     await _ring_stuck_actions()
+    await _look_after_eligibility()
+    await _tell_about_eligibility()
     await _forget_old_account_rows()
     await _check_project_wallet()
     return {"status": "swept", "woken": len(woken)}
@@ -93,6 +98,35 @@ async def _ring_stuck_actions() -> None:
             await line_queue.ring_wallet_checks()
     except Exception:
         logger.exception("Could not look for stuck actions")
+
+
+async def _look_after_eligibility() -> None:
+    """Visits whose one eligibility check has come due get it (eligibility.checks.plan), and the
+    job that asks the insurers is rung while any check is due: a new one, a retry that came due,
+    or a person's whose ring Redis lost. It is rung too while a day is owed to a dental system
+    (eligibility.write_back): the job writes those. Its trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            await eligibility_checks.plan(db)
+            due = await eligibility_checks.any_due(db) or await eligibility_write_back.any_due(db)
+        if due:
+            await line_queue.ring_eligibility_checks()
+    except Exception:
+        logger.exception("Could not look after the eligibility checks")
+
+
+async def _tell_about_eligibility() -> None:
+    """The bell loses the notices of visits that are no longer coming, and clinics that asked for
+    a morning email get theirs on a morning with something to fix (eligibility.notices). Its
+    trouble never stops the sweep."""
+    try:
+        async with worker_session() as db:
+            await eligibility_notices.clear_stale(db)
+            queued = await eligibility_notices.morning_emails(db)
+        if queued:
+            await line_queue.ring_account_emails()
+    except Exception:
+        logger.exception("Could not tell clinics about their eligibility checks")
 
 
 async def _check_project_wallet() -> None:
